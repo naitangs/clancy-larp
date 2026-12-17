@@ -660,8 +660,10 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     }
     if has_fsr(Some(layer)) {
         set(&mut e, "CLANCY_FSR_PATH", bin.join("fsr").display().to_string());
-        if s.get("fsr_version") == "3.1" {
-            set(&mut e, "CLANCY_FSR_VERSION", "3".into());
+        match s.get("fsr_version") {
+            "3.1" => set(&mut e, "CLANCY_FSR_VERSION", "3".into()),
+            v @ ("4-int8-lite" | "4-int8-rdna2" | "4-int8") => set(&mut e, "CLANCY_FSR_VERSION", v.into()),
+            _ => {}
         }
     }
     // Off by default in the layer, asked for on the Graphics page: a 16x anisotropy floor for the
@@ -1459,6 +1461,28 @@ mod tests {
             Some("9NBLGGH4R2V6,9P1234567890")
         );
 
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn fsr_version_maps_to_expected_clancy_fsr_version_env() {
+        let d = std::env::temp_dir().join(format!("clancy-fsr-ver-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let bin = d.join("bin");
+        std::fs::create_dir_all(bin.join("fsr")).unwrap();
+        std::fs::write(bin.join("fsr").join("amd_fidelityfx_loader_dx12.dll"), b"").unwrap();
+        let layer = Layer { exe: bin.join("clancy.exe"), bin, replace: None, home: d.clone(), data: d.join("data") };
+        let fsr_ver_env = |val: &str| {
+            let mut s = Settings::default();
+            s.set("game_dir", &d.display().to_string());
+            s.set("fsr_version", val);
+            environment(&s, &layer, true, "test").into_iter().find(|(k, _)| k == "CLANCY_FSR_VERSION").map(|(_, v)| v)
+        };
+        assert_eq!(fsr_ver_env("newest"), None);
+        assert_eq!(fsr_ver_env("3.1").as_deref(), Some("3"));
+        assert_eq!(fsr_ver_env("4-int8-lite").as_deref(), Some("4-int8-lite"));
+        assert_eq!(fsr_ver_env("4-int8-rdna2").as_deref(), Some("4-int8-rdna2"));
+        assert_eq!(fsr_ver_env("4-int8").as_deref(), Some("4-int8"));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

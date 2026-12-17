@@ -1070,7 +1070,13 @@ impl App {
                 v.push(("game taa".into(), t("v_game_taa")));
                 v
             }
-            "fsr_version" => vec![("newest".into(), t("v_newest")), ("3.1".into(), "FSR 3.1".into())],
+            "fsr_version" => vec![
+                ("newest".into(), t("v_newest")),
+                ("4-int8-lite".into(), "FSR 4 (INT8 Lite)".into()),
+                ("4-int8-rdna2".into(), "FSR 4 (INT8 RDNA2)".into()),
+                ("4-int8".into(), "FSR 4 (INT8)".into()),
+                ("3.1".into(), "FSR 3.1".into()),
+            ],
             "dlss_version" => vec![
                 ("newest".into(), format!("{} ({})", t("v_newest"), deps::DLSS_VERSION)),
                 (deps::DLSS_OLDER[0].0.into(), deps::DLSS_OLDER[0].0.into()),

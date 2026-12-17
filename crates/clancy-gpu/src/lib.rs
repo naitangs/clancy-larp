@@ -55,6 +55,7 @@ mod bar;
 mod barriers;
 mod byteviews;
 pub mod controller_art;
+mod fsr4_model;
 mod pix;
 mod made;
 mod heaps;

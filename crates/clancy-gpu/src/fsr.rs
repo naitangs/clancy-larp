@@ -192,7 +192,20 @@ pub(crate) fn running_version(library: ffx::Library) -> Option<String> {
 pub fn version(library: ffx::Library) -> Option<String> {
     let running = RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()).clone();
     running.or_else(|| {
-        if ready(library) { ffx::versions(library, ffx::CREATE_UPSCALE).into_iter().next().map(|v| v.1) } else { None }
+        if ready(library) {
+            ffx::versions(library, ffx::CREATE_UPSCALE).into_iter().next().map(|v| {
+                if library == ffx::Library::Amd
+                    && v.1.starts_with("4.")
+                    && let Some(model) = crate::fsr4_model::active_override()
+                {
+                    format!("{} ({})", v.1, model.label())
+                } else {
+                    v.1
+                }
+            })
+        } else {
+            None
+        }
     })
 }
 
@@ -377,6 +390,16 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     let version = title_version(desc);
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
     let asked = std::env::var("CLANCY_FSR_VERSION").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let (asked, requested_model) = match asked {
+        Some(raw) => {
+            let (ver, model) = crate::fsr4_model::parse_version_arg(&raw);
+            ((!ver.is_empty()).then_some(ver), model)
+        }
+        None => (None, None),
+    };
+    if library == ffx::Library::Amd && requested_model.is_some() {
+        crate::fsr4_model::hook_loaded_driver_module();
+    }
     // Not asked: on an RX 5000 card the newest FSR 3; on RX 6000 and RX 7000 cards FSR 4, asked
     // for by name (the runtime offers it there but picks it by itself only on RX 9000). On an
     // 8 GB card the launcher's FSR 3.1 (or CLANCY_FSR_VERSION=3) costs less card memory (#987).
@@ -466,7 +489,16 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         return refused("the runtime refused it", result);
     }
     CREATED.fetch_add(1, Relaxed);
-    let running = ffx::provider(library, &mut context);
+    let running = ffx::provider(library, &mut context).map(|v| {
+        if library == ffx::Library::Amd
+            && v.starts_with("4.")
+            && let Some(model) = crate::fsr4_model::active_override()
+        {
+            format!("{v} ({})", model.label())
+        } else {
+            v
+        }
+    });
     tracing::info!(
         flags = format_args!("{:#x}", create.flags),
         title_flags = format_args!("{:#x}", title.flags),
@@ -480,6 +512,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         max_upscale = format_args!("{}x{}", title.max_upscale[0], title.max_upscale[1]),
         headers = version.map_or("none".to_owned(), |v| format!("{}.{}.{}", v >> 22, (v >> 12) & 0x3FF, v & 0xFFF)),
         runs = running.as_deref().unwrap_or("?"),
+        model = requested_model.map(|m| m.label()),
         "{name}: the title's upscaler context made"
     );
     *RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()) = running;

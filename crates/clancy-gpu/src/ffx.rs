@@ -482,6 +482,11 @@ fn load(library: Library) -> Result<String, String> {
         }
     };
     let _ = API[library.index()].set(api);
+    if library == Library::Amd
+        && let Some(model) = crate::fsr4_model::requested()
+    {
+        crate::fsr4_model::activate(model, std::path::Path::new(&path).parent());
+    }
     let names = |kind| {
         let v: Vec<String> = versions(library, kind).into_iter().map(|(_, name)| name).collect();
         if v.is_empty() { "none".to_owned() } else { v.join(", ") }
