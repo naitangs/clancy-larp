@@ -492,6 +492,9 @@ fn load(library: Library) -> Result<String, String> {
         if v.is_empty() { "none".to_owned() } else { v.join(", ") }
     };
     let upscaler = names(CREATE_UPSCALE);
+    if library == Library::Amd && crate::fsr4_model::requested().is_some() {
+        crate::fsr4_model::hook_loaded_driver_module();
+    }
     match library {
         Library::Amd => {
             let framegeneration = names(CREATE_FRAMEGENERATION);

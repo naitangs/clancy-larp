@@ -13561,12 +13561,16 @@ impl HostList {
     /// order recorded: the runtime's history of a list has the marker
     /// commands and not their texts, so the k-th marker is the k-th note.
     fn marker(&self, what: String, range: Option<(u64, u64)>) {
-        let text: Vec<u16> = what.encode_utf16().chain([0]).collect();
-        const UNICODE: u32 = 0;
-        // SAFETY: an open list; the marker is copied when recorded.
-        unsafe {
-            self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
-        };
+        crate::pix::with_utf16_nul(&what, |text| {
+            // SAFETY: an open list; the marker is copied when recorded.
+            unsafe {
+                self.list.SetMarker(
+                    crate::pix::METADATA_UNICODE,
+                    Some(text.as_ptr().cast()),
+                    (text.len() * 2) as u32,
+                )
+            };
+        });
         self.notes
             .lock()
             .unwrap_or_else(|e| e.into_inner())

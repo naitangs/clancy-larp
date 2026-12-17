@@ -9,7 +9,7 @@
 
 use std::ffi::c_void;
 use std::path::Path;
-use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +38,10 @@ impl Fsr4Model {
             Self::Int8Rdna2 => "ffxProvider_FSR4_Int8_Navi2",
             Self::Int8Lite => "ffxProvider_FSR4Lite_Int8",
         }
+    }
+
+    const fn ignore_support_check(self) -> bool {
+        matches!(self, Self::Int8 | Self::Int8Rdna2 | Self::Int8Lite)
     }
 
     const fn from_u8(v: u8) -> Option<Self> {
@@ -87,14 +91,24 @@ struct HookState {
 
 static STATE: OnceLock<Mutex<HookState>> = OnceLock::new();
 static SELECTED: AtomicU8 = AtomicU8::new(u8::MAX);
+static CONFIRMED: AtomicU8 = AtomicU8::new(u8::MAX);
+static LOGGED_PROBES: AtomicU32 = AtomicU32::new(0);
 
 fn state() -> &'static Mutex<HookState> {
     STATE.get_or_init(|| Mutex::new(HookState::default()))
 }
 
+fn override_support_decision(model: Fsr4Model, selected: Option<Fsr4Model>, orig_ok: bool) -> bool {
+    match selected {
+        Some(sel) => model == sel && (orig_ok || sel.ignore_support_check()),
+        None => orig_ok,
+    }
+}
+
 /// Currently active FSR 4 model override, `Some` only when at least two provider vtables are hooked.
 pub fn active_override() -> Option<Fsr4Model> {
-    let sel = Fsr4Model::from_u8(SELECTED.load(Relaxed))?;
+    let sel = Fsr4Model::from_u8(CONFIRMED.load(Relaxed))
+        .or_else(|| Fsr4Model::from_u8(SELECTED.load(Relaxed)))?;
     let guard = state().lock().unwrap_or_else(|e| e.into_inner());
     (guard.patched.len() >= 2).then_some(sel)
 }
@@ -114,13 +128,25 @@ unsafe extern "C" fn hk_is_supported(provider: *mut c_void, device: *mut c_void)
     };
     // SAFETY: `orig` is the original virtual method pointer for this `ffxProvider_*` class.
     let orig_ok = unsafe { orig(provider, device) };
-    if device.is_null() {
-        return orig_ok;
+    let selected = Fsr4Model::from_u8(SELECTED.load(Relaxed));
+    let result = override_support_decision(model, selected, orig_ok);
+    if !device.is_null() {
+        if result {
+            CONFIRMED.store(model as u8, Relaxed);
+        }
+        let key = ((model as u32) << 2) | ((orig_ok as u32) << 1) | (result as u32);
+        let bit = 1u32 << key;
+        if LOGGED_PROBES.fetch_or(bit, Relaxed) & bit == 0 {
+            tracing::info!(
+                class = model.class_name(),
+                model = model.label(),
+                orig = orig_ok,
+                selected = result,
+                "FSR4: provider support probe"
+            );
+        }
     }
-    match Fsr4Model::from_u8(SELECTED.load(Relaxed)) {
-        Some(selected) => model == selected,
-        None => orig_ok,
-    }
+    result
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -132,6 +158,8 @@ fn wide(s: &str) -> Vec<u16> {
 pub fn activate(model: Fsr4Model, loader_dir: Option<&Path>) {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     SELECTED.store(model as u8, Relaxed);
+    CONFIRMED.store(u8::MAX, Relaxed);
+    LOGGED_PROBES.store(0, Relaxed);
     if let Some(dir) = loader_dir {
         let upscaler = dir.join("amd_fidelityfx_upscaler_dx12.dll");
         if upscaler.is_file() {
@@ -357,6 +385,24 @@ mod tests {
         assert_eq!(parse_version_arg("4-int8"), ("4".into(), Some(Fsr4Model::Int8)));
         assert_eq!(parse_version_arg("3"), ("3".into(), None));
         assert_eq!(parse_version_arg("4"), ("4".into(), None));
+    }
+
+    #[test]
+    fn override_support_decision_matches_model_contract() {
+        for m in MODELS {
+            assert!(!override_support_decision(m, None, false));
+            assert!(override_support_decision(m, None, true));
+        }
+        for sel in [Fsr4Model::Int8, Fsr4Model::Int8Rdna2, Fsr4Model::Int8Lite] {
+            for m in MODELS {
+                assert_eq!(override_support_decision(m, Some(sel), false), m == sel);
+                assert_eq!(override_support_decision(m, Some(sel), true), m == sel);
+            }
+        }
+        for m in MODELS {
+            assert!(!override_support_decision(m, Some(Fsr4Model::Fp8), false));
+            assert_eq!(override_support_decision(m, Some(Fsr4Model::Fp8), true), m == Fsr4Model::Fp8);
+        }
     }
 
     #[test]
