@@ -11,10 +11,13 @@ Messages the LivePix moderation flagged are left out, and so are the names in
 tools/donors-hidden.txt (one a line, case ignored). The words in
 tools/donors-masked.txt are shown as their first letter and asterisks. Donations made by PIX straight
 to the project's account, outside the donation page, are in tools/donors-pix.txt
-(`<date>\t<amount in cents>\t<name>`, one a line) and count the same. A message with a link or
-a command in it is written empty; the launcher checks the same again.
+(`<date>\t<amount in cents>\t<name>`, one a line) and count the same, and so do the
+donations on the Ko-fi page, in tools/donors-kofi.txt (`<date>\t<amount in BRL cents>\t<name>\t<amount
+as given>`, the real's value of the day). A message with a link or a command in it is written
+empty; the launcher checks the same again.
 
     python tools/donors.py OUT.txt
+    python tools/donors.py kofi DATE AMOUNT CURRENCY NAME   (adds a Ko-fi donation, in reais)
 """
 
 import datetime
@@ -139,9 +142,9 @@ def hidden_names():
         return set()
 
 
-def pix_donations():
-    """The donations in tools/donors-pix.txt, as the page's messages are (no message)."""
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "donors-pix.txt")
+def listed_donations(file_name, columns):
+    """The donations in a tools/ file, as the page's messages are (no message)."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), file_name)
     try:
         with open(path, encoding="utf-8") as f:
             lines = [l.rstrip("\n") for l in f if l.strip() and not l.startswith("#")]
@@ -150,11 +153,42 @@ def pix_donations():
     out = []
     for line in lines:
         parts = line.split("\t")
-        if len(parts) != 3 or not parts[1].strip().isdigit():
-            print(f"donors-pix.txt: a line not read: {line!r}")
+        if len(parts) != columns or not parts[1].strip().isdigit():
+            print(f"{file_name}: a line not read: {line!r}")
             continue
         out.append({"createdAt": parts[0].strip(), "amount": int(parts[1]), "username": parts[2], "message": ""})
     return out
+
+
+def pix_donations():
+    return listed_donations("donors-pix.txt", 3)
+
+
+def kofi_donations():
+    return listed_donations("donors-kofi.txt", 4)
+
+
+RATES_URL = "https://api.frankfurter.app/{date}?from={currency}&to=BRL"
+
+
+def add_kofi(date, amount, currency, name):
+    """Appends a Ko-fi donation to tools/donors-kofi.txt, in reais at that day's reference rate."""
+    datetime.date.fromisoformat(date)
+    currency = currency.upper()
+    value = float(amount.replace(",", "."))
+    if currency == "BRL":
+        rate = 1.0
+    else:
+        url = RATES_URL.format(date=date, currency=urllib.parse.quote(currency))
+        req = urllib.request.Request(url, headers={"User-Agent": AGENT})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            rate = json.load(r)["rates"]["BRL"]
+    cents = round(value * rate * 100)
+    name = name.replace("\t", " ").strip()
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "donors-kofi.txt")
+    with open(path, "a", encoding="utf-8", newline="\n") as f:
+        f.write(f"{date}\t{cents}\t{name}\t{value:.2f} {currency}\n")
+    print(f"{name}: {value:.2f} {currency} = R$ {cents / 100:.2f} (rate {rate})")
 
 
 def ranking(items, hidden):
@@ -176,8 +210,11 @@ def ranking(items, hidden):
 
 
 def main():
+    if sys.argv[1] == "kofi":
+        add_kofi(*sys.argv[2:6])
+        return
     out = sys.argv[1]
-    top = ranking(list(messages(token())) + pix_donations(), hidden_names())
+    top = ranking(list(messages(token())) + pix_donations() + kofi_donations(), hidden_names())
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
     lines = [f"# supporters of Clancy, by amount; updated {stamp}"]
     lines += [f"{e['cents']}\t{e['name']}\t{e['message']}" for e in top]

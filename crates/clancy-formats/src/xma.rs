@@ -632,6 +632,14 @@ fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
             &built
         }
     };
+    #[cfg(target_arch = "x86_64")]
+    if simd_in_use() && matches!(m, 64 | 128 | 256) && input.len() >= n && out.len() >= n {
+        let (mut re, mut im) = ([0f64; 256], [0f64; 256]);
+        // SAFETY: AVX2 was found on this processor (`use_simd`); the sizes
+        // are checked above.
+        unsafe { imdct_half_avx2(input, out, scale, rotations, &mut re[..m], &mut im[..m]) };
+        return;
+    }
     match m {
         64 => {
             let (mut re, mut im) = ([0f64; 64], [0f64; 64]);
@@ -817,6 +825,25 @@ impl Rotations {
         }
         let re = &mut re[..m];
         let im = &mut im[..m];
+        let mut len = self.butterflies_first(re, im);
+        while len <= m {
+            let half = len / 2;
+            let wr = &self.twiddle_re[half - 1..][..half];
+            let wi = &self.twiddle_im[half - 1..][..half];
+            for (rc, ic) in re.chunks_exact_mut(len).zip(im.chunks_exact_mut(len)) {
+                let (are, bre) = rc.split_at_mut(half);
+                let (aim, bim) = ic.split_at_mut(half);
+                butterfly_block(are, aim, bre, bim, wr, wi);
+            }
+            len <<= 1;
+        }
+    }
+
+    /// The stages of two and four points of [`Rotations::butterflies`] on
+    /// `re` and `im` (as long, at least two); the length of the next stage.
+    #[inline(always)]
+    fn butterflies_first(&self, re: &mut [f64], im: &mut [f64]) -> usize {
+        let m = re.len().min(im.len());
         // Stage len = 2 (half = 1): twiddle is (1.0, 0.0).
         for (rc, ic) in re.chunks_exact_mut(2).zip(im.chunks_exact_mut(2)) {
             let (ar, br) = (rc[0], rc[1]);
@@ -847,17 +874,7 @@ impl Rotations {
             }
             len = 8;
         }
-        while len <= m {
-            let half = len / 2;
-            let wr = &self.twiddle_re[half - 1..][..half];
-            let wi = &self.twiddle_im[half - 1..][..half];
-            for (rc, ic) in re.chunks_exact_mut(len).zip(im.chunks_exact_mut(len)) {
-                let (are, bre) = rc.split_at_mut(half);
-                let (aim, bim) = ic.split_at_mut(half);
-                butterfly_block(are, aim, bre, bim, wr, wi);
-            }
-            len <<= 1;
-        }
+        len
     }
 }
 
@@ -893,6 +910,116 @@ fn butterfly_block(
         bim[k] = ai - ti;
         are[k] = ar + tr;
         aim[k] = ai + ti;
+    }
+}
+
+/// The transform's AVX2 form is asked for and the processor has AVX2.
+static SIMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Asks for [`imdct_half`]'s AVX2 form (`on`), or the plain one; whether the
+/// AVX2 form is in use (it needs AVX2, found at run time). Both give the same
+/// bits: the AVX2 form does each lane's multiplies, adds and subtractions in
+/// the plain form's order, in the same double precision, with no fused
+/// multiply-add, and narrows to single precision the same way (round to
+/// nearest), so only how many points are done at once changes.
+pub fn use_simd(on: bool) -> bool {
+    let used = on && has_avx2();
+    SIMD.store(used, std::sync::atomic::Ordering::Relaxed);
+    used
+}
+
+fn simd_in_use() -> bool {
+    SIMD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn has_avx2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// [`imdct_half_inner`] with the butterflies of four points or more and the
+/// post-rotation four points at a time. `re` and `im` are `n / 2` long, a
+/// multiple of four.
+///
+/// # Safety
+/// The processor has AVX2; `input` and `out` hold `2 * re.len()` floats.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn imdct_half_avx2(input: &[f32], out: &mut [f32], scale: f32, rotations: &Rotations, re: &mut [f64], im: &mut [f64]) {
+    use std::arch::x86_64::*;
+    let m = re.len();
+    let n = m * 2;
+    debug_assert!(m.is_multiple_of(4) && im.len() == m && rotations.pre_re.len() == m);
+    let input = &input[..n];
+    let out = &mut out[..n];
+    // Pre-rotation, as `imdct_half_inner` does it.
+    let pre = rotations.pre_re.iter().zip(&rotations.pre_im).zip(&rotations.reversed);
+    for ((front, back), ((&c, &s), &to)) in input.chunks_exact(2).zip(input.chunks_exact(2).rev()).zip(pre) {
+        let (a, b) = (front[0] as f64, back[1] as f64);
+        let to = to as usize;
+        re[to] = a * c - b * s;
+        im[to] = a * s + b * c;
+    }
+    rotations.butterflies_first(re, im);
+    let mut len = 8;
+    while len <= m {
+        let half = len / 2;
+        let wr = &rotations.twiddle_re[half - 1..][..half];
+        let wi = &rotations.twiddle_im[half - 1..][..half];
+        for (rc, ic) in re.chunks_exact_mut(len).zip(im.chunks_exact_mut(len)) {
+            let (are, bre) = rc.split_at_mut(half);
+            let (aim, bim) = ic.split_at_mut(half);
+            for k in (0..half).step_by(4) {
+                // SAFETY: `half` is a multiple of four, every slice `half` long.
+                unsafe {
+                    let ar = _mm256_loadu_pd(are.as_ptr().add(k));
+                    let ai = _mm256_loadu_pd(aim.as_ptr().add(k));
+                    let br = _mm256_loadu_pd(bre.as_ptr().add(k));
+                    let bi = _mm256_loadu_pd(bim.as_ptr().add(k));
+                    let cr = _mm256_loadu_pd(wr.as_ptr().add(k));
+                    let ci = _mm256_loadu_pd(wi.as_ptr().add(k));
+                    // `butterfly_block`'s order: tr = br·cr − bi·ci, ti = br·ci + bi·cr.
+                    let tr = _mm256_sub_pd(_mm256_mul_pd(br, cr), _mm256_mul_pd(bi, ci));
+                    let ti = _mm256_add_pd(_mm256_mul_pd(br, ci), _mm256_mul_pd(bi, cr));
+                    _mm256_storeu_pd(bre.as_mut_ptr().add(k), _mm256_sub_pd(ar, tr));
+                    _mm256_storeu_pd(bim.as_mut_ptr().add(k), _mm256_sub_pd(ai, ti));
+                    _mm256_storeu_pd(are.as_mut_ptr().add(k), _mm256_add_pd(ar, tr));
+                    _mm256_storeu_pd(aim.as_mut_ptr().add(k), _mm256_add_pd(ai, ti));
+                }
+            }
+        }
+        len <<= 1;
+    }
+    // Post-rotation: point k gives out[n - 1 - 2k] = (wr as f32)·scale and
+    // out[2k] = −(wi as f32)·scale, which is where `imdct_half_inner`'s two
+    // loops put them.
+    let gain = _mm_set1_ps(scale);
+    let sign = _mm_set1_ps(-0.0);
+    let (mut wr4, mut wi4) = ([0f32; 4], [0f32; 4]);
+    for k in (0..m).step_by(4) {
+        // SAFETY: `m` is a multiple of four; the rotations are `m` long.
+        unsafe {
+            let r = _mm256_loadu_pd(re.as_ptr().add(k));
+            let i = _mm256_loadu_pd(im.as_ptr().add(k));
+            let c = _mm256_loadu_pd(rotations.post_re.as_ptr().add(k));
+            let s = _mm256_loadu_pd(rotations.post_im.as_ptr().add(k));
+            let wr = _mm256_sub_pd(_mm256_mul_pd(r, c), _mm256_mul_pd(i, s));
+            let wi = _mm256_add_pd(_mm256_mul_pd(r, s), _mm256_mul_pd(i, c));
+            // Round to nearest, as `as f32` does (the MXCSR default, which
+            // nothing here changes); the sign flip is exact.
+            _mm_storeu_ps(wr4.as_mut_ptr(), _mm_mul_ps(_mm256_cvtpd_ps(wr), gain));
+            _mm_storeu_ps(wi4.as_mut_ptr(), _mm_mul_ps(_mm_xor_ps(_mm256_cvtpd_ps(wi), sign), gain));
+        }
+        for lane in 0..4 {
+            out[n - 1 - 2 * (k + lane)] = wr4[lane];
+            out[2 * (k + lane)] = wi4[lane];
+        }
     }
 }
 
@@ -1869,6 +1996,102 @@ mod tests {
         }
         let mut out = [0f32; 0];
         imdct_half(&[], &mut out, 1.0);
+    }
+
+    /// The AVX2 transform gives the plain one's bits for every subframe size,
+    /// on noise of every scale, silence, full scale and denormal inputs.
+    #[test]
+    fn avx2_imdct_gives_the_same_bits() {
+        if !has_avx2() {
+            eprintln!("no AVX2 here: the plain transform is the only one");
+            return;
+        }
+        let compare = |input: &[f32], scale: f32, what: &str| {
+            let n = input.len();
+            let (mut plain, mut avx2) = (vec![0f32; n], vec![0f32; n]);
+            imdct_half_plain(input, &mut plain, scale);
+            let rotations = &rotations()[log2(n) as usize - 7];
+            let mut re = vec![0f64; n / 2];
+            let mut im = vec![0f64; n / 2];
+            // SAFETY: AVX2 was found above; the sizes are the subframe's.
+            unsafe { imdct_half_avx2(input, &mut avx2, scale, rotations, &mut re, &mut im) };
+            let plain: Vec<u32> = plain.iter().map(|v| v.to_bits()).collect();
+            let avx2: Vec<u32> = avx2.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(plain, avx2, "n {n}, {what}");
+        };
+        for n in [128usize, 256, 512] {
+            for seed in 0..64 {
+                let input = noise(n, seed * 104_729 + n as u64);
+                for scale in [2.0 / n as f32 / 32768.0, 1.0, 1e-30, 3.0e30] {
+                    compare(&input, scale, &format!("seed {seed}, scale {scale}"));
+                }
+            }
+            compare(&vec![0.0; n], 1.0, "silence");
+            compare(&vec![1.0; n], 1.0, "full scale");
+            compare(&(0..n).map(|i| if i % 2 == 0 { 32767.0 } else { -32768.0 }).collect::<Vec<_>>(), 1.0, "alternating");
+            compare(&(0..n).map(|i| f32::from_bits(i as u32 + 1)).collect::<Vec<_>>(), 1.0, "denormal");
+        }
+        // Through `imdct_half` as the decoder calls it: the same.
+        for n in [128usize, 256, 512] {
+            let input = noise(n, 42);
+            let (mut plain, mut avx2) = (vec![0f32; n], vec![0f32; n]);
+            imdct_half_plain(&input, &mut plain, 0.5);
+            let _guard = SimdOn::new();
+            imdct_half(&input, &mut avx2, 0.5);
+            assert_eq!(plain.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), avx2.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        }
+    }
+
+    /// `imdct_half` with the AVX2 form off for this call.
+    fn imdct_half_plain(input: &[f32], out: &mut [f32], scale: f32) {
+        let n = input.len();
+        let m = n / 2;
+        let rotations = &rotations()[log2(n) as usize - 7];
+        let mut re = vec![0f64; m];
+        let mut im = vec![0f64; m];
+        imdct_half_inner(input, out, scale, rotations, &mut re, &mut im);
+    }
+
+    /// Turns the AVX2 form on for the guard's life.
+    struct SimdOn;
+    impl SimdOn {
+        fn new() -> Self {
+            use_simd(true);
+            SimdOn
+        }
+    }
+    impl Drop for SimdOn {
+        fn drop(&mut self) {
+            use_simd(false);
+        }
+    }
+
+    /// The time of a subframe's transform, plain and AVX2.
+    #[test]
+    #[ignore = "timing: cargo test -p clancy-formats --release -- --ignored avx2_imdct_time --nocapture"]
+    fn avx2_imdct_time() {
+        if !has_avx2() {
+            return;
+        }
+        for n in [128usize, 256, 512] {
+            let input = noise(n, 7);
+            let mut out = vec![0f32; n];
+            let rotations = &rotations()[log2(n) as usize - 7];
+            let (mut re, mut im) = (vec![0f64; n / 2], vec![0f64; n / 2]);
+            let rounds = 200_000;
+            let start = std::time::Instant::now();
+            for _ in 0..rounds {
+                imdct_half_inner(std::hint::black_box(&input), &mut out, 0.5, rotations, &mut re, &mut im);
+            }
+            let plain = start.elapsed();
+            let start = std::time::Instant::now();
+            for _ in 0..rounds {
+                // SAFETY: AVX2 was found above.
+                unsafe { imdct_half_avx2(std::hint::black_box(&input), &mut out, 0.5, rotations, &mut re, &mut im) };
+            }
+            let avx2 = start.elapsed();
+            eprintln!("n {n}: plain {:?}, avx2 {:?} a transform", plain / rounds, avx2 / rounds);
+        }
     }
 
     /// The cached tables are the ones the sizes ask for.

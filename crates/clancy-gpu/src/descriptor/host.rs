@@ -110,6 +110,11 @@ pub(crate) struct HostHeap {
     /// The first dynamic slot: the slot after the null slot that ends the
     /// title's ([`HostHeap::title_null`]).
     dynamic_base: u32,
+    /// View heaps with `CLANCY_PLANE_MAIN_HEAP`: the last
+    /// [`crate::host::PLANE_VIEWS`] single slots, never handed out, where the
+    /// pass that draws a depth plane's twin into the plane makes its views
+    /// while this heap is bound ([`HostHeap::plane_ring`]).
+    ring: Option<std::sync::Arc<crate::host::PlaneRing>>,
     sampler: bool,
     /// View heaps: the title memory the raw view at the first dynamic slot
     /// shows, its first address and its end (both 0: no view), and under
@@ -219,7 +224,8 @@ pub(crate) fn is_texture_view(view: &View) -> bool {
 }
 
 /// Buffer views left null because the host would refuse them
-/// ([`buffer_view_ok`]), since the start.
+/// ([`buffer_view_ok`]) or refused one by byte offset
+/// (`crate::byteviews::srv`), since the start.
 pub(crate) static REFUSED_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether the host device is gone, and why (the first time it is asked
@@ -460,6 +466,19 @@ fn bump_chunk(run: &mut (u32, u32), n: u32) -> Option<u32> {
     })
 }
 
+/// The single slots handed out to lists, and where among them the ring of
+/// the depth planes' pass begins when it is in the view heaps
+/// (`CLANCY_PLANE_MAIN_HEAP`): the last [`crate::host::PLANE_VIEWS`] of them.
+/// The heap's layout is the same either way.
+fn split_singles(planes: bool) -> (u32, Option<u32>) {
+    if planes {
+        let handed_out = SINGLES - crate::host::PLANE_VIEWS;
+        (handed_out, Some(handed_out))
+    } else {
+        (SINGLES, None)
+    }
+}
+
 /// The slots of the view heap made first that hold the staged views
 /// (`super::stage`), past the single slots.
 const STAGED: u32 = 1 << 18;
@@ -637,12 +656,16 @@ impl HostHeap {
             .map(|(buffer, gpu, data)| (gpu, std::sync::Arc::new(Shifts::new(buffer, data as *mut u32))));
         // A view heap: [0, count) the title's, `title_null` null, the single
         // slots, the staged views, null to the end.
-        let (dynamic, dynamic_base) = if sampler {
-            (0, count)
+        let (dynamic, dynamic_base, ring_at) = if sampler {
+            (0, count, None)
         } else {
             let end = if null == 0 { count } else { title_end(size) };
-            (SINGLES, end + 1)
+            let (dynamic, ring_at) = split_singles(crate::host::plane_main_heap());
+            (dynamic, end + 1, ring_at.map(|at| end + 1 + at))
         };
+        let ring = ring_at.map(|at| {
+            crate::host::PlaneRing::new(cpu + at as usize * step as usize, gpu + u64::from(at) * u64::from(step), step)
+        });
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && clancy_shader::emit::loop_report() { 2 } else { 1 };
@@ -659,6 +682,7 @@ impl HostHeap {
             count,
             dynamic,
             dynamic_base,
+            ring,
             sampler,
             heap_view: Default::default(),
             made_locks: (0..stripes.len()).map(|_| MadeStripe(Mutex::new(()))).collect(),
@@ -1345,7 +1369,12 @@ impl HostHeap {
         let (buffer, from, len) = crate::heapfeed::card_buffer()?;
         *tried = true;
         let len = len.min(clancy_shader::emit::CONSTANTS_REACH);
-        self.raw_at(self.dynamic_base, &buffer, 0, len);
+        if !self.raw_at(self.dynamic_base, &buffer, 0, len) {
+            // Refused, the slot a null view: no range is given, and the
+            // tables' constants are read through views made at each bind.
+            range[0].store(u64::MAX, Release);
+            return None;
+        }
         tracing::debug!(
             "heap view: a raw view of {from:#x}+{len:#x} of the title's graphics heap fed in the card's memory at \
              view heap slot {}; tables' constants there are read through it by offset",
@@ -1830,9 +1859,11 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
-    /// the host placed after the buffer.
-    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
-        let Some(host) = host() else { return };
+    /// the host placed after the buffer. Returns whether the slot shows
+    /// `buffer`: false when the view was refused and the slot made a null
+    /// view (`crate::byteviews::srv`), or with no host.
+    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) -> bool {
+        let Some(host) = host() else { return false };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
@@ -1847,9 +1878,15 @@ impl HostHeap {
                 },
             },
         };
-        crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
+        let shown = crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
         self.set_shift(index, 0);
-        self.keep_shown(index, buffer);
+        if shown {
+            self.keep_shown(index, buffer);
+        } else {
+            // A null view (refused): the slot keeps nothing.
+            self.keep(index, None);
+        }
+        shown
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -1922,6 +1959,12 @@ impl HostHeap {
         crate::shows::wrote(self.cpu(index), None, "null");
         // Last: a submission that starts before the view is written may read what it showed.
         self.keep(index, None);
+    }
+
+    /// The ring of the depth planes' pass in this view heap, if it has one
+    /// (`CLANCY_PLANE_MAIN_HEAP`, [`split_singles`]).
+    pub(crate) fn plane_ring(&self) -> Option<std::sync::Arc<crate::host::PlaneRing>> {
+        self.ring.clone()
     }
 
     /// The shader-visible handle of slot `index`.
@@ -3526,6 +3569,10 @@ fn buffer_uav(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, u32)> {
     use buffer_null as w;
+    // Shaders may write through it: a buffer object of the uploaded class
+    // there leaves it now, so the view shows the copy later readers find
+    // (`crate::bufobj::shader_writable`).
+    crate::bufobj::shader_writable(address as usize, len as usize);
     let Some(shadow) = (if copy_memo() {
         find_in_list(address, len).map(crate::shadow::Found::Shared)
     } else {
@@ -4058,11 +4105,12 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
-            let desc = unsafe {
+            let mut desc = unsafe {
                 std::ptr::from_ref(words)
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
             };
+            crate::sampler::apply_anisotropy_override(&mut desc);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))
@@ -4114,6 +4162,98 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             }
         }
     }
+}
+
+/// What a dropped ray-tracing dispatch's output view `view` is to the host (`crate::draw`,
+/// `CLANCY_RT_DROP_CLEAR`).
+pub(crate) enum DropOutput {
+    /// An unordered view of a host texture of its own: the texture, the view's description as
+    /// [`make`] gives it and its format.
+    Texture(ID3D12Resource, Option<D3D12_UNORDERED_ACCESS_VIEW_DESC>, DXGI_FORMAT),
+    /// A view of buffer memory (title memory through its host copy), left as it is.
+    Buffer,
+    /// A texture view the host does not make, or a depth texture's colour twin, left as it is.
+    Unmade,
+}
+
+/// [`DropOutput`] of `view`, with the checks [`make`] makes of an unordered view of a texture.
+pub(crate) fn drop_output(view: &View) -> DropOutput {
+    let resource = match view {
+        View::Unordered(resource, _, desc) => (*resource as crate::object::This, desc),
+        View::Placed(true, resource, _) if resource[0] == 1 => return DropOutput::Buffer,
+        View::Constant(..) => return DropOutput::Buffer,
+        _ => return DropOutput::Unmade,
+    };
+    let (resource, desc) = resource;
+    if crate::resource::buffer_bytes(resource).is_some() {
+        return DropOutput::Buffer;
+    }
+    let Some(texture) = crate::resource::host_resource(resource) else {
+        return DropOutput::Unmade;
+    };
+    // A depth texture's unordered access is its colour twin's, which the title's barriers do
+    // not name: not cleared.
+    if crate::resource::twin_resource(resource).is_some() || crate::resource::twin_plane_resource(resource).is_some() {
+        return DropOutput::Unmade;
+    }
+    let mut desc = desc.as_ref().map(uav_desc);
+    if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true, &[]) {
+        return DropOutput::Unmade;
+    }
+    if let Some(d) = &desc
+        && !in_texture(texture, &view_words(d), 2, true)
+    {
+        return DropOutput::Unmade;
+    }
+    let format = match desc.as_ref().map(|d| d.Format) {
+        Some(f) if f != DXGI_FORMAT_UNKNOWN => f,
+        // SAFETY: a live resource.
+        _ => unsafe { texture.GetDesc() }.Format,
+    };
+    DropOutput::Texture(texture.clone(), desc, format)
+}
+
+/// Writes the unordered view of [`DropOutput::Texture`] at `at`, a slot of a shader-visible
+/// heap or of [`drop_clear_slot`]'s: the same view at both, as `ClearUnorderedAccessView*` asks.
+pub(crate) fn write_drop_output(texture: &ID3D12Resource, desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+    let Some(host) = host() else { return false };
+    // SAFETY: a live texture and a slot of a view heap of ours.
+    unsafe {
+        host.device.CreateUnorderedAccessView(texture, None::<&ID3D12Resource>, desc.map(std::ptr::from_ref), at)
+    };
+    true
+}
+
+/// A slot of a view heap the shaders do not see, the thread's own, for the view a
+/// `ClearUnorderedAccessView*` call reads as it is recorded (`crate::draw`,
+/// `CLANCY_RT_DROP_CLEAR`). Each call takes the next of a few, round.
+pub(crate) fn drop_clear_slot() -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    const SLOTS: u32 = 16;
+    thread_local! {
+        static HEAP: std::cell::RefCell<Option<(ID3D12DescriptorHeap, usize, u32, u32)>> = const { std::cell::RefCell::new(None) };
+    }
+    HEAP.with_borrow_mut(|heap| {
+        if heap.is_none() {
+            let host = host()?;
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: SLOTS,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            };
+            // SAFETY: a plain heap description.
+            let made: ID3D12DescriptorHeap = unsafe { host.device.CreateDescriptorHeap(&desc) }.ok()?;
+            // SAFETY: a live heap.
+            let start = unsafe { made.GetCPUDescriptorHandleForHeapStart() }.ptr;
+            // SAFETY: a plain query.
+            let step = unsafe { host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+            *heap = Some((made, start, step, 0));
+        }
+        let (_, start, step, next) = heap.as_mut()?;
+        let at = *start + *next as usize * *step as usize;
+        *next = (*next + 1) % SLOTS;
+        Some(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at })
+    })
 }
 
 /// The host view of a placed texture of `crate::texevents`: of its entry's
@@ -4721,6 +4861,15 @@ fn give_back<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The depth planes' ring takes the last single slots and leaves the heap's layout as it is.
+    #[test]
+    fn plane_ring_is_the_last_single_slots() {
+        assert_eq!(split_singles(false), (SINGLES, None));
+        let (handed_out, at) = split_singles(true);
+        assert_eq!(handed_out + crate::host::PLANE_VIEWS, SINGLES);
+        assert_eq!(at, Some(handed_out));
+    }
 
     /// A freed buffer view slot's hold: set only for the slot named, ended
     /// once (the second end finds none, so the slot is not named changed

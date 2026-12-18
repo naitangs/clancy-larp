@@ -1075,6 +1075,69 @@ mod gpu {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// `image_gather4_l` through a constant sampler: a texel past the edge on an axis of border
+    /// addressing reads the sampler's border colour (transparent black, opaque black with alpha
+    /// 1, opaque white), and the level is the named one within the sampler's greatest level and
+    /// the view's last.
+    #[test]
+    fn a_gather_at_a_level_reads_the_border_and_stays_within_the_levels() {
+        // A row of 8 texels and its level of 4, each texel its own place.
+        let typed = Typed {
+            slot: 1,
+            format: DXGI_FORMAT_R32_FLOAT,
+            stride: 0,
+            view: TestView::Texture { width: 8, levels: 2 },
+        };
+        let mut wrong = Vec::new();
+        // (addressing of u (bits 0-2) and v (3-5), border colour, channel mask, level, u,
+        // what the first texel of the gather, (u0, v1), reads). Border is 6, clamp 2; the row
+        // is one texel high, so v1 is past the edge.
+        for (address, colour, dmask, lod, u, want) in [
+            // Border on both axes: v1 is outside whatever u is.
+            (0x36u32, 0u32, 0x1u32, 0.0f32, -0.25f32, 0.0f32),
+            (0x36, 0, 0x1, 0.0, 1.25, 0.0),
+            (0x36, 2, 0x1, 0.0, 1.25, 1.0),
+            (0x36, 1, 0x1, 0.0, 1.25, 0.0),
+            (0x36, 1, 0x8, 0.0, 1.25, 1.0),
+            (0x36, 2, 0x1, 0.0, 0.5, 1.0),
+            // Border on u only: inside, the texel; outside, the border.
+            (0x16, 2, 0x1, 0.0, 0.5, 3.0),
+            (0x16, 2, 0x1, 0.0, 1.25, 1.0),
+            (0x16, 0, 0x1, 0.0, -0.25, 0.0),
+            // Clamped: the last texel of level 0, and of level 1 for a level past the view's.
+            (0x12, 0, 0x1, 0.0, 1.25, 7.0),
+            (0x12, 0, 0x1, 20.0, 1.25, 3.0),
+            (0x12, 0, 0x1, 1.0, 0.5, 1.0),
+        ] {
+            let mut body = vec![s_mov_b32(7, 0x80)];
+            body.extend([0x3D << 26 | 0x03 << 18 | 12 << 6 | 6 >> 1, 3 << 25]);
+            // Levels 0 to 12, a point mip filter, the border colour.
+            let words = [(20, address), (21, 12 << 20), (22, 1 << 26), (23, colour << 30)];
+            for (reg, word) in words {
+                body.extend([s_mov_b32(reg, 0xFF), word]);
+            }
+            // image_gather4_l v[4:7], v1, s[12:19], s[20:23]; then v0 = v4.
+            body.extend([
+                0x3C << 26 | 0x44 << 18 | dmask << 8 | 0x8,
+                1 | 4 << 8 | 3 << 16 | 5 << 21,
+                0xBF8C_0F70,
+                0x7E00_0304,
+            ]);
+            let shader = build_cs_full(&body, true, [1, 1, 1], false, true, None, |_| {});
+            let cases = [[u.to_bits(), 0.5f32.to_bits(), lod.to_bits(), 32]];
+            run_cases_with(&shader, &cases, Some(typed), |backend, _, got| {
+                if got != want.to_bits() {
+                    wrong.push(format!(
+                        "{backend}: address={address:#x} border={colour} dmask={dmask:#x} lod={lod} u={u}: \
+                         read {}, expected {want}",
+                        f32::from_bits(got)
+                    ));
+                }
+            });
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     mod host_float_tests {
         use super::*;
 

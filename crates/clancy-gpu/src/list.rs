@@ -139,6 +139,9 @@ struct List {
     /// With `CLANCY_DEFER_LISTS`: the list's records and their translation
     /// ([`defer`]); `None` translates every call where it is made.
     defer: Option<std::sync::Arc<defer::Core>>,
+    /// Units recorded into `host` since it was opened or the list was last cut
+    /// for its length (`CLANCY_LIST_CUT`, [`maybe_cut`]).
+    cut_units: u32,
 }
 
 #[derive(Default)]
@@ -156,6 +159,15 @@ impl OpenEvents {
 
 impl Drop for List {
     fn drop(&mut self) {
+        // `CLANCY_COMMAND_MEMORY` (`crate::arc`): the host lists of a title list that goes are
+        // kept for the run, not released.
+        if crate::arc::keep_command_memory() {
+            let mut parts = std::mem::take(&mut self.earlier);
+            if let Some(host) = self.host.take() {
+                parts.push(Part { waits: Vec::new(), host });
+            }
+            keep_parts(parts);
+        }
         if let Some(core) = &self.defer {
             core.forget();
         }
@@ -436,6 +448,79 @@ fn idle_list() -> Option<crate::host::HostList> {
     Some(list)
 }
 
+/// Host lists kept for the run with `CLANCY_COMMAND_MEMORY` (`crate::arc`, an
+/// Intel card under Windows by default): those of title lists that were dropped or
+/// reset with parts never submitted, and those past the idle lists' caps. Their
+/// command memory is never given back while other lists run. Empty on every other
+/// card.
+static KEPT: std::sync::Mutex<Vec<Idle>> = std::sync::Mutex::new(Vec::new());
+
+/// The host lists of `parts`, which go: kept ([`KEPT`]) with
+/// `CLANCY_COMMAND_MEMORY`, else dropped as before.
+fn keep_parts(parts: Vec<Part>) {
+    if parts.is_empty() || !crate::arc::keep_command_memory() {
+        return;
+    }
+    KEPT.lock().unwrap_or_else(|e| e.into_inner()).extend(parts.into_iter().map(|p| Idle(p.host, 0)));
+}
+
+/// Title lists cut for their length since the start (`CLANCY_LIST_CUT`).
+static LONG_CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// With `CLANCY_LIST_CUT` (`crate::arc`, an Intel card under Windows that is not of the
+/// A-series by default): before a call of `units` is recorded into title list `this`,
+/// its host list is closed and the list goes on in a fresh one once the units since it was
+/// opened would reach the limit, so that no host list (and, with an allocator a list, no
+/// allocator) runs past the first piece of its command memory. The parts run in order, as
+/// those of a list cut at a wait. Nothing with the limit at 0 (every other card), for a
+/// list that defers its records, or one with nothing recorded yet.
+fn maybe_cut(this: This, units: u32) {
+    let limit = crate::arc::list_cut();
+    if limit == 0 || this.is_null() || deferring(this).is_some() {
+        return;
+    }
+    settle(this);
+    // SAFETY: the title passes one of our lists; a list is recorded by one
+    // thread at a time and is not submitted while it records.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let next = list.cut_units.saturating_add(units);
+    if next < limit {
+        list.cut_units = next;
+        return;
+    }
+    let Some(current) = list.host.as_ref() else {
+        return;
+    };
+    if current.untouched() {
+        list.cut_units = units;
+        return;
+    }
+    let Some(fresh) = fresh_list() else {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!("command lists: no host list for cutting a long list (said once)"));
+        list.cut_units = units;
+        return;
+    };
+    // The title's queries open here go on in the next part.
+    let open = crate::query::hand_over(current);
+    current.close();
+    let total = LONG_CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if total <= 4 || total.is_power_of_two() {
+        tracing::info!(parts = list.earlier.len() + 2, "a long list is cut into host lists (CLANCY_LIST_CUT), since the start: {total}");
+    }
+    if let Some(done) = list.host.replace(fresh) {
+        let waits = std::mem::take(&mut list.gate);
+        list.earlier.push(Part { waits, host: done });
+    }
+    list.cut_units = units;
+    // What the title set so far, on the new host list.
+    if let Some(host) = list.host.as_ref() {
+        list.state.lock().unwrap_or_else(|e| e.into_inner()).replay(host);
+        crate::query::take_over(host, open);
+        replay_open_pix_if(list, host, crate::pix::forward_enabled());
+    }
+}
+
 /// A host list open for recording on one of this thread's allocators (for
 /// the part after a cut): one that has run, or a new one.
 fn fresh_list() -> Option<crate::host::HostList> {
@@ -472,6 +557,9 @@ fn spare_list() -> Option<crate::host::HostList> {
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    // `CLANCY_COMMAND_MEMORY` (`crate::arc`): every host list is given back to be used again,
+    // one its submission did not run and one past the idle lists' caps too: none is released.
+    let keep_all = crate::arc::keep_command_memory();
     if crate::perf_flags::opt_list_reuse() {
         let mut states = Vec::with_capacity(lists.len());
         let mut to_idle = Vec::with_capacity(lists.len());
@@ -483,12 +571,12 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 states.push(state);
             }
             drop(_uploads);
-            if !ran.contains(&i) {
+            if !keep_all && !ran.contains(&i) {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
                 continue;
             }
-            if projected >= IDLE_MOST.0 {
+            if !keep_all && projected >= IDLE_MOST.0 {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsOver, 1);
                 continue;
@@ -511,7 +599,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !to_idle.is_empty() {
             let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
             for (host, bytes) in to_idle {
-                if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+                if keep_all || (idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1) {
                     idle.0.push(Idle(host, bytes));
                     idle.1 += bytes;
                 } else {
@@ -533,12 +621,12 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             }
         }
         drop(_uploads);
-        if !ran.contains(&i) {
+        if !keep_all && !ran.contains(&i) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if !keep_all && IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
             continue;
@@ -548,7 +636,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.release();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        if keep_all || (idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1) {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
         } else {
@@ -624,6 +712,7 @@ fn cut_with(
         let waits = std::mem::replace(&mut list.gate, vec![wait]);
         list.earlier.push(Part { waits, host: done });
     }
+    list.cut_units = 0;
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
         list.state
@@ -747,6 +836,7 @@ fn end_at_write_with(
         let waits = std::mem::take(&mut list.gate);
         list.earlier.push(Part { waits, host: done });
     }
+    list.cut_units = 0;
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
         list.state
@@ -1050,6 +1140,7 @@ fn new_list(
         syncs: std::sync::atomic::AtomicU32::new(0),
         open_events: std::sync::Mutex::new(OpenEvents::default()),
         defer: None,
+        cut_units: 0,
     });
     let mut list = list;
     if list.host.is_some() {
@@ -1140,8 +1231,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        list.earlier.clear();
+        keep_parts(std::mem::take(&mut list.earlier));
         list.gate.clear();
+        list.cut_units = 0;
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -1260,6 +1352,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         settle(this);
         return 0;
     }
+    maybe_cut(this, crate::arc::UNITS_CALL);
     // SAFETY: the title passes `count` barriers.
     let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
     if deferring(this).is_some() {
@@ -1281,6 +1374,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 /// [`barrier`] where it is translated.
 fn barriers_now(this: This, barriers: &[Barrier]) {
     if let Some(list) = host_list(this) {
+        list.leave_mesh();
         let mut host: Vec<Barrier> = barriers
             .iter()
             .filter_map(|b| host_barrier(list, b))
@@ -1444,9 +1538,11 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     let _zone = clancy_tracy::zone_fine!("list: copy buffer region");
+    maybe_cut(this, crate::arc::UNITS_CALL);
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
+        && { list.leave_mesh(); true }
         && !crate::rt::size_copied(list, to as usize, from as usize, len)
         && !copy_owned(list, to as u64, from as u64, len)
     {
@@ -1470,6 +1566,7 @@ fn unlike(dst: This, src: This) -> bool {
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _zone = clancy_tracy::zone_fine!("list: copy resource");
+    maybe_cut(this, crate::arc::UNITS_CALL);
     // A resource copied onto itself: D3D12 refuses it (the debug layer
     // calls it an error, a driver may fault); there is nothing to copy.
     if dst == src {
@@ -1478,6 +1575,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let Some(list) = host_list(this) else {
         return;
     };
+    list.leave_mesh();
     if let (Some(to), Some(from)) = (
         crate::resource::host_resource(dst),
         crate::resource::host_resource(src),
@@ -1566,6 +1664,7 @@ extern "system" fn copy_texture_region(
     source_box: *const [u32; 6],
 ) {
     let _zone = clancy_tracy::zone_fine!("list: copy texture region");
+    maybe_cut(this, crate::arc::UNITS_CALL);
     use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
     use windows::core::Interface;
     const FOOTPRINT: u32 = 1;
@@ -1575,6 +1674,7 @@ extern "system" fn copy_texture_region(
     }) else {
         return;
     };
+    list.leave_mesh();
     let Some(to) = crate::resource::host_resource(dst.resource) else {
         // Texture to buffer: a read back. The list copies the texels
         // into a host buffer of ours; once it has run they go to the
@@ -1907,6 +2007,7 @@ pub(crate) fn copy_into_block(
     let (Some(list), Some(copy)) = (host_list(this), crate::resource::host_copy(resource)) else {
         return false;
     };
+    list.leave_mesh();
     let texture = &copy.texture;
     // The title's `gctx_copy_from_texture_memory_q` uses `CopyMemoryToMemoryX`
     // on the console and may not transition the texture into a copy-source
@@ -1986,12 +2087,14 @@ extern "system" fn resolve(
     format: u32,
 ) {
     let _zone = clancy_tracy::zone_fine!("list: resolve");
+    maybe_cut(this, crate::arc::UNITS_CALL);
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
             crate::resource::host_resource(src),
         )
     {
+        list.leave_mesh();
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
@@ -2055,10 +2158,12 @@ extern "system" fn clear_rtv(
     rects: *const Rect,
 ) {
     let _zone = clancy_tracy::zone_fine!("list: clear");
+    maybe_cut(this, crate::arc::UNITS_CALL);
     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
     else {
         return;
     };
+    list.leave_mesh();
     let (Some(texture), Some(host)) = (
         crate::resource::host_resource(record.resource),
         crate::host::host(),
@@ -2111,6 +2216,7 @@ extern "system" fn clear_dsv(
     rects: *const Rect,
 ) {
     let _zone = clancy_tracy::zone_fine!("list: clear");
+    maybe_cut(this, crate::arc::UNITS_CALL);
     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
     let Some(planes) = depth_clear_planes(flags) else {
         return;
@@ -2119,6 +2225,7 @@ extern "system" fn clear_dsv(
     else {
         return;
     };
+    list.leave_mesh();
     let (Some(texture), Some(host)) = (
         crate::resource::host_resource(record.resource),
         crate::host::host(),
@@ -2162,6 +2269,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
     if let Some(list) = host_list(this)
         && dst != 0
         && src != 0
+        && { list.leave_mesh(); true }
         && !copy_owned(list, dst, src, len)
     {
         let len = len as usize;
@@ -2237,6 +2345,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    maybe_cut(this, crate::arc::UNITS_CALL);
     if let Some(host) = host_list(this) {
         crate::query::begin(host, heap, kind, index);
     }
@@ -2367,6 +2476,7 @@ extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64
         unsafe { &*this.cast::<List>() }.syncs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     if let Some(list) = host_list(this) {
+        list.leave_mesh();
         #[cfg(feature = "diagnostics")]
         crate::barriers::sync_seen(list, false, flags, control, "a global barrier ALL>ALL access COMMON>COMMON");
         crate::barriers::sync_wait(list);
@@ -2739,6 +2849,7 @@ mod state {
         if put(this, &Rec::Draw { vertices, instances, first, first_instance }, &[]) {
             return;
         }
+        super::maybe_cut(this, crate::arc::UNITS_DRAW);
         with_state(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
@@ -2749,6 +2860,7 @@ mod state {
         if put(this, &Rec::Dispatch { x, y, z, threads: false }, &[]) {
             return;
         }
+        super::maybe_cut(this, crate::arc::UNITS_DRAW);
         with_state(this, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
@@ -2757,6 +2869,7 @@ mod state {
         if put(this, &Rec::Dispatch { x, y, z, threads }, &[]) {
             return;
         }
+        super::maybe_cut(this, crate::arc::UNITS_DRAW);
         with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
@@ -2771,6 +2884,7 @@ mod state {
         if put(this, &Rec::DispatchMesh { x }, &[]) {
             return;
         }
+        super::maybe_cut(this, crate::arc::units_mesh());
         with_state(this, |list, s| s.dispatch_mesh(list, x));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
@@ -2793,6 +2907,7 @@ mod state {
         if put(this, &Rec::DispatchMesh { x }, &[]) {
             return;
         }
+        super::maybe_cut(this, crate::arc::units_mesh());
         with_state(this, |list, s| s.dispatch_mesh(list, x));
     }
     pub(super) extern "system" fn draw_indexed(
@@ -2808,6 +2923,7 @@ mod state {
         if put(this, &Rec::DrawIndexed { indices, instances, first, base, first_instance }, &[]) {
             return;
         }
+        super::maybe_cut(this, crate::arc::UNITS_DRAW);
         with_state(this, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
@@ -2895,7 +3011,9 @@ extern "system" fn execute_indirect(
     {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
+        const MESH: u32 = 10;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+        maybe_cut(this, if kind == MESH { crate::arc::units_mesh() } else { crate::arc::UNITS_DRAW });
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
             if kind != DISPATCH {
@@ -3171,6 +3289,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if count == 0 {
         return;
     }
+    maybe_cut(this, crate::arc::UNITS_CALL);
     if deferring(this).is_some() {
         thread_local! {
             /// The groups' copy and the resources they name, reused.
@@ -3192,6 +3311,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
 /// [`barrier_groups`] where it is translated (`count` above 0).
 fn barrier_groups_now(this: This, count: u32, groups: *const u8) {
     if let Some(list) = host_list(this) {
+        list.leave_mesh();
         let _orders = crate::barriers::title_groups(list, count, groups);
         #[cfg(feature = "diagnostics")]
         if _orders {
@@ -3612,6 +3732,7 @@ mod pix_table_tests {
             syncs: std::sync::atomic::AtomicU32::new(0),
             open_events: std::sync::Mutex::new(OpenEvents::default()),
             defer: None,
+            cut_units: 0,
         })
     }
 
@@ -3713,7 +3834,8 @@ mod pix_table_tests {
             vec![
                 MockListPixOp::BeginEvent("Frame".to_owned()),
                 MockListPixOp::BeginEvent("Shadows".to_owned()),
-                MockListPixOp::SetMarker("Cascade0".to_owned()),
+                // With device-removed data on (the default) the marker says it is the title's.
+                MockListPixOp::SetMarker(if crate::host::dred_on() { "pix: Cascade0" } else { "Cascade0" }.to_owned()),
                 MockListPixOp::EndEvent,
                 MockListPixOp::EndEvent,
                 MockListPixOp::Close,

@@ -777,5 +777,345 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     },
     Code { len: 2240, fnv: 0x344d95a200f626b7, every_host: true, from: 0x798, to: 0x79c,
         words: &[0x9304_0D0C] }, // s_mul_i32 s4, s12, s13 (the list stride)
+    // The reflections' temporal resolves, CS_TemporalResolve2_Opaque_FrameStatistics
+    // (71883e40620a567a) and TemporalResolve1_Alpha (34992f2b65a789a5): the cache of reflection
+    // texels a thread group keeps in LDS, made to hold what a group reads when the reflections
+    // are traced at the screen's resolution (`global_illumination_quality` ultra). The console
+    // runs both with the reflections at half resolution only, and its builds of them have the
+    // cache that fits that. These rules and their entries of `by_hash::LDS_BYTES` hold unless
+    // `CLANCY_GI_REFLECT_FIX=0` (`by_hash::gi_reflect_fix`).
+    //
+    // 71883e40620a567a. A group is 8 x 8 pixels, a quarter of a tile. `s46` is
+    // `round(screen width / reflection width)` (0x168-0x198): 2 on the console, 1 at ultra. The
+    // cache starts at texel `v8, v9 = (pixel & -8) / s46 - 2` (0x16c-0x25c): the group's texels
+    // and two more on each side, for the neighbourhood a pixel filters. The fill (0x2a0-0x48c,
+    // `for (i = thread; i < 64; i += 64)`: one pass) takes the texel at (x, y) = (i & 7, i >> 3)
+    // from there and stores it as entry `x * 8 + y`: the colour's three dwords at
+    // 260 + 12 * entry, the sample's position at 4 + 4 * entry. A pixel then reads the entry of
+    // its own texel, `x, y = v12, v11 = texel - v8, v9` (0x624, 0x630; the read at 0x668-0x684,
+    // made by every pixel when `s52 == s40`, 0x58c), and those of the texels up to two away
+    // (0x6c4-0xc1c: `s12` = -2..2 on x, five reads on y), each as `(x << 3) + y`.
+    //
+    // At half resolution a group lies on 4 x 4 texels: x and y are 2..5, with the neighbours
+    // 0..7, the 64 entries. At full resolution it lies on 8 x 8: x and y are 2..9, with the
+    // neighbours 0..11. A pixel in the group's columns 6 and 7 then reads entries 66 and up,
+    // which nothing wrote, as its own texel, and one in rows 6 and 7 reads
+    // `(x + 1) * 8 + (y - 8)`, the texel a column on and eight rows up; a position read at
+    // 4 + 4 * entry from entry 64 on is a colour's dword. On the screen: dark vertical lines and
+    // fainter horizontal ones every 8 pixels of the render resolution, on every surface with
+    // reflections.
+    //
+    // The layer's cache has 16 entries a column: entry `x * 16 + y`, with (x, y) =
+    // (i & 15, i >> 4) for i below 192 (three passes: x 0..15, y 0..11), which holds the texels
+    // either resolution reads, each at the (x, y) the console's code has it at. The colours stay
+    // at 260 + 12 * entry (entries to 255: up to byte 3332) and the positions go behind them, at
+    // 3332 + 4 * entry (up to 4356); `LDS_BYTES` gives both programs the 4,608 bytes that takes
+    // (their headers allocate 1,536). The words changed are the fill's two that make (x, y), its
+    // test, every `<< 3` that makes an entry of an x (not the `<< 3` of `entry * 12`, which
+    // follows a `v_lshlrev_b32 .., 2, entry` each time), and the offset of every access to a
+    // position; the stores and reads of colours, and LDS[0], are as they were.
+    //
+    // The fill's test, `v_cmpx_gt_u32 exec, 0xffffffc0, v7` (0x480), puts in EXEC the threads
+    // that leave the loop (those whose index plus 64 does not wrap: all, after the first pass);
+    // `v_cmpx_le_u32 exec, 128, v7` puts them there in the pass of index 128 + thread, so every
+    // thread makes three passes. `v7` then holds that index, and is next written at 0x4a4 with
+    // nothing reading it before. A group fills 192 entries where it filled 64, at half
+    // resolution too, where it reads 64 of them.
+    //
+    // 34992f2b65a789a5: the same cache and layout, filled at 0x2c8-0x484 ((x, y) at 0x2d0 and
+    // 0x2d4, the entry at 0x39c, the test at 0x478; `v6`, the index, is next written at 0x490).
+    // Its texels are the reflection's (`s10`, 0x150-0x194, is the screen's width over the
+    // reflection's), or every second one of them when LDS[0], a bit for each 2 x 2 block of the
+    // group's pixels (0x110-0x138), has fewer than five bits set (`s30` = 2, 0x164-0x198). The
+    // cache starts at `v1, v10 = (pixel & -8) / (s10 * s30) - 2` (0x19c-0x270), and a pixel's own
+    // entry is at `x, y = v7, v8 = (texel >> (s30 - 1)) - v1, v10` (0x770-0x79c): 2..9 when
+    // `s10 * s30` is 1. The reads: the pixel's own (0x8c8); three a pass of `s10` = -1..1 (0xa48,
+    // 0xb6c, 0xc98: x and y up to two away); and those of the passes of `s14` and `s10` = -1..1
+    // at 0xdc0-0x1340 (one or two away: `v26` and `v25` are a pass's two `x << 3`, 0xdd8 and
+    // 0xddc, and the position's entry is made at 0x1008 and 0x12b8).
+    //
+    // 71883e40620a567a: the fill's (x, y).
+    Code {
+        len: 8512,
+        fnv: 0x425f_4f8e_ab8c_7578,
+        from: 0x2a8,
+        to: 0x2b0,
+        every_host: true,
+        words: &[
+            0x3616_0E8F, // 2a8 v_and_b32 v11, 15, v7 (7): x
+            0x2C18_0E84, // 2ac v_lshrrev_b32 v12, 4, v7 (3): y
+        ],
+    },
+    Code {
+        len: 8512,
+        fnv: 0x425f_4f8e_ab8c_7578,
+        from: 0x3a8,
+        to: 0x3b0,
+        every_host: true,
+        words: &[
+            0xD746_000B, // 3a8 v_lshl_add_u32 v11, v11, 4, v12 (3): the entry written
+            0x0431_090B,
+        ],
+    },
+    // The position's store, and the fill's test: three passes.
+    Code {
+        len: 8512,
+        fnv: 0x425f_4f8e_ab8c_7578,
+        from: 0x478,
+        to: 0x488,
+        every_host: true,
+        words: &[
+            0xD834_0D04, // 478 ds_write_b32 v19, v12 offset:3332 (offset:4): the position
+            0x0000_0C13,
+            0x7DA6_0EFF, // 480 v_cmpx_le_u32 exec, 128, v7 (v_cmpx_gt_u32 exec, 0xffffffc0, v7)
+            0x0000_0080,
+        ],
+    },
+    // The reads.
+    Code {
+        len: 8512,
+        fnv: 0x425f_4f8e_ab8c_7578,
+        from: 0x668,
+        to: 0x670,
+        every_host: true,
+        words: &[
+            0xD746_0006, // 668 v_lshl_add_u32 v6, v12, 4, v11 (3): the pixel's own entry
+            0x042D_090C,
+        ],
+    },
+    Code {
+        len: 8512,
+        fnv: 0x425f_4f8e_ab8c_7578,
+        from: 0x7e8,
+        to: 0x7f0,
+        every_host: true,
+        words: &[
+            0xD747_0027, // 7e8 v_add_lshl_u32 v39, s12, v12, 4 (3): the entries of column x + s12
+            0x0212_180C,
+        ],
+    },
+    Code {
+        len: 8512,
+        fnv: 0x425f_4f8e_ab8c_7578,
+        from: 0x868,
+        to: 0x870,
+        every_host: true,
+        words: &[
+            0xD8D8_0D04, // 868 ds_read_b32 v43, v43 offset:3332 (offset:4)
+            0x2B00_002B,
+        ],
+    },
+    Code {
+        len: 8512,
+        fnv: 0x425f_4f8e_ab8c_7578,
+        from: 0x938,
+        to: 0x940,
+        every_host: true,
+        words: &[
+            0xD8D8_0D04, // 938 ds_read_b32 v43, v43 offset:3332 (offset:4)
+            0x2B00_002B,
+        ],
+    },
+    Code {
+        len: 8512,
+        fnv: 0x425f_4f8e_ab8c_7578,
+        from: 0xa08,
+        to: 0xa10,
+        every_host: true,
+        words: &[
+            0xD8D8_0D04, // a08 ds_read_b32 v43, v43 offset:3332 (offset:4)
+            0x2B00_002B,
+        ],
+    },
+    Code {
+        len: 8512,
+        fnv: 0x425f_4f8e_ab8c_7578,
+        from: 0xad8,
+        to: 0xae0,
+        every_host: true,
+        words: &[
+            0xD8D8_0D04, // ad8 ds_read_b32 v43, v43 offset:3332 (offset:4)
+            0x2B00_002B,
+        ],
+    },
+    Code {
+        len: 8512,
+        fnv: 0x425f_4f8e_ab8c_7578,
+        from: 0xba4,
+        to: 0xbac,
+        every_host: true,
+        words: &[
+            0xD8D8_0D04, // ba4 ds_read_b32 v42, v42 offset:3332 (offset:4)
+            0x2A00_002A,
+        ],
+    },
+    // 34992f2b65a789a5: the fill's (x, y).
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x2d0,
+        to: 0x2d8,
+        every_host: true,
+        words: &[
+            0x361C_0C8F, // 2d0 v_and_b32 v14, 15, v6 (7): x
+            0x2C1E_0C84, // 2d4 v_lshrrev_b32 v15, 4, v6 (3): y
+        ],
+    },
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x39c,
+        to: 0x3a4,
+        every_host: true,
+        words: &[
+            0xD746_000E, // 39c v_lshl_add_u32 v14, v14, 4, v15 (3): the entry written
+            0x043D_090E,
+        ],
+    },
+    // The position's store, and the fill's test: three passes.
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x470,
+        to: 0x480,
+        every_host: true,
+        words: &[
+            0xD834_0D04, // 470 ds_write_b32 v21, v15 offset:3332 (offset:4): the position
+            0x0000_0F15,
+            0x7DA6_0CFF, // 478 v_cmpx_le_u32 exec, 128, v6 (v_cmpx_gt_u32 exec, 0xffffffc0, v6)
+            0x0000_0080,
+        ],
+    },
+    // The reads.
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x8c8,
+        to: 0x8d0,
+        every_host: true,
+        words: &[
+            0xD746_0009, // 8c8 v_lshl_add_u32 v9, v7, 4, v8 (3): the pixel's own entry
+            0x0421_0907,
+        ],
+    },
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0xa48,
+        to: 0xa50,
+        every_host: true,
+        words: &[
+            0xD747_001B, // a48 v_add_lshl_u32 v27, v27, v7, 4 (3)
+            0x0212_0F1B,
+        ],
+    },
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0xab0,
+        to: 0xab8,
+        every_host: true,
+        words: &[
+            0xD8D8_0D04, // ab0 ds_read_b32 v30, v30 offset:3332 (offset:4)
+            0x1E00_001E,
+        ],
+    },
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0xb6c,
+        to: 0xb74,
+        every_host: true,
+        words: &[
+            0xD746_001E, // b6c v_lshl_add_u32 v30, v27, 4, v8 (3)
+            0x0421_091B,
+        ],
+    },
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0xbd0,
+        to: 0xbd8,
+        every_host: true,
+        words: &[
+            0xD8D8_0D04, // bd0 ds_read_b32 v30, v30 offset:3332 (offset:4)
+            0x1E00_001E,
+        ],
+    },
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0xc98,
+        to: 0xca0,
+        every_host: true,
+        words: &[
+            0xD747_001C, // c98 v_add_lshl_u32 v28, v28, v7, 4 (3)
+            0x0212_0F1C,
+        ],
+    },
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0xd00,
+        to: 0xd08,
+        every_host: true,
+        words: &[
+            0xD8D8_0D04, // d00 ds_read_b32 v30, v30 offset:3332 (offset:4)
+            0x1E00_001E,
+        ],
+    },
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0xdd8,
+        to: 0xde0,
+        every_host: true,
+        words: &[
+            0x3434_2E84, // dd8 v_lshlrev_b32 v26, 4, v23 (3): column x + s14
+            0x3432_3084, // ddc v_lshlrev_b32 v25, 4, v24 (3): column x + 2 * s14
+        ],
+    },
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x1008,
+        to: 0x100c,
+        every_host: true,
+        words: &[
+            0x343E_3E84, // 1008 v_lshlrev_b32 v31, 4, v31 (3): the column of the position read
+        ],
+    },
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x1020,
+        to: 0x1028,
+        every_host: true,
+        words: &[
+            0xD8D8_0D04, // 1020 ds_read_b32 v27, v27 offset:3332 (offset:4)
+            0x1B00_001B,
+        ],
+    },
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x12b8,
+        to: 0x12bc,
+        every_host: true,
+        words: &[
+            0x343E_3E84, // 12b8 v_lshlrev_b32 v31, 4, v31 (3): the same in the pass's second half
+        ],
+    },
+    Code {
+        len: 9728,
+        fnv: 0x4a91_3b36_d8c4_f41d,
+        from: 0x12d0,
+        to: 0x12d8,
+        every_host: true,
+        words: &[
+            0xD8D8_0D04, // 12d0 ds_read_b32 v27, v27 offset:3332 (offset:4)
+            0x1B00_001B,
+        ],
+    },
 ]
 }

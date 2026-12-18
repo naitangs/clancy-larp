@@ -82,7 +82,7 @@ fn adapter_ids(device: &ID3D12Device) -> Option<(u32, u32)> {
     unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
         let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(device.GetAdapterLuid()).ok()?;
-        let desc = adapter.GetDesc1().ok()?;
+        let desc = crate::realcard::desc1(&adapter).ok()?;
         Some((desc.VendorId, desc.DeviceId))
     }
 }

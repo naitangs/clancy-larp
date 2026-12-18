@@ -59,6 +59,7 @@ const SCOPED: &[&str] = &[
 ];
 const AUX: &[&str] = &[
     "emit/buffer_tests.rs",
+    "emit/gi_reflect_tests.rs",
     "emit/host.rs",
     "emit/omm.rs",
     "emit/omm_bake.rs",

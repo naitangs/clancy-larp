@@ -126,7 +126,7 @@ impl Target {
             Target::DlssRr => Some("off"),
             Target::TitleDenoisers => Some("on"),
             Target::UpscalerScale => Some("performance"),
-            Target::Sharpening => Some("off"),
+            Target::Sharpening => Some("0.2"),
             Target::Exposure => Some("0.0 EV"),
             Target::Borderless => Some("as the window is (Alt+Enter switches)"),
             Target::HdrOutput => Some("off"),
@@ -144,7 +144,8 @@ impl Target {
             Target::Language => Some("English"),
             Target::FirstPerson => Some("off"),
             Target::WeatherFix => Some("off"),
-            Target::Vignette | Target::FilmGrain | Target::LensFlares | Target::DepthOfField => Some("on"),
+            Target::Vignette => Some("off"),
+            Target::FilmGrain | Target::LensFlares | Target::DepthOfField => Some("on"),
             Target::VSync => Some("off"),
             Target::Fov(_) => Some("the title's own"),
             Target::Crowd | Target::Traffic => Some("100%"),
@@ -211,6 +212,27 @@ pub fn size_of(v: f64) -> (u32, u32) {
     let n = v as u64;
     ((n >> 16) as u32, (n & 0xFFFF) as u32)
 }
+
+/// Why the upscaler and its render size wait for the next start. Changed
+/// while the title runs, they take the title's frame reset, and that
+/// reset crashed the title inside one of its own reset callbacks
+/// (+0x577d3c0, called by the callback loop at +0x24735e1): reading
+/// through a null object at +0x577d480 after a single change of upscaler
+/// and after four changes of render size in a row, and at +0x577d579, a
+/// call of the same callback, in one of our reports. The other options
+/// that take a frame reset were changed live in reports without a crash.
+pub const UPSCALER_AT_START: &str = "the title's frame reset for a change while it runs crashed it";
+
+/// Why the see-through tinted shadows, the long shadows and the particle
+/// shadows wait for the next start. Each frame the shadow pass (+0x7b4fc0)
+/// sets a flag from the settings (+0x7b57c0) and, when set, reads a
+/// texture the title made at start or at a frame reset (`[rip]` at
+/// +0x5339b50, then `[rax+8]` at +0x7b5799). A report switched
+/// `shadow_alpha_tinted_shadows` from off to on while playing and crashed
+/// at once reading address 8 there; another crashed there right after
+/// `shadow_long_shadows` and `shadow_particle_shadows` were switched.
+pub const SHADOW_TEXTURE_AT_START: &str =
+    "the title makes the texture these shadows read only at start; switched while it runs, it crashed";
 
 /// When a changed value reaches the game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -430,7 +452,7 @@ pub const SETTINGS: &[Setting] = &[
         about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside clancy.exe, or CLANCY_DITTOSR_PATH), in place of the title's own, which renders at two thirds of the output size (off).",
         target: Target::Upscaler,
         choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0)],
-        when: When::Reset,
+        when: When::Start(UPSCALER_AT_START),
         env: Some("CLANCY_UPSCALER"),
     },
     Setting {
@@ -447,7 +469,7 @@ pub const SETTINGS: &[Setting] = &[
             c("performance", 0.5),
             c("ultra performance", 1.0 / 3.0),
         ],
-        when: When::Reset,
+        when: When::Start(UPSCALER_AT_START),
         env: Some("CLANCY_UPSCALER_SCALE"),
     },
     Setting {
@@ -727,7 +749,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "vignette",
         page: Page::Picture,
         label: "Vignette",
-        about: "The darkened corners and edges of the picture, also when aiming or moving fast. Off removes them. Game build 1.0.2.1 only.",
+        about: "The darkened corners and edges of the picture, also when aiming or moving fast. Off (the default) removes them; on draws them as the title does. Game build 1.0.2.1 only.",
         target: Target::Vignette,
         choices: SWITCH,
         when: When::Now,
@@ -916,10 +938,10 @@ pub const SETTINGS: &[Setting] = &[
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
     untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
-    untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, When::Now),
+    untested("shadow_alpha_tinted_shadows", "Tinted see-through shadows", "Tinted shadows of see-through surfaces.", 0x5a0, Kind::Bool, SWITCH, When::Start(SHADOW_TEXTURE_AT_START)),
     untested("shadow_grass_shadows", "Grass shadows", "Quality of grass shadows.", 0x5a4, Kind::I32, QUALITY, When::Now),
-    untested("shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Now),
-    untested("shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, When::Now),
+    untested("shadow_long_shadows", "Long shadows", "Long shadows.", 0x5a8, Kind::Bool, SWITCH, When::Start(SHADOW_TEXTURE_AT_START)),
+    untested("shadow_particle_shadows", "Particle shadows", "Shadows of particles.", 0x5a9, Kind::Bool, SWITCH, When::Start(SHADOW_TEXTURE_AT_START)),
     untested("shadow_soft_shadows", "Soft shadows", "Soft shadows.", 0x5ac, Kind::I32, QUALITY, When::Reset),
     untested("sharpen_intensity", "Sharpening strength (adv.)", "A second sharpening strength, of the advanced part; no reader of it was found.", 0x5b4, Kind::F32, &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.25", 1.25), c("1.5", 1.5), c("2", 2.0)], When::Now),
     untested("ssro_sample_count", "Screen-space samples", "Samples of the screen-space reflection and occlusion.", 0x5b8, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("4", 4.0), c("8", 8.0)], When::Now),
@@ -1000,8 +1022,9 @@ mod picture_effect_tests {
             assert_eq!(s.env, None);
             assert_eq!(s.when, When::Now);
             assert_eq!(s.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("off", 0.0), ("on", 1.0)]);
-            // Left at default, the effect is as the title draws it.
-            assert_eq!(target.layer_default(), Some("on"));
+            // Left at default, the effect is as the title draws it, but for the vignette,
+            // which is left out unless asked for.
+            assert_eq!(target.layer_default(), Some(if key == "vignette" { "off" } else { "on" }));
             assert!(!target.in_block());
         }
     }

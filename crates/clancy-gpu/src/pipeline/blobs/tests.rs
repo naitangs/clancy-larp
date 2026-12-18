@@ -621,3 +621,98 @@ fn blob_bytes_that_cannot_be_a_slice_are_none() {
         assert_eq!(checked_bytes(bytes.as_ptr(), bytes.len()), bytes);
     }
 }
+
+/// With the pack: a pipeline's blob goes to the pack, a later store reads it from there, an
+/// entry in a file of its own is still read where the pack lacks it, and a store without the
+/// pack reads the files alone (the pack's entry is made anew, the files' cache unbroken).
+#[test]
+fn the_pack_keeps_new_blobs_and_the_files_are_still_read() {
+    let scratch = Scratch::new();
+    let driver = Driver::default();
+    // An entry of the files, written by a store without the pack.
+    let files = disk(&scratch.0, A);
+    assert!(!driver.request(&files, BLOB_A, false));
+    driver.assert_calls(&[Call::Compiled]);
+    await_persistence(&files, BLOB_A);
+    drop(files);
+
+    let packed = disk(&scratch.0, A).with_pack();
+    assert!(packed.pack.is_some());
+    assert!(packed.on_disk(PSO), "the file of its own is seen");
+    assert!(!driver.request(&packed, BLOB_A, false));
+    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+    // A blob the host refuses is replaced: in the pack, the file left as it was.
+    assert!(!driver.request(&packed, BLOB_B, false));
+    driver.assert_calls(&[Call::Rejected(BLOB_A.to_vec()).map_ref(), Call::Compiled]);
+    let pack = packed.pack.as_ref().unwrap();
+    assert!(matches!(pack.flush_timeout(HANG_GUARD), Ok(true)));
+    assert_eq!(pack.get(&pack_key(PSO)).as_deref(), Some(BLOB_B));
+    assert_eq!(fs::read(entry(&packed)).unwrap(), [header(BLOB_A).as_slice(), BLOB_A].concat());
+    drop(packed);
+
+    let again = disk(&scratch.0, A).with_pack();
+    assert!(!driver.request(&again, BLOB_B, false));
+    driver.assert_calls(&[Call::Accepted(BLOB_B)]);
+    drop(again);
+
+    // Without the pack the file of its own is read, as before it.
+    let files = disk(&scratch.0, A);
+    assert!(!driver.request(&files, BLOB_A, false));
+    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+}
+
+impl Call<Vec<u8>> {
+    fn map_ref(&self) -> Call<&[u8]> {
+        match self {
+            Call::Accepted(blob) => Call::Accepted(blob.as_slice()),
+            Call::Rejected(blob) => Call::Rejected(blob.as_slice()),
+            Call::Compiled => Call::Compiled,
+        }
+    }
+}
+
+/// Made from its blob only: a pipeline with a blob on disk is created from it, one with
+/// none, or while not idle, is passed over and never compiled, and a refused blob is
+/// passed over too.
+#[test]
+fn cached_only_never_compiles() {
+    let scratch = Scratch::new();
+    let driver = Driver::default();
+    let store = disk(&scratch.0, A);
+    let mut limit = 1 << 20;
+    let create = |store: &Store| {
+        pipeline_in(
+            Some(store),
+            PSO,
+            "graphics",
+            |cached| match cached {
+                Some(cached) if cached == BLOB_A => Ok(Arc::<[u8]>::from(cached)),
+                Some(_) => Err(E_INVALIDARG.into()),
+                None => panic!("compiled"),
+            },
+            |pso| Ok(pso.clone()),
+        )
+    };
+    let made = cached_only(&mut limit, || true, || create(&store));
+    assert_eq!(made.unwrap_err().code(), E_ABORT);
+    assert_eq!(limit, 1 << 20, "nothing read");
+    assert!(!driver.request(&store, BLOB_A, false));
+    driver.assert_calls(&[Call::Compiled]);
+    await_persistence(&store, BLOB_A);
+    let made = cached_only(&mut limit, || false, || create(&store));
+    assert_eq!(made.unwrap_err().code(), E_ABORT, "not idle");
+    let made = cached_only(&mut limit, || true, || (create(&store), passed_over()));
+    assert_eq!(&*made.0.unwrap(), BLOB_A);
+    assert!(!made.1);
+    assert_eq!(limit, (1 << 20) - BLOB_A.len());
+    let mut small = BLOB_A.len() - 1;
+    let made = cached_only(&mut small, || true, || create(&store));
+    assert_eq!(made.unwrap_err().code(), E_ABORT, "past the bytes left");
+    // A refused blob is passed over.
+    let refusing = |store: &Store| {
+        pipeline_in(Some(store), PSO, "graphics", |_| Err::<Arc<[u8]>, _>(E_INVALIDARG.into()), |pso| Ok(pso.clone()))
+    };
+    let made = cached_only(&mut limit, || true, || (refusing(&store), passed_over()));
+    assert_eq!(made.0.unwrap_err().code(), E_ABORT);
+    assert!(made.1);
+}

@@ -116,7 +116,26 @@ pub fn first_card_vendor() -> Option<u32> {
     first_card().map(|(vendor, _)| vendor)
 }
 
-/// The vendor and device ids of the first high-performance adapter that is not software.
+/// The shader manifest's profile (`clancy shader-manifest`) the card the host will pick most
+/// likely matches, by its own vendor and device ids: `nvidia`, `intel`, `amd-rdna2` for an RX
+/// 6000 card, `amd` for another AMD card; `None` for none or another vendor. A guess for the
+/// launcher's notice (the profile that holds is the one the host's settings match).
+pub fn first_card_profile() -> Option<&'static str> {
+    profile_of(first_card()?)
+}
+
+fn profile_of((vendor, device): (u32, u32)) -> Option<&'static str> {
+    match vendor {
+        0x10de => Some("nvidia"),
+        0x8086 => Some("intel"),
+        0x1002 if generation(device) == Some(AmdGen::Rdna2) => Some("amd-rdna2"),
+        0x1002 => Some("amd"),
+        _ => None,
+    }
+}
+
+/// The vendor and device ids of the first high-performance adapter that is not software: the
+/// card's own ids (`crate::realcard`), not the ones DXGI may give for a disguised card.
 fn first_card() -> Option<(u32, u32)> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory6};
     // SAFETY: plain DXGI enumeration; nothing is kept.
@@ -125,7 +144,7 @@ fn first_card() -> Option<(u32, u32)> {
         let mut n = 0;
         while let Ok(adapter) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(n, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) {
             n += 1;
-            let Ok(d) = adapter.GetDesc1() else { continue };
+            let Ok(d) = crate::realcard::desc1(&adapter) else { continue };
             if d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
                 continue;
             }
@@ -138,6 +157,16 @@ fn first_card() -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_manifest_profile_a_card_most_likely_matches() {
+        assert_eq!(profile_of((0x1002, 0x73ff)), Some("amd-rdna2")); // RX 6600 XT
+        assert_eq!(profile_of((0x1002, 0x747e)), Some("amd")); // RX 7800 XT
+        assert_eq!(profile_of((0x1002, 0x7550)), Some("amd")); // RX 9070 XT
+        assert_eq!(profile_of((0x10de, 0x2c02)), Some("nvidia"));
+        assert_eq!(profile_of((0x8086, 0xe20b)), Some("intel"));
+        assert_eq!(profile_of((0x1414, 0x8c)), None); // Microsoft's software adapter
+    }
 
     #[test]
     fn generation_by_device_id() {

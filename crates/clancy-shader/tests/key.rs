@@ -16,6 +16,7 @@ fn sample() -> Manifest {
             Profile { name: "nvidia".into(), signature: "s2".into(), settings: "wave=32 nvidia=1 X=\"a b\"".into() },
         ],
         programs: vec![(0x0000_0000_0000_0001, 0), (0x00ff_0000_0000_0000, 3), (0xffff_ffff_ffff_ffff, 1)],
+        by_profile: [(0xffff_ffff_ffff_ffff, vec![("nvidia".to_owned(), 3)])].into_iter().collect(),
     }
 }
 
@@ -35,8 +36,12 @@ fn a_manifest_reads_back_what_it_wrote() {
 fn a_damaged_manifest_verifies_nothing() {
     let text = sample().render();
     for damaged in [
-        text.replace("format 1", "format 2"),
-        text.replace("format 1\n", ""),
+        text.replace("format 2", "format 3"),
+        text.replace("ffffffffffffffff 1 nvidia=3", "ffffffffffffffff 1 nvidia=x"),
+        text.replace("ffffffffffffffff 1 nvidia=3", "ffffffffffffffff nvidia=3 1"),
+        // Format 1 has no epoch by profile.
+        text.replace("format 2", "format 1"),
+        text.replace("format 2\n", ""),
         text.replace("00ff000000000000 3", "00ff000000000000 three"),
         text.replace("00ff000000000000 3", "00ff00000000000 3"),
         text.replace("epoch 3", "epoch x"),
@@ -54,7 +59,13 @@ fn lookups_and_counts() {
     assert_eq!(m.epoch_of(1), Some(0));
     assert_eq!(m.epoch_of(0x00ff_0000_0000_0000), Some(3));
     assert_eq!(m.epoch_of(2), None);
-    assert_eq!(m.changed(), vec![(1, 1), (3, 1)]);
+    assert_eq!(m.changed(), vec![(1, 1), (3, 2)]);
+    // By profile: the AMD host keys the last program at its common epoch, the NVIDIA host at its own.
+    assert_eq!(m.epoch_for(0xffff_ffff_ffff_ffff, "amd"), Some(1));
+    assert_eq!(m.epoch_for(0xffff_ffff_ffff_ffff, "nvidia"), Some(3));
+    assert_eq!(m.epoch_for(2, "amd"), None);
+    assert_eq!(m.changed_for(Some("amd")), vec![(1, 1), (3, 1)]);
+    assert_eq!(m.changed_for(Some("nvidia")), vec![(3, 2)]);
     assert!(m.holds_for("aa11", "s2"));
     assert!(!m.holds_for("aa12", "s2"));
     assert!(!m.holds_for("aa11", "s3"));

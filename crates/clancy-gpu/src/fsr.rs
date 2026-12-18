@@ -265,23 +265,35 @@ fn past_maxima(render: [u32; 2], upscale: [u32; 2], max_render: [u32; 2], max_up
 /// refused it. The next one the runtime records then restarts the history,
 /// as DLSS does (`crate::dlss`'s `History`): what it holds is of a frame
 /// that is not the one before, and FSR would carry it on (smears of bright,
-/// moving lights). After VODKA and VIctory Bogdy.
+/// moving lights). So does one more than a second after the last recorded
+/// (a pause or a menu: `crate::dlss::LastRun`).
 #[derive(Default)]
-struct Gap(AtomicBool);
+struct Gap {
+    missed: AtomicBool,
+    last: crate::dlss::LastRun,
+}
 
 impl Gap {
     /// A dispatch did not reach the runtime.
     fn missed(&self) {
-        self.0.store(true, Relaxed);
+        self.missed.store(true, Relaxed);
     }
 
-    /// `dispatch`, told whether to restart the history: when the title asks
-    /// or a frame was missed since the last dispatch recorded. Called under
-    /// the context's lock, which orders it with the other dispatches.
-    fn record(&self, title_reset: bool, dispatch: impl FnOnce(bool) -> u32) -> (u32, bool) {
-        let reset = title_reset || self.0.load(Relaxed);
+    /// Whether the history restarts at `now_us` only for being old (no
+    /// dispatch missed since the last recorded).
+    fn paused(&self, now_us: u64) -> bool {
+        !self.missed.load(Relaxed) && self.last.stale(now_us)
+    }
+
+    /// `dispatch` at `now_us` ([`crate::host::now_us`]), told whether to
+    /// restart the history: when the title asks, a frame was missed since
+    /// the last dispatch recorded, or that one is over a second old. Called
+    /// under the context's lock, which orders it with the other dispatches.
+    fn record(&self, title_reset: bool, now_us: u64, dispatch: impl FnOnce(bool) -> u32) -> (u32, bool) {
+        let reset = title_reset || self.missed.load(Relaxed) || self.last.stale(now_us);
         let result = dispatch(reset);
-        self.0.store(result != ffx::OK, Relaxed);
+        self.missed.store(result != ffx::OK, Relaxed);
+        self.last.ran(now_us);
         (result, reset)
     }
 }
@@ -624,8 +636,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         // The host resources first: finding an input may record the copy
         // that fills a view placed over another texture in another format
         // (`crate::texture::alias`), which has to stand before the
-        // transitions below, not after them (vodka-rdna 1.4.1-pre.2,
-        // through VIctory Bogdy).
+        // transitions below, not after them.
         let host: Vec<_> = (0..7)
             .map(|i| match i {
                 OUTPUT => crate::dlss::output_resource(list, named[i]),
@@ -678,15 +689,24 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     d.pre_exposure = pre_exposure;
                 }
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
-            result = Some(runtime.gap.record(title.reset != 0, |reset| {
+            let now_us = crate::host::now_us();
+            let paused = runtime.gap.paused(now_us);
+            result = Some(runtime.gap.record(title.reset != 0, now_us, |reset| {
                 if reset && title.reset == 0 {
                     // Said for the first few: a release build counts resets nowhere else.
                     static SAID: AtomicU64 = AtomicU64::new(0);
                     if SAID.fetch_add(1, Relaxed) < 3 {
-                        tracing::info!(
-                            "upscaler (FidelityFX): history restarted, the runtime did not get the dispatch before this one \
-                             (said 3 times at most)"
-                        );
+                        if paused {
+                            tracing::info!(
+                                "upscaler (FidelityFX): history restarted after more than a second unused (said 3 times \
+                                 at most)"
+                            );
+                        } else {
+                            tracing::info!(
+                                "upscaler (FidelityFX): history restarted, the runtime did not get the dispatch before \
+                                 this one (said 3 times at most)"
+                            );
+                        }
                     }
                 }
                 d.reset = u8::from(reset);
@@ -776,7 +796,7 @@ mod tests {
     #[test]
     fn a_missed_or_refused_dispatch_restarts_the_next_ones_history() {
         let gap = Gap::default();
-        let reset = |gap: &Gap, title: bool, result: u32| gap.record(title, |_| result).1;
+        let reset = |gap: &Gap, title: bool, result: u32| gap.record(title, 0, |_| result).1;
         // The title's own reset passes through.
         assert!(!reset(&gap, false, ffx::OK));
         assert!(reset(&gap, true, ffx::OK));
@@ -793,11 +813,34 @@ mod tests {
         // The dispatch is told the reset it is recorded with.
         gap.missed();
         let mut told = None;
-        gap.record(false, |r| {
+        gap.record(false, 0, |r| {
             told = Some(r);
             ffx::OK
         });
         assert_eq!(told, Some(true));
+    }
+
+    #[test]
+    fn a_dispatch_over_a_second_after_the_last_recorded_restarts_the_history() {
+        let gap = Gap::default();
+        let reset = |gap: &Gap, title: bool, now_us: u64| gap.record(title, now_us, |_| ffx::OK).1;
+        // The first dispatch: nothing recorded before, no pause.
+        assert!(!gap.paused(9_000_000));
+        assert!(!reset(&gap, false, 9_000_000));
+        assert!(!reset(&gap, false, 9_016_000));
+        // Exactly a second later: kept.
+        assert!(!reset(&gap, false, 10_016_000));
+        // A pause: restarted once.
+        assert!(gap.paused(11_016_001));
+        assert!(reset(&gap, false, 11_016_001));
+        assert!(!gap.paused(11_032_001));
+        assert!(!reset(&gap, false, 11_032_001));
+        // A missed dispatch during a pause is said as the miss.
+        gap.missed();
+        assert!(!gap.paused(20_000_000));
+        assert!(reset(&gap, false, 20_000_000));
+        // Recorded by another thread after this one read the clock: no pause.
+        assert!(!reset(&gap, false, 19_000_000));
     }
 
     #[test]

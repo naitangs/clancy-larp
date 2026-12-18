@@ -288,6 +288,17 @@ fn open_with<T>(
     with: impl FnOnce(&ID3D12CommandAllocator) -> windows::core::Result<T>,
 ) -> windows::core::Result<(Lease, T)> {
     let frame = crate::queue::presented();
+    // `CLANCY_ALLOCATOR_PER_LIST` (`crate::arc`, an Intel card under Windows by default): an
+    // allocator for this list alone, as for a list of a thread that is ending, so its command
+    // memory holds this list's commands only. Every other card shares as below.
+    if crate::arc::allocator_per_list() {
+        let pooled = take(kind, false)?;
+        claim(&pooled, frame);
+        let lease = Lease { pooled, recording: AtomicBool::new(true) };
+        COUNTS[LISTS].fetch_add(1, Relaxed);
+        let made = with(&lease.pooled.allocator)?;
+        return Ok((lease, made));
+    }
     let pooled = TAKEN
         .try_with(|taken| -> windows::core::Result<Arc<Pooled>> {
             let mut taken = taken.borrow_mut();

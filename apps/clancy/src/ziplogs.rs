@@ -345,6 +345,83 @@ fn add_text_file(entries: &mut Vec<(String, Vec<u8>)>, zip_name: String, path: &
     }
 }
 
+/// The folders a user's own folder lies in, as a binary file may hold them
+/// (lower case): the user's name after them is masked ([`mask_binary`]).
+const PROFILE_PARENTS: [&str; 4] = ["\\users\\", "/users/", "\\home\\", "/home/"];
+
+/// Masks, in a binary file (the crash dump), the name of a user's folder
+/// after one of [`PROFILE_PARENTS`] or after the folder the user's own
+/// profile (`profile`) lies in, as 8-bit and as UTF-16 text, with `_` of the
+/// same length: the file's layout stays as it was.
+fn mask_binary(bytes: &mut [u8], profile: Option<&str>) {
+    let mut parents: Vec<Vec<u16>> = PROFILE_PARENTS.iter().map(|p| p.encode_utf16().collect()).collect();
+    if let Some(parent) = profile
+        .map(|p| p.trim_end_matches(['\\', '/']))
+        .and_then(|p| p.rfind(['\\', '/']).map(|at| &p[..=at]))
+        .filter(|p| p.len() > 1)
+    {
+        parents.push(parent.to_ascii_lowercase().encode_utf16().collect());
+    }
+    for width in [1, 2] {
+        for parent in &parents {
+            mask_after(bytes, parent, width);
+        }
+    }
+}
+
+/// [`mask_binary`] for one folder `parent` (lower case), its text `width`
+/// bytes a character (1: 8-bit, 2: UTF-16 little-endian).
+fn mask_after(bytes: &mut [u8], parent: &[u16], width: usize) {
+    const LONGEST_NAME: usize = 64;
+    if width == 1 && parent.iter().any(|&u| u >= 0x80) {
+        return;
+    }
+    let unit = |bytes: &[u8], at: usize| -> Option<u16> {
+        match width {
+            1 => bytes.get(at).map(|&b| u16::from(b)),
+            _ => Some(u16::from_le_bytes([*bytes.get(at)?, *bytes.get(at + 1)?])),
+        }
+    };
+    let lower = |u: u16| if (u16::from(b'A')..=u16::from(b'Z')).contains(&u) { u + 32 } else { u };
+    let span = parent.len() * width;
+    let mut at = 0;
+    while at + span <= bytes.len() {
+        if !parent.iter().enumerate().all(|(i, &p)| unit(bytes, at + i * width).map(lower) == Some(p)) {
+            at += 1;
+            continue;
+        }
+        let name = at + span;
+        let mut end = name;
+        while (end - name) / width < LONGEST_NAME
+            && let Some(u) = unit(bytes, end)
+            && u >= 0x20
+            && u != 0x7f
+            && !matches!(u, 0x5c | 0x2f | 0x22 | 0x3a)
+        {
+            end += width;
+        }
+        // The name ends at a separator, a quote or the string's end.
+        if end > name && (end - name) / width < LONGEST_NAME {
+            for c in bytes[name..end].chunks_exact_mut(width) {
+                c[0] = b'_';
+                if width == 2 {
+                    c[1] = 0;
+                }
+            }
+        }
+        at = end.max(at + 1);
+    }
+}
+
+/// Adds the binary file at `path`, its user names masked ([`mask_binary`]),
+/// to `entries` as `zip_name`; a file that cannot be read is left out.
+fn add_binary_file(entries: &mut Vec<(String, Vec<u8>)>, zip_name: String, path: &Path) {
+    if let Ok(mut bytes) = fs::read(path) {
+        mask_binary(&mut bytes, own_profile());
+        entries.push((zip_name, bytes));
+    }
+}
+
 /// Chooses a fresh archive name without replacing an earlier diagnostic bundle.
 fn next_zip_path(out_dir: &Path, stamp: u64) -> PathBuf {
     let first = out_dir.join(format!("clancy-logs-{stamp}.zip"));
@@ -660,7 +737,8 @@ pub fn run() -> Result<()> {
         add_file("controls.ini".to_owned(), &controls);
     }
 
-    // 3. data\*\crashes.log & settings.ini
+    // 3. data\*\crashes.log & settings.ini, and the crash dump where one is
+    let mut dumps = Vec::new();
     for (prefix, data_dir) in data_dirs(configured, env_set, root) {
         if let Ok(rd) = fs::read_dir(&data_dir) {
             for ent in rd.flatten() {
@@ -673,9 +751,16 @@ pub fn run() -> Result<()> {
                             add_file(format!("{prefix}/{title_id}/{fname}"), &p);
                         }
                     }
+                    let dump = sub.join("crash.dmp");
+                    if dump.is_file() {
+                        dumps.push((format!("{prefix}/{title_id}/crash.dmp"), dump));
+                    }
                 }
             }
         }
+    }
+    for (name, dump) in dumps {
+        add_binary_file(&mut entries, name, &dump);
     }
 
     // 4. the text files beside the compiled pipelines
@@ -1200,5 +1285,52 @@ mod contents_tests {
             ]
         );
         assert!(PIPELINE_NOTES.contains(&"static-samplers.txt"));
+    }
+}
+
+#[cfg(test)]
+mod binary_tests {
+    use super::mask_binary;
+
+    fn utf16(text: &str) -> Vec<u8> {
+        text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+
+    /// The user's name is masked in a dump's module paths, 8-bit and UTF-16,
+    /// at any alignment, and the file keeps its length.
+    #[test]
+    fn user_names_in_a_binary_file_are_masked_in_place() {
+        let mut bytes = vec![1u8, 2, 3];
+        bytes.extend(utf16("C:\\Users\\Alice Smith\\Downloads\\GTA\\clancy-image.dll\0"));
+        bytes.push(7);
+        bytes.extend(b"d:/home/bob/x.so\0");
+        bytes.extend(utf16("E:\\Profiles\\Carol\\a.dll"));
+        let length = bytes.len();
+        mask_binary(&mut bytes, Some("E:\\Profiles\\Carol"));
+        assert_eq!(bytes.len(), length);
+        let mut want = vec![1u8, 2, 3];
+        want.extend(utf16("C:\\Users\\___________\\Downloads\\GTA\\clancy-image.dll\0"));
+        want.push(7);
+        want.extend(b"d:/home/___/x.so\0");
+        want.extend(utf16("E:\\Profiles\\_____\\a.dll"));
+        assert_eq!(bytes, want);
+    }
+
+    /// Bytes that only look like the start of a path, and a run with no end,
+    /// are left as they are.
+    #[test]
+    fn what_is_not_a_user_folder_is_left_alone() {
+        let mut bytes = b"/users/".to_vec();
+        mask_binary(&mut bytes, None);
+        assert_eq!(bytes, b"/users/");
+        let mut long = b"\\users\\".to_vec();
+        long.extend([b'a'; 100]);
+        let before = long.clone();
+        mask_binary(&mut long, None);
+        assert_eq!(long, before);
+        let mut other = b"C:\\Games\\users.txt".to_vec();
+        let before = other.clone();
+        mask_binary(&mut other, None);
+        assert_eq!(other, before);
     }
 }

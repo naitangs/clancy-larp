@@ -1622,7 +1622,7 @@ pub(crate) fn record_prepared_on_host(
     if !back_all.is_empty() {
         crate::barriers::record_textures(&host.list, &back_all);
     }
-    state.host_heaps_and_compute_lost();
+    state.host_heaps_and_compute_lost(host);
     host.keep(&prepared.bake_heap);
     host.keep(&prepared.inputs_slab);
     host.keep(&prepared.scratch_slab);
@@ -1681,6 +1681,7 @@ pub(crate) fn bake_pending(device: &ID3D12Device, dest: u64, geometries: &[BakeG
             if worker.list.Close().is_err() {
                 false
             } else if let Ok(command) = worker.list.cast::<ID3D12CommandList>() {
+                crate::residency::gate(&worker.queue);
                 worker.queue.ExecuteCommandLists(&[Some(command)]);
                 worker.wait_for_fence(device)
             } else {

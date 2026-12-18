@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging and this switch itself.
-const RUNTIME_ONLY: [&str; 108] = [
+const RUNTIME_ONLY: [&str; 155] = [
     "CLANCY_COPY_ENHANCED_BARRIER",
     "CLANCY_PHOTOS",
     "CLANCY_OPTION_SCRIPT",
@@ -78,6 +78,18 @@ const RUNTIME_ONLY: [&str; 108] = [
     // The title's recording-thread count (`apps/clancy` `subrender`): it does
     // not reach a pipeline's description, so a live A/B of it keeps the manifest.
     "CLANCY_SUBRENDER_WORKERS",
+    // Whether strand hair goes to the sun's hair tile shadows (`apps/clancy`
+    // `hooks::hair_tile_shadows`): a byte of the title's draw flags, not how a
+    // pipeline is made.
+    "CLANCY_HAIR_TILE_SHADOWS",
+    // The order the recording threads take the title's render phases in, and
+    // the priority of its two longest (`apps/clancy` `phase_order`): when a
+    // phase is recorded, not how a pipeline is made.
+    "CLANCY_SUBRENDER_ORDER",
+    "CLANCY_SUBRENDER_BOOST",
+    // Whether the job workers are woken at the main thread's joins
+    // (`clancy_hle`'s `joinwake`): when work runs, not how a pipeline is made.
+    "CLANCY_JOIN_WAKE",
     // How many mip levels' bytes are kept (`crate::mips`), and the folder the
     // translated shaders are written to for a look: neither reaches a
     // pipeline's description, and a run with either set threw the manifest away.
@@ -99,6 +111,12 @@ const RUNTIME_ONLY: [&str; 108] = [
     // so a change there threw the warm manifest away and compiled everything
     // again.
     "CLANCY_TITLE_WATCHDOG",
+    // A script's fault through a null object left to end the run
+    // (`clancy_loader` `script_vm`): the title's CPU code, never a pipeline.
+    "CLANCY_SCRIPT_FAULT",
+    // The title's entity test past a model it does not know, left to end
+    // the run (`clancy_loader` `entity_test`): CPU code, never a pipeline.
+    "CLANCY_ENTITY_FAULT",
     "CLANCY_EVEN_PACING",
     "CLANCY_FSR_VERSION",
     "CLANCY_ALIAS_SHARE",
@@ -126,6 +144,9 @@ const RUNTIME_ONLY: [&str; 108] = [
     // Whether our audio decoder threads flush denormal floats (`clancy_hle`'s
     // `audio`): no pipeline.
     "CLANCY_AUDIO_FTZ",
+    // Whether the XMA decoders' inverse transform runs with AVX2 (`clancy_formats`'
+    // `xma`): the same samples, no pipeline.
+    "CLANCY_XMA_SIMD",
     // Whether the title's game saves are written on a thread of ours
     // (`clancy_hle`'s `xgamesave`): no pipeline.
     "CLANCY_ASYNC_SAVES",
@@ -158,9 +179,15 @@ const RUNTIME_ONLY: [&str; 108] = [
     // layer's own, no pipeline of the title's changes.
     "CLANCY_GPU_DETILE",
     "CLANCY_STREAM_PRESSURE",
+    // Whether a full streamed pool lets the pressure come down (`crate::cardmem`): what is asked
+    // of the pool, not how a pipeline is made.
+    "CLANCY_STREAM_FULL_POOL_CALM",
     // How long idle host copies and spare heaps are kept on a PC with little
     // memory (`crate::lowram`): what is kept, not how a pipeline is made.
     "CLANCY_LOW_RAM",
+    // How much is kept for speed while Windows' commit headroom is low
+    // (`crate::lowram`): what is kept, not how a pipeline is made.
+    "CLANCY_COMMIT_PRESSURE",
     // How the medium performance panel is drawn (`crate::overlay::perf`): the
     // panel only.
     "CLANCY_PERF_OVERLAY_STYLE",
@@ -181,6 +208,9 @@ const RUNTIME_ONLY: [&str; 108] = [
     "CLANCY_OPT_RELEASE_HELD",
     "CLANCY_OPT_FENCE_WAIT",
     "CLANCY_FAST_HEAP_TABLES",
+    // When placed textures, heaps, host copies and ray tracing's structures
+    // that are let go of are released (`crate::host::retire_as`).
+    "CLANCY_RETIRE_HOLD_HEAPS",
     // The long-session report (`crate::sessionwatch`) and the residency
     // priorities set on allocations already made (`crate::residency`): a log
     // line and the driver's eviction order.
@@ -232,6 +262,10 @@ const RUNTIME_ONLY: [&str; 108] = [
     // `crate::dlssfg`): which draws run, not how a pipeline is made.
     "CLANCY_RT_HOLD_FRAMES",
     "CLANCY_FSR_FG_HOLD_FRAMES",
+    // Whether a ray-traced dispatch dropped for the hold or for unbuilt structures has its
+    // texture outputs cleared in its place (`crate::rt`, `crate::draw`): commands recorded,
+    // not how a pipeline is made.
+    "CLANCY_RT_DROP_CLEAR",
     // Which pieces' copies the copy queue runs behind the host queues
     // (`crate::host`): when copies run, not how a pipeline is made.
     "CLANCY_PIECES_COPY_ORDER",
@@ -252,23 +286,124 @@ const RUNTIME_ONLY: [&str; 108] = [
     // Whether Windows' commit headroom counts the page files' growth
     // (`crate::pagefile`): which pipelines are kept, not how one is made.
     "CLANCY_COMMIT_GROWTH",
+    // Whether a commit Windows refuses for its limit is asked again
+    // (`clancy_hle` xmem): the title's memory, not how a pipeline is made.
+    "CLANCY_COMMIT_RETRY",
+    // Whether a buffer object leaves its class when a writable view of it
+    // is made (`crate::bufobj`): which copy a view shows, not how a
+    // pipeline is made.
+    "CLANCY_BUFOBJ_WRITE_EARLY",
     // Whether AMD cards put a global UAV barrier before and after the
     // ray-traced gathers' dispatches (`crate::rt`): barriers on the list,
     // not how a pipeline is made.
     "CLANCY_RT_GATHER_BARRIER",
+    // Whether a global barrier follows the distant windows' culling
+    // dispatch (`crate::barriers`): a barrier on the list, not how a
+    // pipeline is made.
+    "CLANCY_WINDOW_CULL_BARRIER",
     // Whether a shadow draw waits for its pipeline being made instead of
     // being skipped (`pipeline::make`): when a draw runs, not how a
     // pipeline is made.
     "CLANCY_SHADOW_WAIT",
+    // Whether a draw of a pixel pass of the title's culling waits for its
+    // pipeline being made (`pipeline::make`): when a draw runs, not how a
+    // pipeline is made.
+    "CLANCY_CULL_FIRST",
+    // Where the pass that draws a depth plane's twin into the plane makes
+    // its views (`crate::host`): which heap is bound, not how a pipeline is
+    // made.
+    "CLANCY_PLANE_MAIN_HEAP",
+    // Whether physical pages' sections are committed whole or as they are
+    // mapped (`clancy_hle` xmem): host memory, not how a pipeline is made.
+    "CLANCY_XMEM_LAZY_COMMIT",
+    // Whether the alias pool's targets with memory of their own are given
+    // zeros at a discard (`crate::barriers`): work on the list, not how a
+    // pipeline is made.
+    "CLANCY_POOL_ZEROS_COMMITTED",
+    // Whether the streamed pool is raised past the title's budget on large
+    // cards (`crate::pager`): streaming memory, not how a pipeline is made.
+    "CLANCY_STREAM_POOL_12G",
+    // The automatic streamed pool of 7 to 10 GiB cards, and the guard that
+    // lets go of spare card heaps past the budget (`crate::pager`,
+    // `crate::cardmem`): memory, not how a pipeline is made.
+    "CLANCY_STREAM_AUTO_FIFTHS",
+    "CLANCY_SPILL_GUARD",
+    "CLANCY_TEXHEAP_KEEP_EMPTY",
+    // Where some render targets' memory comes from (`crate::placedrt`): a
+    // texture is made with the same description either way.
+    "CLANCY_PLACED_RT",
+    // When the last table of ray tracing's bottom levels is let go
+    // (`crate::rt`), and whether the driver's cache is mapped at the end of
+    // the loading (`crate::drivercache`): neither changes how a pipeline is
+    // made.
+    "CLANCY_RT_TRIM_LIVE",
+    "CLANCY_DRIVER_CACHE_WARM",
+    // Whether committed read-only textures are paged in the background
+    // (`crate::residency`): when memory is resident, not how a pipeline is
+    // made.
+    "CLANCY_ASYNC_RESIDENT",
+    // Whether the pipelines' blobs are kept in a pack or a file each
+    // (`pipeline::blobs`): where a made pipeline is kept, not how it is made.
+    "CLANCY_PIPELINE_PACK",
+    // Whether released pipelines are made again from their blobs while the
+    // game is idle (`pipeline::make`): when a pipeline is made, not how.
+    "CLANCY_PSO_IDLE_HYDRATE",
     // How many resets a command allocator is kept for under Wine
     // (`crate::allocators`): host memory use, not how a pipeline is made.
     "CLANCY_ALLOCATOR_RESETS",
+    // Intel cards' workarounds (`crate::arc`): how lists are recorded, kept and cut, not how
+    // a pipeline is made.
+    "CLANCY_MESH_REST",
+    "CLANCY_ALLOCATOR_PER_LIST",
+    "CLANCY_LIST_CUT",
+    "CLANCY_LIST_CUT_MESH",
+    "CLANCY_COMMAND_MEMORY",
+    "CLANCY_D3D12_BACKGROUND",
     // Whether the title's reactive and transparency masks are given to FSR
     // (`crate::fsr`): an upscaler's input, not how a pipeline is made.
     "CLANCY_FSR_MASKS",
+    // Whether an upscaler's history restarts after a pause (`crate::dlss`'s
+    // `LastRun`): an upscaler's input, not how a pipeline is made.
+    "CLANCY_UPSCALER_PAUSE_RESET",
+    // Which picture frame generation shows at a reset (`crate::dlssfg`):
+    // presentation, not how a pipeline is made.
+    "CLANCY_FG_RESET_KEPT",
     // A test that removes the host device after some seconds
     // (`crate::host`): no pipeline changes.
     "CLANCY_TEST_REMOVE_DEVICE",
+    // Whether a crash writes a small dump beside the crash log
+    // (`clancy-loader` `crashdump`): after the run, not how a pipeline is
+    // made.
+    "CLANCY_CRASH_MINIDUMP",
+    // Whether the alias pool's heaps let go of are evicted (`crate::poolheap`):
+    // card memory, not how a pipeline is made.
+    "CLANCY_ALIAS_EVICT",
+    // Whether the log's lines are written by a thread of their own
+    // (`clancy_core::logging`): logging only.
+    "CLANCY_ASYNC_LOG",
+    // Which decoder unpacks the DirectStorage BCPack textures
+    // (`clancy_formats::bcpack_fast`): the same bytes, no pipeline changes.
+    "CLANCY_FAST_BCPACK",
+    // Whether owned host copies are placed in ranges freed by others
+    // (`crate::ownedslab`): where a buffer goes, not how a pipeline is made.
+    "CLANCY_SLAB_REUSE",
+    // The size of the card's heaps of placed buffers on a small card, and
+    // how soon an empty one goes (`crate::heaps`): memory, not pipelines.
+    "CLANCY_SMALL_HEAPS",
+    // Whether neighbouring texture barriers of a call are joined
+    // (`crate::barriers`): barriers on the list, not how a pipeline is made.
+    "CLANCY_BARRIER_BATCH",
+    // Whether the title's watchdog is fed while the card stands still
+    // (`crate::stall`): the watchdog, not how a pipeline is made.
+    "CLANCY_STALL_FEEDS",
+    // Whether a thread that ends gives back its unused staging slots
+    // (`crate::descriptor::stage`): descriptor slots, not pipelines.
+    "CLANCY_STAGED_EXIT_RETURN",
+    // The DirectStorage workers' thread priority: scheduling, not pipelines.
+    "CLANCY_DSTORAGE_PRIORITY",
+    // Whether the phone photo readers read an item's block at its row pitch
+    // (`apps/clancy` `copyback`): CPU reads, not pipelines.
+    "CLANCY_PHOTO_LAYOUT",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["CLANCY_PRELOAD_", "CLANCY_LOG_"];
@@ -922,7 +1057,7 @@ mod tests {
         let kept = [
             "CLANCY_DESCRIPTOR_STRIPES", "CLANCY_COPY_MEMO", "CLANCY_OPT_SKIP_UNTOUCHED_LISTS",
             "CLANCY_OPT_COPY_BATCH", "CLANCY_OPT_VIEW_MIRROR", "CLANCY_OPT_LIST_REUSE",
-            "CLANCY_OPT_RELEASE_HELD", "CLANCY_OPT_FENCE_WAIT", "CLANCY_FAST_HEAP_TABLES",
+            "CLANCY_OPT_RELEASE_HELD", "CLANCY_OPT_FENCE_WAIT", "CLANCY_FAST_HEAP_TABLES", "CLANCY_RETIRE_HOLD_HEAPS",
             "CLANCY_SESSION_WATCH", "CLANCY_RESIDENCY_PRIORITY", "CLANCY_RESIDENCY_ALIAS_POOL",
             "CLANCY_TITLE_MEMORY", "CLANCY_SKIP_INTRO", "CLANCY_SKIP_BINK", "CLANCY_PERF_OVERLAY",
             "CLANCY_PANEL_SCALE", "CLANCY_PANEL_CORNER", "CLANCY_PANEL_OPACITY", "CLANCY_PANEL_COLOR",

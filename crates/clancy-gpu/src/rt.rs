@@ -332,7 +332,7 @@ const PERFORM_UPDATE: u32 = 0x20;
 /// `CLANCY_RT_NO_UPDATE=1` builds every structure whole where the title updates one in place
 /// (`PERFORM_UPDATE` dropped; if the stops go, an update in place is what stops the card), and
 /// `CLANCY_RT_FAST_BUILD=1` asks the driver for `PREFER_FAST_BUILD` in place of
-/// `PREFER_FAST_TRACE`. After jaxe's (MrEikka) `JAXE_RT_NO_UPDATE` and `JAXE_RT_FAST_BUILD`.
+/// `PREFER_FAST_TRACE`.
 fn test_flags(flags: u32) -> u32 {
     static ON: OnceLock<(bool, bool)> = OnceLock::new();
     let (no_update, fast_build) = *ON.get_or_init(|| {
@@ -1254,7 +1254,7 @@ fn unless_same<T>(old: &Option<Arc<T>>, new: &Option<Arc<T>>) -> Option<Arc<T>> 
 /// at the record, those could lose their memory under that list (their slab ranges another
 /// structure's, their chunks unmapped): a page fault on the card, and the device removed.
 fn keep_until_run<T: Clone + Send + 'static>(l: &HostList, kept: T) {
-    l.defer_host(move || crate::host::retire(kept.clone()));
+    l.defer_host(move || crate::host::retire_as(crate::host::Retiring::RtStructure, 0, kept.clone()));
 }
 
 /// Appends bottom-level entries and their optional holds. The table and offsets have one
@@ -1383,6 +1383,45 @@ fn live() -> Arc<Live> {
     live
 }
 
+/// Whether the host's sweep lets go of a [`Live`] table no top level can use any more
+/// (`CLANCY_RT_TRIM_LIVE`, on unless `0`).
+fn trim_live_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("CLANCY_RT_TRIM_LIVE").is_none() || clancy_core::switch::on("CLANCY_RT_TRIM_LIVE");
+        tracing::info!(on, "host ray tracing: a table of bottom levels left stale for a sweep is let go (CLANCY_RT_TRIM_LIVE)");
+        on
+    })
+}
+
+/// Stale [`Live`]s let go, for the report.
+static TABLES_LET_GO: AtomicU64 = AtomicU64::new(0);
+
+/// Takes the table kept in `cache` out if it was made before the count of bottom levels the
+/// sweep before this one saw (`previous`, which becomes `current`): it has been stale since
+/// then at least, and no top level was built in between (a build makes a table at the count
+/// of now). A table still current is kept, and so is one locked now (a build making one).
+fn take_stale<T>(cache: &Mutex<Option<(u64, Arc<T>)>>, current: u64, previous: &AtomicU64) -> Option<Arc<T>> {
+    let cutoff = previous.swap(current, Ordering::Relaxed).min(current);
+    let mut kept = cache.try_lock().ok()?;
+    if kept.as_ref().is_some_and(|(at, _)| *at < cutoff) { kept.take().map(|(_, live)| live) } else { None }
+}
+
+/// Once a host sweep: after the bottom levels change, a menu, a load or a scene with no ray
+/// tracing builds no top level, and the last [`Live`] would keep the buffers, slab ranges and
+/// spans of bottom levels gone. Let go of it, through the retirement, outside the lock; a top
+/// level built from it, and a list that built or used one, hold what they need on their own.
+pub(crate) fn let_go_stale_table() {
+    static PREVIOUS: AtomicU64 = AtomicU64::new(0);
+    if !trim_live_on() {
+        return;
+    }
+    if let Some(old) = take_stale(&LIVE, BOTTOMS.load(Ordering::Relaxed), &PREVIOUS) {
+        TABLES_LET_GO.fetch_add(1, Ordering::Relaxed);
+        crate::host::retire(old);
+    }
+}
+
 /// What a top level holds of the bottom levels alive when it was built ([`Live`]): the buffers
 /// they lie in, each once (the arena's [`Block`], the [`Slab`]s), the prebuilt ones'
 /// ranges ([`Lease`]), the spans of the others' bytes in a reserved block ([`Span`]) and their
@@ -1442,7 +1481,7 @@ fn ended(at: u64, gone: Option<Structure>) {
     // The heap slots that show it keep it until the title writes them again. (Its micromap arrays
     // are the top levels' that were built over it, [`Holds`].)
     if let Some(old) = heap_slots().as_mut().and_then(|s| s.built.remove(&at)) {
-        crate::host::retire(old);
+        crate::host::retire_as(crate::host::Retiring::RtStructure, 0, old);
     }
     if gone.as_ref().is_some_and(|s| !s.top) {
         forget_deferred_omm(at);
@@ -1497,12 +1536,12 @@ pub(crate) fn released(at: usize, len: usize) {
 /// what it holds until `list` is reset. `None` before [`Ready`] is made: the dispatch is
 /// dropped. Counted for the program `hash` (as logs name it), whose structure view `view`
 /// (its slot: `sites::view_slot` for a program of the table, the `k` a replacement's
-/// declaration gives otherwise) this is.
+/// declaration gives otherwise) this is. `Err`: the dispatch is dropped, and why.
 ///
 /// Beside it, from the same look-up, the address of that top level's instance array
 /// ([`SLOT_INSTANCES`]): for the empty top level, or one with no instances, the pool's start
 /// (a top level with no instances has no hit, so it is not read).
-pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u32) -> Option<(u64, u64)> {
+pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u32) -> Result<(u64, u64), Dropped> {
     #[cfg(feature = "diagnostics")]
     if let (Some(t), Some(k)) = (title, u64::from_str_radix(hash, 16).ok().and_then(clancy_shader::emit::sites::program)) {
         with(&BOUND_TOPS, |m| m.insert((k, view), t));
@@ -1519,11 +1558,11 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
                  (no builder call yet, the builder not hooked, or the tier refused): its dispatches are dropped until it is"
             );
         });
-        return None;
+        return Err(Dropped::Unready);
     };
     if rt_held() {
         count(hash, P_DROPPED);
-        return None;
+        return Err(Dropped::Held);
     }
     list.note_rt_read();
     let pool = ready.copies.gpu;
@@ -1546,7 +1585,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
             None => pool,
         };
         count(hash, P_BOUND_HOST);
-        return Some((s.gpu, array));
+        return Ok((s.gpu, array));
     }
     // A top level the title made in its structure memory and has not built yet: on a card
     // where a trace over it may not end ([`skip_unbuilt`]) the dispatch is dropped until it is
@@ -1559,11 +1598,194 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     {
         count(hash, P_DROPPED);
         said_skipped(hash, "a top level the title made and has not built yet");
-        return None;
+        return Err(Dropped::Unbuilt);
     }
     list.keep(&ready.empty);
     count(hash, P_BOUND_EMPTY);
-    Some((ready.empty_gpu, pool))
+    Ok((ready.empty_gpu, pool))
+}
+
+/// Why a ray-tracing dispatch is dropped ([`structure`], [`heap_structures`],
+/// [`walks_unbuilt`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Dropped {
+    /// The host side is not made yet.
+    Unready,
+    /// In the hold of the world's first frames ([`rt_held`]).
+    Held,
+    /// It would trace structures nothing has built ([`skip_unbuilt`]).
+    Unbuilt,
+}
+
+impl Dropped {
+    /// Whether the dispatch's outputs are written with neutral values in its place
+    /// ([`drop_clear_on`]): a drop of the hold or of an unbuilt structure.
+    pub(crate) fn clears(self) -> bool {
+        matches!(self, Dropped::Held | Dropped::Unbuilt) && drop_clear_on()
+    }
+}
+
+/// `CLANCY_RT_DROP_CLEAR`: a ray-tracing dispatch dropped for the hold ([`rt_held`]) or for a
+/// structure nothing has built ([`skip_unbuilt`]) has the texture views it would write cleared
+/// in its place, on the same list (`crate::draw`), so what the title's temporal passes read
+/// there is no ray-traced light rather than what the memory held before (coloured grain over
+/// the first picture after a load). On unless `CLANCY_RT_DROP_CLEAR=0`.
+pub(crate) fn drop_clear_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        // On unless turned off: only dropped dispatches are cleared, and a dispatch is dropped
+        // by default on AMD cards only (unbuilt structures), where unwritten outputs showed as
+        // coloured grain on the first picture after a load.
+        let on = std::env::var_os("CLANCY_RT_DROP_CLEAR").is_none() || clancy_core::switch::on("CLANCY_RT_DROP_CLEAR");
+        tracing::info!(
+            on,
+            "host ray tracing: a dispatch dropped for the hold or for unbuilt structures has the textures it writes \
+             cleared in its place (CLANCY_RT_DROP_CLEAR)"
+        );
+        on
+    })
+}
+
+/// The programs whose texture output, at table entry [`LIT_ENTRY`], holds the distant shadow
+/// of the directional light and its history: the low byte 255 times the square root of the
+/// light that reaches the pixel, bits 8 to 11 the frames accumulated. Where nothing is hit the
+/// program stores 1.0 (255); a cleared texel is that, with no frames accumulated.
+/// CS_RTDistantShadowTraceLeakPlug32_Tiled, CS_RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled,
+/// CS_RTDistantShadowTrace32_Tiled and CS_RTDistantShadowTraceTemporalUpsample4X32_Tiled.
+const LIT_WHERE_MISSED: [&str; 4] = ["e8c962358d862e3f", "afeea48bbb9913ad", "a1b20bc47e3c9597", "17829ac71aab4e8d"];
+
+/// The table entry of those programs' output (their table's byte 320).
+const LIT_ENTRY: u32 = 10;
+
+/// The bits a cleared texture view of program `hash` at table entry `entry` gets
+/// (`ClearUnorderedAccessViewUint`, which copies each channel's low bits whatever the format):
+/// what the program stores where its rays find nothing. 0 (no ray-traced light, nothing
+/// accumulated) but for [`LIT_WHERE_MISSED`]'s output, 255, where the view's format takes those
+/// bits as the program's store does (one channel of 16 or 32 bits); in another format, 0.
+pub(crate) fn drop_clear_bits(hash: &str, entry: u32, format: DXGI_FORMAT) -> u32 {
+    if entry != LIT_ENTRY || !LIT_WHERE_MISSED.contains(&hash) {
+        return 0;
+    }
+    if one_wide_channel(format) {
+        return 255;
+    }
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|h| h == hash) {
+        said.push(hash.to_owned());
+        tracing::warn!(
+            hash,
+            format = format.0,
+            "host ray tracing: a dropped distant shadow's output is in a format its lit value is not cleared as, cleared to 0"
+        );
+    }
+    0
+}
+
+/// One channel of 16 or 32 bits, as [`drop_clear_bits`] takes.
+fn one_wide_channel(format: DXGI_FORMAT) -> bool {
+    matches!(
+        format,
+        DXGI_FORMAT_R32_FLOAT | DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_SINT | DXGI_FORMAT_R16_UINT | DXGI_FORMAT_R16_SINT
+    )
+}
+
+#[test]
+fn drop_clear_bits_by_program_entry_and_format() {
+    assert_eq!(drop_clear_bits("6d7fe7745ab9c6d8", 10, DXGI_FORMAT_R32_UINT), 0);
+    assert_eq!(drop_clear_bits("a1b20bc47e3c9597", 10, DXGI_FORMAT_R32_UINT), 255);
+    assert_eq!(drop_clear_bits("17829ac71aab4e8d", 10, DXGI_FORMAT_R16_UINT), 255);
+    assert_eq!(drop_clear_bits("e8c962358d862e3f", 10, DXGI_FORMAT_R32_FLOAT), 255);
+    assert_eq!(drop_clear_bits("e8c962358d862e3f", 11, DXGI_FORMAT_R32_UINT), 0);
+    assert_eq!(drop_clear_bits("afeea48bbb9913ad", 10, DXGI_FORMAT_R8G8B8A8_UNORM), 0);
+}
+
+/// A program's dispatches that ran in the title's frame now ([`drop_clear_ran`]), so that a
+/// dispatch of it dropped later in the same frame leaves what they wrote ([`drop_clear_due`]).
+static RAN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// A dispatch of program `hash` that traces rays is bound to run (`crate::draw`), with
+/// [`drop_clear_on`].
+pub(crate) fn drop_clear_ran(hash: &str) {
+    let Ok(key) = u64::from_str_radix(hash, 16) else { return };
+    let now = crate::frame::current();
+    let mut ran = RAN.lock().unwrap_or_else(|e| e.into_inner());
+    match ran.iter_mut().find(|(k, _)| *k == key) {
+        Some(at) => at.1 = now,
+        None => ran.push((key, now)),
+    }
+}
+
+/// Whether a dropped dispatch of program `hash` has its outputs cleared: not when a dispatch
+/// of it ran in this frame, whose writes to the same views a clear would take away (a program
+/// dispatched more than once a frame, some with their structures built). Counted.
+pub(crate) fn drop_clear_due(hash: &str) -> bool {
+    let now = crate::frame::current();
+    let ran_now = u64::from_str_radix(hash, 16).is_ok_and(|key| {
+        RAN.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(k, at)| k == key && at == now && now != 0)
+    });
+    if ran_now {
+        DROP_CLEAR[DC_RAN_NOW].fetch_add(1, Ordering::Relaxed);
+    }
+    !ran_now
+}
+
+/// [`DROP_CLEAR`]'s counts: dropped dispatches whose views were cleared, the views cleared,
+/// buffer views left as they were, texture views the host could not clear (no host texture,
+/// a depth texture's twin, a view it does not make), dropped dispatches left because a
+/// dispatch of the program ran in the frame.
+const DC_DISPATCHES: usize = 0;
+const DC_VIEWS: usize = 1;
+const DC_BUFFERS: usize = 2;
+const DC_UNMADE: usize = 3;
+const DC_RAN_NOW: usize = 4;
+static DROP_CLEAR: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// A dropped dispatch of program `hash` had `views` texture views cleared and left `buffers`
+/// buffer views and `unmade` texture views as they were: the first of each program is said,
+/// with what it wrote, and the counts at each power of two of the dispatches.
+pub(crate) fn drop_cleared(hash: &str, views: u32, buffers: u32, unmade: u32) {
+    let add = |i: usize, n: u32| DROP_CLEAR[i].fetch_add(u64::from(n), Ordering::Relaxed);
+    add(DC_VIEWS, views);
+    add(DC_BUFFERS, buffers);
+    add(DC_UNMADE, unmade);
+    let dispatches = if views > 0 { add(DC_DISPATCHES, 1) + 1 } else { 0 };
+    {
+        static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if !said.iter().any(|h| h == hash) {
+            said.push(hash.to_owned());
+            if views > 0 {
+                tracing::info!(
+                    hash,
+                    views,
+                    buffers,
+                    unmade,
+                    "host ray tracing: a dropped dispatch's texture outputs are cleared in its place (CLANCY_RT_DROP_CLEAR); \
+                     its buffer views are left as they were"
+                );
+            } else {
+                tracing::warn!(
+                    hash,
+                    buffers,
+                    unmade,
+                    "host ray tracing: a dropped dispatch has no texture output the host can clear, it is dropped as it was \
+                     (CLANCY_RT_DROP_CLEAR)"
+                );
+            }
+        }
+    }
+    if dispatches.is_power_of_two() {
+        let c = |i: usize| DROP_CLEAR[i].load(Ordering::Relaxed);
+        tracing::info!(
+            dispatches,
+            views = c(DC_VIEWS),
+            buffers_left = c(DC_BUFFERS),
+            textures_unmade = c(DC_UNMADE),
+            left_ran_this_frame = c(DC_RAN_NOW),
+            "host ray tracing: dropped dispatches whose outputs were cleared, so far"
+        );
+    }
 }
 
 /// Whether `at` lies in a block of the title's structure memory ([`Block`], by its card
@@ -1592,12 +1814,15 @@ fn skip_unbuilt() -> bool {
 /// ([`rt_hold_frames_for`]).
 const RT_HOLD_FRAMES_AMD: u64 = 60;
 
-/// The frames traces are held for once the world is entered ([`rt_held`]): `CLANCY_RT_HOLD_FRAMES` (`0` none) on any card; unset, 60 on an AMD card, none
-/// on the others.
+/// The frames traces are held for once the world is entered ([`rt_held`]): as many as
+/// `CLANCY_RT_HOLD_FRAMES` says on any card (`0` none); another word asks for 60 on an AMD
+/// card; unset, none. Held by default in 1.9.4 and 1.9.5: the dropped traces left the
+/// ray-traced light's buffers unwritten, so the first picture after a load showed coloured
+/// grain, and a card that was removed with them dropped was removed at the first real trace
+/// all the same (a player's RX 6600 on 1.9.5, 0.2 s after it).
 fn rt_hold_frames_for(amd: bool, asked: Option<&str>) -> u64 {
-    match asked.map(str::trim).and_then(|v| v.parse::<u64>().ok()) {
-        Some(frames) => frames,
-        None if amd => RT_HOLD_FRAMES_AMD,
+    match asked.map(str::trim) {
+        Some(word) => word.parse::<u64>().unwrap_or(if amd { RT_HOLD_FRAMES_AMD } else { 0 }),
         None => 0,
     }
 }
@@ -1610,14 +1835,11 @@ fn rt_hold_step(start: &AtomicU64, now: u64, frames: u64) -> (bool, bool) {
     (now.saturating_sub(start.load(Ordering::Relaxed)) < frames, starts)
 }
 
-/// Whether a dispatch that traces rays is dropped now: on AMD cards, in the first 60 of the
-/// title's frames that trace once the world is entered — the device was seen removed
-/// (0x887A0006) there on RX 6000, 7000 and 9000 cards, the structures being built for the
-/// first time; what is not traced in those frames is about a second of ray-traced light and
-/// shadow. Once a run: held again after a pause, the map or a loading screen (1.9.4), the
-/// dropped traces left the ray-traced light's buffers unwritten, and the title's temporal
-/// accumulation kept what they held as coloured grain over the whole picture. Other cards are
-/// not held. `CLANCY_RT_HOLD_FRAMES` says the frames on any card (`0` none).
+/// Whether a dispatch that traces rays is dropped now: only with `CLANCY_RT_HOLD_FRAMES`
+/// ([`rt_hold_frames_for`]), in that many of the title's first frames that trace once the
+/// world is entered, once a run. Dropped traces leave the ray-traced light's buffers
+/// unwritten, which the title's temporal accumulation shows as coloured grain, so nothing is
+/// held by default.
 fn rt_held() -> bool {
     static FRAMES: OnceLock<u64> = OnceLock::new();
     let frames = *FRAMES.get_or_init(|| {
@@ -1652,7 +1874,7 @@ fn rt_held() -> bool {
 
 #[test]
 fn rt_hold_frames_by_card_and_switch() {
-    assert_eq!(rt_hold_frames_for(true, None), 60);
+    assert_eq!(rt_hold_frames_for(true, None), 0);
     assert_eq!(rt_hold_frames_for(false, None), 0);
     assert_eq!(rt_hold_frames_for(true, Some(" 0 ")), 0);
     assert_eq!(rt_hold_frames_for(false, Some("90")), 90);
@@ -1690,8 +1912,7 @@ const RT_GATHERS: [&str; 2] = ["3592426e3e9142d8", "b58eb3ca6ee46427"];
 /// passes after it start. On AMD cards the device was seen removed (0x887A0006) on the way into
 /// the world, after the structures were first built (an RX 7900 GRE). This acts after the hold
 /// ([`rt_held`], `CLANCY_RT_HOLD_FRAMES`), whose dispatches never reach the card, and each can be
-/// turned off on its own. Other cards: never, `CLANCY_RT_GATHER_BARRIER` is not read. After the
-/// Kelvaroq contributors' 0.3.1-test.46.
+/// turned off on its own. Other cards: never, `CLANCY_RT_GATHER_BARRIER` is not read.
 pub(crate) fn gather_barrier(hash: &str) -> bool {
     RT_GATHERS.contains(&hash) && gather_barrier_on()
 }
@@ -2091,7 +2312,9 @@ impl Drop for Lease {
         };
         if let Some(b) = emptied {
             C[C_SLABS_RELEASED].fetch_add(1, Ordering::Relaxed);
-            crate::host::retire(b.resource);
+            // With the hold of heaps on, once every list live now has run as well: one
+            // recorded but not submitted yet may trace a top level whose instances are in it.
+            crate::host::retire_as(crate::host::Retiring::RtPrebuilt, b.len, b.resource);
         }
     }
 }
@@ -2292,7 +2515,7 @@ pub(crate) fn freed(at: u64) -> bool {
         arrays_end(at, block.len);
         C[C_BLOCKS_RELEASED].fetch_add(1, Ordering::Relaxed);
         // (a reserved block's memory goes once no span of it is left either)
-        crate::host::retire((block.resource, block.sparse));
+        crate::host::retire_as(crate::host::Retiring::RtStructure, block.width, (block.resource, block.sparse));
         return false;
     }
     if !title {
@@ -2486,7 +2709,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     let resource = shown.resource.clone();
     // What it showed before goes once the submissions running now have finished.
     if let Some((_, Some(old))) = s.by_handle.insert(handle, (title, Some(shown))) {
-        crate::host::retire(old);
+        crate::host::retire_as(crate::host::Retiring::RtStructure, 0, old);
     }
     Some(resource)
 }
@@ -2551,7 +2774,7 @@ impl Drop for Remake {
             let s = s.get_or_insert_with(Slots::default);
             let gpu = shown.gpu;
             if let Some(old) = s.built.insert(self.dest, shown) {
-                crate::host::retire(old);
+                crate::host::retire_as(crate::host::Retiring::RtStructure, 0, old);
             }
             s.by_handle
                 .iter()
@@ -2568,7 +2791,7 @@ impl Drop for Remake {
             if let Some(s) = s.as_mut() {
                 for h in &stale {
                     if let Some((_, Some(old))) = s.by_handle.remove(h) {
-                        crate::host::retire(old);
+                        crate::host::retire_as(crate::host::Retiring::RtStructure, 0, old);
                     }
                 }
             }
@@ -2582,12 +2805,16 @@ impl Drop for Remake {
 /// At a bind of a program that picks structures from the view heap (`shader_replace`, a
 /// `.views` file's `heap` line) on `list`: the slots made before the host side was ready are
 /// made, and the list keeps what every slot shows and the structure at its title address now
-/// (an in-place rebuild changes what a top level holds). False before [`Ready`] is made: the
-/// dispatch is dropped (counted for `hash`).
-pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
-    if made().is_none() || rt_held() {
+/// (an in-place rebuild changes what a top level holds). `Err` before [`Ready`] is made or in
+/// the hold: the dispatch is dropped (counted for `hash`).
+pub(crate) fn heap_structures(list: &HostList, hash: &str) -> Result<(), Dropped> {
+    if made().is_none() {
         count(hash, P_DROPPED);
-        return false;
+        return Err(Dropped::Unready);
+    }
+    if rt_held() {
+        count(hash, P_DROPPED);
+        return Err(Dropped::Held);
     }
     list.note_rt_read();
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
@@ -2606,7 +2833,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         let s = s.get_or_insert_with(Slots::default);
         for h in &stale {
             if let Some((_, Some(old))) = s.by_handle.remove(h) {
-                crate::host::retire(old);
+                crate::host::retire_as(crate::host::Retiring::RtStructure, 0, old);
             }
         }
         s.by_handle.iter().filter(|(_, (_, now))| now.is_none()).map(|(&h, _)| h).collect()
@@ -2653,7 +2880,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
             );
         });
     }
-    true
+    Ok(())
 }
 
 /// The slots showing a host top level and the empty one, and the [`H`] counts.
@@ -2699,11 +2926,11 @@ pub(crate) fn walks_bound(hash: &str) {
 /// dispatch: one of the title's programs with a node test that is neither in the site table
 /// nor replaced, whose walks read title memory where nothing
 /// builds a structure. The first of each program is said once; diagnostics builds count the
-/// dispatches by program for the report. False: the dispatch is dropped ([`skip_unbuilt`]).
-pub(crate) fn walks_unbuilt(hash: &str) -> bool {
+/// dispatches by program for the report. `Err`: the dispatch is dropped ([`skip_unbuilt`]).
+pub(crate) fn walks_unbuilt(hash: &str) -> Result<(), Dropped> {
     if skip_unbuilt() {
         said_skipped(hash, "its walks of the console's structures, which nothing builds");
-        return false;
+        return Err(Dropped::Unbuilt);
     }
     {
         static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -2724,7 +2951,7 @@ pub(crate) fn walks_unbuilt(hash: &str) -> bool {
             None => u.push((hash.to_owned(), 1)),
         }
     }
-    true
+    Ok(())
 }
 
 /// [`walks_unbuilt`]'s dispatches since the last report: program, count.
@@ -6360,7 +6587,7 @@ pub(crate) fn report(frames: f64) {
     let lp = |k: usize| format!("{:.1} ({})", leaves[k] as f64 / frames, all[k]);
     tracing::debug!(
         "  host ray tracing (tier {}.{}), per frame: builds {:.2}, updates {:.2}, top-level builds \
-         {:.2} (the table of the bottom levels made again {:.2} times), rehydrates {:.2}, copies {:.2}, rehydrates in the range of the structure they replace {:.2}, packed index buffers decoded {:.2} (taken by updates from their structure {:.2}), quantised \
+         {:.2} (the table of the bottom levels made again {:.2} times; let go stale {} times since the start), rehydrates {:.2}, copies {:.2}, rehydrates in the range of the structure they replace {:.2}, packed index buffers decoded {:.2} (taken by updates from their structure {:.2}), quantised \
          (format 16) geometries decoded {:.2} with {:.0} vertices; updates without a structure (full builds) {:.2}, \
          updates of a compacted structure given no compacted size {:.2}, \
          copies without a source {:.2}; refused: {}; instances naming no host structure {:.1}; structures alive \
@@ -6375,6 +6602,7 @@ pub(crate) fn report(frames: f64) {
         per(C_UPDATES),
         per(C_TOPS),
         TABLES.swap(0, Ordering::Relaxed) as f64 / frames,
+        TABLES_LET_GO.load(Ordering::Relaxed),
         per(C_REHYDRATES),
         per(C_COPIES),
         per(C_IN_PLACE),
@@ -6824,6 +7052,7 @@ mod meshlet_bounds_tests {
                 list.Close().unwrap();
 
                 let cmd: ID3D12CommandList = windows::core::Interface::cast(&list).unwrap();
+                crate::residency::gate(&queue);
                 queue.ExecuteCommandLists(&[Some(cmd)]);
                 fence_val += 1;
                 queue.Signal(&fence, fence_val).unwrap();
@@ -7723,5 +7952,49 @@ mod compaction_tests {
             assert!(new.upgrade().is_none());
         }
         end(at);
+    }
+}
+
+#[cfg(test)]
+mod stale_table_tests {
+    use super::take_stale;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn a_table_goes_only_once_stale_for_a_whole_sweep() {
+        let cache = Mutex::new(Some((5u64, Arc::new(7u8))));
+        let previous = AtomicU64::new(0);
+        // Current at the first sweep: kept.
+        assert!(take_stale(&cache, 5, &previous).is_none());
+        // The bottom levels changed: stale now, but not at the sweep before.
+        assert!(take_stale(&cache, 6, &previous).is_none());
+        assert!(cache.lock().unwrap().is_some());
+        // Still stale a sweep later, with no table made in between: let go.
+        assert_eq!(take_stale(&cache, 6, &previous).map(|l| *l), Some(7));
+        assert!(cache.lock().unwrap().is_none());
+        // Nothing left to let go.
+        assert!(take_stale(&cache, 7, &previous).is_none());
+    }
+
+    #[test]
+    fn a_table_made_since_the_last_sweep_is_kept() {
+        let cache = Mutex::new(Some((1u64, Arc::new(1u8))));
+        let previous = AtomicU64::new(1);
+        // The count moved to 3 and a build made a table at 3 before this sweep.
+        *cache.lock().unwrap() = Some((3, Arc::new(2)));
+        assert!(take_stale(&cache, 3, &previous).is_none());
+        assert!(take_stale(&cache, 3, &previous).is_none());
+        assert!(cache.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn a_locked_table_is_left_alone() {
+        let cache = Mutex::new(Some((1u64, Arc::new(1u8))));
+        let previous = AtomicU64::new(9);
+        let held = cache.lock().unwrap();
+        assert!(take_stale(&cache, 9, &previous).is_none());
+        drop(held);
+        assert!(take_stale(&cache, 9, &previous).is_some());
     }
 }

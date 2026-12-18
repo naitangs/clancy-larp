@@ -35,6 +35,11 @@ pub struct Hardware {
     /// The card lacks what the game's pipelines need (mesh shaders, barycentrics), as
     /// `clancy.exe adapter` says (1.8.7): a GeForce GTX 10 or older, a Radeon RX 5000 or older.
     pub unsupported: bool,
+    /// An NVIDIA GeForce GTX ([`is_nvidia_gtx`], by the card's real name): not supported (the
+    /// owner's decision, 18/12/2026), whatever it reports; [`Self::unsupported`] is set too.
+    pub gtx: bool,
+    /// Which of the checks said no, with what the card answered and its driver (1.9.8).
+    pub refusal: Refusal,
     /// The layer uses opacity micromaps on this card (1.9), as `clancy.exe adapter` says: ray
     /// tracing tier 1.2 and micromap hardware. `None`: it did not say.
     pub omm: Option<bool>,
@@ -45,6 +50,62 @@ pub struct Hardware {
     /// Windows' HDR on the main monitor (Settings > Display > Use HDR), 1.9: the game's HDR10
     /// output needs it. `None`: unknown.
     pub hdr: Option<bool>,
+}
+
+/// What `clancy.exe adapter` says of why it refuses a card (`missing=`, `sm=`, `driver=`, 1.9.8);
+/// empty from an older `clancy.exe`, which said only `caps=missing`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Refusal {
+    /// The checks that said no: `barycentrics`, `mesh_tier` (no mesh shaders) and `shader_model`
+    /// (below 6.6, with mesh shaders there).
+    pub missing: Vec<String>,
+    /// The highest shader model the card offers ("6.5").
+    pub shader_model: Option<String>,
+    /// The driver's version as DXGI gives it ("31.0.101.5186").
+    pub driver: Option<String>,
+}
+
+impl Hardware {
+    /// The text key of the message for an unsupported card: a GTX's own, else the one that names
+    /// what the card lacks ([`Self::refusal_detail`]).
+    pub fn unsupported_key(&self) -> &'static str {
+        if self.gtx { "m_gpu_gtx" } else { "m_gpu_unsupported" }
+    }
+
+    /// What the message for a refused card says the card lacks, and its driver: `mesh shader
+    /// tier, shader model 6.6 (the card offers 6.5); driver 31.0.101.5186 (11/2025)`. The
+    /// technical words stay as they are in every language.
+    pub fn refusal_detail(&self) -> String {
+        let r = &self.refusal;
+        let mut lacks: Vec<String> = r
+            .missing
+            .iter()
+            .map(|m| match m.as_str() {
+                "barycentrics" => "barycentrics".to_owned(),
+                "mesh_tier" => "mesh shader tier".to_owned(),
+                "shader_model" => match &r.shader_model {
+                    Some(model) => format!("shader model 6.6 (the card offers {model})"),
+                    None => "shader model 6.6".to_owned(),
+                },
+                other => other.to_owned(),
+            })
+            .collect();
+        if lacks.is_empty() {
+            // An older clancy.exe: it said no, not which.
+            lacks.push("barycentrics, mesh shader tier or shader model 6.6".to_owned());
+        }
+        let mut out = lacks.join(", ");
+        // The registry's version and month where it has them, else the one DXGI gave.
+        let driver = match (&self.driver, &r.driver) {
+            (Some(d), _) if !d.version.is_empty() => Some(format!("{} ({})", d.version, d.month_year())),
+            (_, Some(v)) => Some(v.clone()),
+            _ => None,
+        };
+        if let Some(driver) = driver {
+            out.push_str(&format!("; driver {driver}"));
+        }
+        out
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -360,8 +421,9 @@ pub fn fits_output(w: u32, h: u32) -> bool {
 }
 
 /// `clancy.exe adapter`'s card: name, memory in GB, Resizable BAR in use, the card's own BAR,
-/// whether the card has none at all, whether it cannot run the game, and opacity micromaps.
-type AdapterLine = (String, f64, Option<bool>, Option<bool>, bool, bool, Option<bool>);
+/// whether the card has none at all, whether it cannot run the game, opacity micromaps, and why it
+/// is refused.
+type AdapterLine = (String, f64, Option<bool>, Option<bool>, bool, bool, Option<bool>, Refusal);
 
 /// What `clancy.exe adapter` says: the card the layer runs on (`name\tMiB\t0xVVVV`).
 fn layer_adapter(layer: &Layer) -> Option<AdapterLine> {
@@ -390,12 +452,19 @@ fn adapter_line(text: &str) -> Option<AdapterLine> {
     });
     let unsupported = rest.contains(&"caps=missing");
     let omm = rest.iter().find_map(|p| p.strip_prefix("omm=")).map(|v| v == "on");
-    Some((name, mib / 1024.0, rebar, bar, said == Some("none"), unsupported, omm))
+    // Why a card is refused (1.9.8): the checks that said no, the shader model it offers, its driver.
+    let value = |key: &str| rest.iter().find_map(|p| p.strip_prefix(key)).map(str::trim).filter(|v| !v.is_empty());
+    let refusal = Refusal {
+        missing: value("missing=").map(|v| v.split(',').map(|m| m.trim().to_owned()).filter(|m| !m.is_empty()).collect()).unwrap_or_default(),
+        shader_model: value("sm=").map(str::to_owned),
+        driver: value("driver=").map(str::to_owned),
+    };
+    Some((name, mib / 1024.0, rebar, bar, said == Some("none"), unsupported, omm, refusal))
 }
 
 pub fn hardware(layer: Option<&Layer>) -> Hardware {
-    let (mut gpu, mut vram_gb, rebar, bar, bar_none, unsupported, omm) =
-        layer.and_then(layer_adapter).unwrap_or_else(|| ("?".to_owned(), 0.0, None, None, false, false, None));
+    let (mut gpu, mut vram_gb, rebar, bar, bar_none, unsupported, omm, refusal) =
+        layer.and_then(layer_adapter).unwrap_or_else(|| ("?".to_owned(), 0.0, None, None, false, false, None, Refusal::default()));
     let listed = adapters();
     if vram_gb <= 0.0
         && let Some((name, _, mem)) = listed.iter().max_by_key(|a| a.2).cloned()
@@ -405,13 +474,22 @@ pub fn hardware(layer: Option<&Layer>) -> Hardware {
         vram_gb = mem as f64 / f64::from(1u32 << 30);
     }
     let spoofed = real_card(&gpu, &listed).map(|real| std::mem::replace(&mut gpu, real));
+    let gtx = is_nvidia_gtx(&gpu);
+    let unsupported = unsupported || gtx;
     let (w, h, hz) = screen();
     let (ram, _) = memory();
     let driver = driver_of(&gpu);
     let cpu = reg_text(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString").map(|n| n.trim().to_owned()).unwrap_or_default();
     let threads = std::thread::available_parallelism().map_or(0, |n| n.get() as u32);
     let hdr = displays().into_iter().find(|d| d.primary).and_then(|d| windows_hdr(&d.device));
-    Hardware { gpu, cpu, threads, vram_gb, screen_w: w, screen_h: h, hz, ram_gb: ram as f64 / f64::from(1u32 << 30), driver, rebar, bar, bar_none, unsupported, omm, spoofed, hdr }
+    Hardware { gpu, cpu, threads, vram_gb, screen_w: w, screen_h: h, hz, ram_gb: ram as f64 / f64::from(1u32 << 30), driver, rebar, bar, bar_none, unsupported, gtx, refusal, omm, spoofed, hdr }
+}
+
+/// Whether `gpu` (the card's real name) is an NVIDIA GeForce GTX: no DLSS, and Clancy supports
+/// NVIDIA's RTX cards only (18/12/2026).
+pub fn is_nvidia_gtx(gpu: &str) -> bool {
+    let g = gpu.to_ascii_uppercase();
+    (g.contains("NVIDIA") || g.contains("GEFORCE")) && g.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "GTX")
 }
 
 /// Whether the Graphics page offers "Sharper distant textures": on an AMD card with 11 GB
@@ -562,12 +640,13 @@ pub fn gpu_tier(gpu: &str) -> Tier {
 /// The game's own options the suggestion sets for `hw` (in its `settings.ini`): the crowd and
 /// traffic by the processor and, on cards under 7 GB or of the two lowest [`Tier`]s (1.9), the
 /// distances of the Light profile (the detail kept farther away takes the card's memory the
-/// textures need, and its drawing the card's time).
+/// textures need, and its drawing the card's time). Motion blur off on every card (7).
 pub fn recommendation_game(hw: &Hardware) -> Vec<(&'static str, String)> {
     let mut out = population_for(hw).map_or_else(Vec::new, |part| vec![("crowd_density", part.to_owned()), ("traffic_density", part.to_owned())]);
     if (hw.vram_gb > 0.0 && hw.vram_gb < 7.0) || gpu_tier(&hw.gpu) <= Tier::Entry {
         out.extend([("object_detail_distance", "0.75".to_owned()), ("grass_lod", "0.5".to_owned()), ("texture_distance_all", "0.75".to_owned())]);
     }
+    out.push(("motion_blur", "off".to_owned()));
     out
 }
 
@@ -584,7 +663,31 @@ pub fn recommendation_game(hw: &Hardware) -> Vec<(&'static str, String)> {
 /// by the card's [`Tier`] as well as its memory, and more sparing: native size never
 /// suggested, a smaller part of the output on the weaker cards, 30 FPS but on the strongest,
 /// the Light distances on the two lowest tiers, more texture upgrades only on the strongest.
-pub const RECO_VERSION: &str = "6";
+/// 7 (1.9.6): the upscaler's sharpening at 0.5 and motion blur off on every card; on cards of
+/// 12 GB and more the anisotropic filtering at 16x, and on AMD's of them the sharper distant
+/// textures ([`wants_sharper_textures`]).
+pub const RECO_VERSION: &str = "7";
+
+/// Whether the card has the memory for the Graphics page's two switches that cost some of
+/// its time (about 3 to 5% each on an RX 7800 XT at 1440p): 12 GB or more (as Windows counts
+/// 12 GB, 11.5 GB and over). The High profile and the suggestion turn them on there: the
+/// anisotropic filtering at 16x on every card, the sharper distant textures on AMD's alone
+/// (where the layer gives them, [`offers_amd_texture_distance`]).
+fn wants_sharper_textures(hw: &Hardware) -> bool {
+    hw.vram_gb >= 11.5
+}
+
+/// The switches [`wants_sharper_textures`] turns on for `hw`, as settings.
+fn sharper_textures(hw: &Hardware) -> Vec<(&'static str, String)> {
+    if !wants_sharper_textures(hw) {
+        return Vec::new();
+    }
+    let mut out = vec![("anisotropy", "on".to_owned())];
+    if maker(hw.gpu.trim()) == Some("AMD") {
+        out.push(("amd_texture_distance", "on".to_owned()));
+    }
+    out
+}
 
 /// Whether the card has too little memory to hold every known pipeline from the start
 /// (Advanced > Make every known pipeline): over a gigabyte of it, on 8 GB cards what puts the
@@ -722,6 +825,9 @@ pub fn profile(hw: &Hardware, profile: Profile) -> (Choices, Choices) {
     if ultra_off {
         ours.push(("quality_ultra", "off".to_owned()));
     }
+    if profile == Profile::High {
+        ours.extend(sharper_textures(hw));
+    }
     let (render, grass, textures, people) = match profile {
         Profile::Light => ("0.75", "0.5", "0.75", "50%"),
         Profile::Balanced => ("1", "1", "1", "100%"),
@@ -824,6 +930,9 @@ pub fn recommendation(hw: &Hardware) -> Vec<(&'static str, String)> {
     if small {
         out.push(("frame_generation", "off".to_owned()));
     }
+    // The upscaler's sharpening a little stronger than its default, on every card.
+    out.push(("sharpening", "0.5".to_owned()));
+    out.extend(sharper_textures(hw));
     if holds_few_pipelines(hw) {
         out.push(("pipelines_all", "off".to_owned()));
     }
@@ -979,8 +1088,8 @@ mod tests {
         assert_eq!(cpu_short("13th Gen Intel(R) Core(TM) i5-13600KF"), "13th Gen Intel Core i5-13600KF");
         assert_eq!(cpu_short("AMD Ryzen 5 5600 6-Core Processor             "), "AMD Ryzen 5 5600");
         assert_eq!(cpu_short("Intel(R) Xeon(R) CPU E5-2670 v3 @ 2.30GHz"), "Intel Xeon E5-2670 v3");
-        // An RX 6600 is of the entry tier: the Light distances too (1.9).
-        assert_eq!(recommendation_game(&with("AMD Ryzen 5 5600 6-Core Processor", 12)).len(), 5);
+        // An RX 6600 is of the entry tier: the Light distances too (1.9), and motion blur off.
+        assert_eq!(recommendation_game(&with("AMD Ryzen 5 5600 6-Core Processor", 12)).len(), 6);
     }
 
     #[test]
@@ -1019,6 +1128,61 @@ mod tests {
         assert_eq!(get(&ours, "texture_detail").unwrap(), "2 levels down");
     }
 
+    /// Anisotropic filtering 16x and the sharper distant textures: turned on by the High
+    /// profile and the suggestion on cards of 12 GB and more only, the textures on AMD's alone;
+    /// the other profiles leave both as they are.
+    #[test]
+    fn the_texture_switches_follow_the_card_memory_and_maker() {
+        let get = |list: &[(&str, String)], k: &str| list.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
+        let on = Some("on".to_owned());
+        let amd_16 = hw("AMD Radeon RX 7800 XT", 15.98, 2560, 1440, 144);
+        let amd_12 = hw("AMD Radeon RX 6700 XT", 11.98, 2560, 1440, 144);
+        let amd_8 = hw("AMD Radeon RX 7600", 7.98, 1920, 1080, 60);
+        let rtx_12 = hw("NVIDIA GeForce RTX 4070", 11.99, 2560, 1440, 165);
+        let rtx_8 = hw("NVIDIA GeForce RTX 4060", 7.99, 1920, 1080, 60);
+        for card in [&amd_16, &amd_12] {
+            let (ours, _) = profile(card, Profile::High);
+            assert_eq!((get(&ours, "anisotropy"), get(&ours, "amd_texture_distance")), (on.clone(), on.clone()), "{}", card.gpu);
+            let reco = recommendation(card);
+            assert_eq!((get(&reco, "anisotropy"), get(&reco, "amd_texture_distance")), (on.clone(), on.clone()), "{}", card.gpu);
+        }
+        let (ours, _) = profile(&rtx_12, Profile::High);
+        assert_eq!((get(&ours, "anisotropy"), get(&ours, "amd_texture_distance")), (on.clone(), None));
+        let reco = recommendation(&rtx_12);
+        assert_eq!((get(&reco, "anisotropy"), get(&reco, "amd_texture_distance")), (on.clone(), None));
+        for card in [&amd_8, &rtx_8] {
+            let (ours, _) = profile(card, Profile::High);
+            assert_eq!((get(&ours, "anisotropy"), get(&ours, "amd_texture_distance")), (None, None), "{}", card.gpu);
+            let reco = recommendation(card);
+            assert_eq!((get(&reco, "anisotropy"), get(&reco, "amd_texture_distance")), (None, None), "{}", card.gpu);
+        }
+        for card in [&amd_16, &amd_8, &rtx_12, &rtx_8] {
+            for which in [Profile::Light, Profile::Balanced, Profile::Ps5Pro] {
+                let (ours, _) = profile(card, which);
+                assert_eq!((get(&ours, "anisotropy"), get(&ours, "amd_texture_distance")), (None, None), "{} {which:?}", card.gpu);
+            }
+        }
+    }
+
+    /// The suggestion's sharpening at 0.5 and motion blur off, on every card.
+    #[test]
+    fn the_suggestion_sharpens_and_turns_motion_blur_off_on_every_card() {
+        let get = |list: &[(&str, String)], k: &str| list.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
+        for card in [
+            hw("AMD Radeon RX 7800 XT", 15.98, 2560, 1440, 144),
+            hw("AMD Radeon RX 7600", 7.98, 1920, 1080, 60),
+            hw("NVIDIA GeForce RTX 4070", 11.99, 2560, 1440, 165),
+            hw("NVIDIA GeForce RTX 3050", 5.99, 1920, 1080, 60),
+            hw("?", 0.0, 1920, 1080, 60),
+        ] {
+            assert_eq!(get(&recommendation(&card), "sharpening").as_deref(), Some("0.5"), "{}", card.gpu);
+            assert_eq!(get(&recommendation_game(&card), "motion_blur").as_deref(), Some("off"), "{}", card.gpu);
+            for which in [Profile::Light, Profile::Balanced, Profile::High, Profile::Ps5Pro] {
+                assert_eq!(get(&profile(&card, which).0, "sharpening"), None);
+            }
+        }
+    }
+
     #[test]
     fn the_ps5_pro_profile_takes_the_preset_at_60_fps() {
         let get = |list: &[(&str, String)], k: &str| list.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
@@ -1040,7 +1204,7 @@ mod tests {
     }
 
     fn hw(gpu: &str, vram: f64, w: u32, h: u32, hz: u32) -> Hardware {
-        Hardware { gpu: gpu.into(), cpu: String::new(), threads: 0, vram_gb: vram, screen_w: w, screen_h: h, hz, ram_gb: 32.0, driver: None, rebar: None, bar: None, bar_none: false, unsupported: false, omm: None, spoofed: None, hdr: None }
+        Hardware { gpu: gpu.into(), cpu: String::new(), threads: 0, vram_gb: vram, screen_w: w, screen_h: h, hz, ram_gb: 32.0, driver: None, rebar: None, bar: None, bar_none: false, unsupported: false, gtx: false, refusal: Refusal::default(), omm: None, spoofed: None, hdr: None }
     }
 
     #[test]
@@ -1069,7 +1233,7 @@ mod tests {
 
     #[test]
     fn the_adapter_line_says_resizable_bar_where_it_can() {
-        let (name, gb, rebar, bar, none, _, _) = adapter_line("D3D12 runtime: ...\nNVIDIA GeForce RTX 3060 Ti\t8192\t0x10de\trebar=off\n").unwrap();
+        let (name, gb, rebar, bar, none, _, _, _) = adapter_line("D3D12 runtime: ...\nNVIDIA GeForce RTX 3060 Ti\t8192\t0x10de\trebar=off\n").unwrap();
         assert_eq!((name.as_str(), gb, rebar, bar, none), ("NVIDIA GeForce RTX 3060 Ti", 8.0, Some(false), None, false));
         // A card with none at all: off, and said so.
         let line = adapter_line("NVIDIA GeForce RTX 2060 SUPER\t8192\t0x10de\trebar=off\tbar=none").unwrap();
@@ -1088,6 +1252,35 @@ mod tests {
         assert_eq!(adapter_line("AMD Radeon RX 7800 XT\t16368\t0x1002\trebar=on\tbar=on\tcaps=ok\tomm=off").unwrap().6, Some(false));
         assert_eq!(adapter_line("NVIDIA GeForce RTX 4070\t12282\t0x10de\trebar=on\tbar=on\tcaps=ok\tomm=on").unwrap().6, Some(true));
         assert_eq!(adapter_line("AMD Radeon RX 7800 XT\t16368\t0x1002\trebar=on").unwrap().6, None);
+    }
+
+    #[test]
+    fn a_refused_card_is_said_with_the_check_that_failed_and_its_driver() {
+        // 1.9.8: which checks said no, the shader model the card offers, the driver.
+        let line = "Intel(R) Arc(TM) A750 Graphics\t8096\t0x8086\trebar=on\tbar=on\tcaps=missing\tomm=off\tmissing=shader_model\tsm=6.5\tmesh_tier=10\tdriver=30.0.101.1191";
+        let (name, _, _, _, _, unsupported, _, refusal) = adapter_line(line).unwrap();
+        assert_eq!(name, "Intel(R) Arc(TM) A750 Graphics");
+        assert!(unsupported);
+        assert_eq!(refusal, Refusal { missing: vec!["shader_model".into()], shader_model: Some("6.5".into()), driver: Some("30.0.101.1191".into()) });
+        let mut hw = hw("Intel(R) Arc(TM) A750 Graphics", 8.0, 1920, 1080, 60);
+        hw.refusal = refusal;
+        assert_eq!(hw.refusal_detail(), "shader model 6.6 (the card offers 6.5); driver 30.0.101.1191");
+        // The registry's version and month win where it has them.
+        hw.driver = Some(Driver { version: "31.0.101.5186".into(), date: (2024, 11, 7), page: "" });
+        assert_eq!(hw.refusal_detail(), "shader model 6.6 (the card offers 6.5); driver 31.0.101.5186 (11/2024)");
+        // Two checks, and a card with no mesh shaders at all.
+        hw.refusal = adapter_line("X\t4096\t0x10de\tcaps=missing\tmissing=barycentrics,mesh_tier\tsm=6.4").unwrap().7;
+        assert_eq!(hw.refusal_detail(), "barycentrics, mesh shader tier; driver 31.0.101.5186 (11/2024)");
+        // An older clancy.exe says only that it is missing: said so, with no driver where none is known.
+        let (.., refusal) = adapter_line("NVIDIA GeForce GTX 1080\t8059\t0x10de\trebar=off\tbar=none\tcaps=missing").unwrap();
+        assert_eq!(refusal, Refusal::default());
+        hw.refusal = refusal;
+        hw.driver = None;
+        assert_eq!(hw.refusal_detail(), "barycentrics, mesh shader tier or shader model 6.6");
+        // A card that passes says nothing of the kind.
+        let (.., refusal) = adapter_line("AMD Radeon RX 7800 XT\t16368\t0x1002\trebar=on\tbar=on\tcaps=ok\tomm=off\tsm=6.8\tmesh_tier=10\tdriver=32.0.21001.9005").unwrap();
+        assert_eq!(refusal.missing, Vec::<String>::new());
+        assert_eq!(refusal.shader_model.as_deref(), Some("6.8"));
     }
 
     #[test]
@@ -1115,6 +1308,16 @@ mod tests {
         assert_eq!(days_of(1970, 1, 1), 0);
         assert_eq!(days_of(2000, 3, 1), 11_017);
         assert_eq!(days_of(2026, 12, 10) - days_of(2026, 6, 13), 180);
+    }
+
+    #[test]
+    fn an_nvidia_gtx_is_not_supported_and_an_rtx_or_another_maker_is() {
+        for gtx in ["NVIDIA GeForce GTX 1660 SUPER", "NVIDIA GeForce GTX 1650", "NVIDIA GeForce GTX 1080 Ti", "GeForce GTX 1060 6GB"] {
+            assert!(is_nvidia_gtx(gtx), "{gtx}");
+        }
+        for other in ["NVIDIA GeForce RTX 3060", "NVIDIA GeForce RTX 4090 Laptop GPU", "AMD Radeon RX 6600", "Intel(R) Arc(TM) B580 Graphics", "NVIDIA RTX A2000", "?"] {
+            assert!(!is_nvidia_gtx(other), "{other}");
+        }
     }
 
     #[test]
@@ -1150,9 +1353,9 @@ mod tests {
     #[test]
     fn the_suggestion_follows_the_card_and_the_screen() {
         let r = recommendation(&hw("AMD Radeon RX 7800 XT", 16.0, 2560, 1440, 165));
-        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["2560x1440", "fsr quality", "60", "full", "series-x", "default", "20"]);
+        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["2560x1440", "fsr quality", "60", "full", "series-x", "default", "20", "0.5", "on", "on"]);
         let r = recommendation(&hw("NVIDIA GeForce RTX 4060", 8.0, 1920, 1080, 60));
-        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["1920x1080", "dlss balanced", "30", "1 level down", "series-s", "default", "default", "off", "off", "newest"]);
+        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["1920x1080", "dlss balanced", "30", "1 level down", "series-s", "default", "default", "off", "0.5", "off", "newest"]);
         // 1.9: DLSS 3.7.20 on RTX 20 and 30 cards, HDR as Windows has it on the main monitor.
         let pick = |r: &[(&str, String)], k: &str| r.iter().find(|x| x.0 == k).map(|x| x.1.clone());
         assert_eq!(pick(&recommendation(&hw("NVIDIA GeForce RTX 3070", 8.0, 1920, 1080, 60)), "dlss_version").as_deref(), Some("3.7.20"));
@@ -1190,13 +1393,14 @@ mod tests {
         assert_eq!((r[0].1.as_str(), r[1].1.as_str()), ("monitor", "dlss balanced"));
         // 1366x768 is in no list: its own size (1.7.2), a 768-line output.
         let r = recommendation(&hw("Intel Arc", 6.0, 1366, 768, 50));
-        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["monitor", "fsr balanced", "30", "2 levels down", "series-s", "default", "default", "off", "off"]);
+        assert_eq!(r.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["monitor", "fsr balanced", "30", "2 levels down", "series-s", "default", "default", "off", "0.5", "off"]);
         // 2560x1600 (16:10) with an unknown card of 12 GB: the middle tier, Series X, the card's
-        // own texture detail, the title's texture upgrades, frame generation left as chosen.
+        // own texture detail, the title's texture upgrades, frame generation left as chosen; the
+        // sharpening, and the two texture switches of an AMD card of 12 GB.
         let r = recommendation(&hw("AMD", 12.0, 2560, 1600, 60));
         assert_eq!(r[0].1, "monitor");
         assert_eq!(r[1].1, "fsr performance");
-        assert_eq!(r.iter().map(|x| x.1.as_str()).skip(3).collect::<Vec<_>>(), ["full", "series-x", "default", "default"]);
+        assert_eq!(r.iter().map(|x| x.1.as_str()).skip(3).collect::<Vec<_>>(), ["full", "series-x", "default", "default", "0.5", "on", "on"]);
     }
 
     #[test]

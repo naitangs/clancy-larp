@@ -499,6 +499,206 @@ impl Host {
     }
 }
 
+#[cfg(test)]
+impl Host {
+    pub(crate) fn with_warp(warp: bool) -> Result<Self, String> {
+        // SAFETY: plain D3D12/DXGI calls with valid out pointers.
+        unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            if warp {
+                let factory: IDXGIFactory4 =
+                    CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
+                let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+            } else {
+                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+            }
+            let device = device.ok_or("no device")?;
+            let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
+                HighestShaderModel: D3D_SHADER_MODEL_6_6,
+            };
+            device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_SHADER_MODEL,
+                    (&raw mut sm).cast(),
+                    size_of_val(&sm) as u32,
+                )
+                .map_err(err)?;
+            if sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0 {
+                return Err(format!("the device supports SM {:#x} only", sm.HighestShaderModel.0));
+            }
+            Ok(Self { device })
+        }
+    }
+
+    /// Dispatches a single-thread compute shader writing one raw UAV dword per case.
+    pub(crate) fn run_uav_cases(
+        &self,
+        shader: &HostShader,
+        cases: &[[u32; 4]],
+    ) -> Result<Vec<u32>, String> {
+        use crate::native::RootType;
+        let (root, pso) = self.compute_pipeline(shader)?;
+        let device = &self.device;
+        let make_buf = |bytes: u64, heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES| -> Result<ID3D12Resource, String> {
+            let hp = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: if state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                } else {
+                    D3D12_RESOURCE_FLAG_NONE
+                },
+                ..Default::default()
+            };
+            let mut r: Option<ID3D12Resource> = None;
+            unsafe {
+                device
+                    .CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r)
+                    .map_err(err)?;
+            }
+            r.ok_or_else(|| "no buffer".to_owned())
+        };
+        let barrier = |r: &ID3D12Resource, from: D3D12_RESOURCE_STATES, to: D3D12_RESOURCE_STATES| {
+            D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: unsafe { std::mem::transmute_copy(r) },
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: from,
+                        StateAfter: to,
+                    }),
+                },
+            }
+        };
+        let out_bytes = (4 * cases.len() as u64).max(256);
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .map_err(err)?;
+            let alloc: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .map_err(err)?;
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .map_err(err)?;
+            let target = make_buf(256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
+            let back = make_buf(out_bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)?;
+            let zeros = make_buf(256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON)?;
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 16,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .map_err(err)?;
+            let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: 0,
+                        NumElements: 64,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                        ..Default::default()
+                    },
+                },
+            };
+            device.CreateUnorderedAccessView(
+                &target,
+                None,
+                Some(&uav),
+                heap.GetCPUDescriptorHandleForHeapStart(),
+            );
+            let tables = make_buf(256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+            let mut p = std::ptr::null_mut();
+            tables.Map(0, None, Some(&mut p)).map_err(err)?;
+            std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
+            tables.Unmap(0, None);
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            let mut views: Vec<(u8, u8)> = shader
+                .root_cbvs
+                .iter()
+                .map(|&r| (r, 0))
+                .chain(shader.root_srvs.iter().map(|&r| (r, 1)))
+                .chain(shader.root_uavs.iter().map(|&r| (r, 2)))
+                .collect();
+            views.sort_unstable();
+            views.dedup();
+            let zero_va = zeros.GetGPUVirtualAddress();
+            for (k, &(slot, kind)) in views.iter().enumerate() {
+                let param = 1 + k as u32;
+                match kind {
+                    0 => list.SetComputeRootConstantBufferView(param, zero_va),
+                    1 if slot == crate::emit::SLOT_STRIDES => {
+                        list.SetComputeRootShaderResourceView(param, tables.GetGPUVirtualAddress())
+                    }
+                    1 => list.SetComputeRootShaderResourceView(param, zero_va),
+                    _ => list.SetComputeRootUnorderedAccessView(param, zero_va),
+                }
+            }
+            let dwords = shader.user_data_dwords().max(1) as usize;
+            for (i, case) in cases.iter().enumerate() {
+                let mut ud = vec![0u32; dwords];
+                for u in &shader.user_data {
+                    ud[u.index as usize] = match (u.root, u.slot) {
+                        (RootType::Constants, 0) => case[u.dword as usize],
+                        (RootType::Table, _) => 0,
+                        (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
+                        other => return Err(format!("unexpected user data {other:?}")),
+                    };
+                }
+                list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
+                list.Dispatch(1, 1, 1);
+                list.ResourceBarrier(&[barrier(
+                    &target,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                list.CopyBufferRegion(&back, 4 * i as u64, &target, 0, 4);
+                list.ResourceBarrier(&[barrier(
+                    &target,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+            }
+            list.Close().map_err(err)?;
+            queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
+            queue.Signal(&fence, 1).map_err(err)?;
+            let start = std::time::Instant::now();
+            while fence.GetCompletedValue() < 1 {
+                if let Err(e) = device.GetDeviceRemovedReason() {
+                    return Err(format!("device removed: {e}"));
+                }
+                if start.elapsed().as_secs() > 60 {
+                    return Err("the dispatches did not complete".to_owned());
+                }
+                std::thread::yield_now();
+            }
+            let mut out_ptr = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut out_ptr)).map_err(err)?;
+            let out = std::slice::from_raw_parts(out_ptr.cast::<u32>(), cases.len()).to_vec();
+            back.Unmap(0, None);
+            Ok(out)
+        }
+    }
+}
+
 /// A vertex shader that feeds `ps`'s inputs (zeros) and a position.
 pub fn stub_vs(ps: &HostShader) -> Result<HostShader, String> {
     let inputs = sig(&ps.dxil, FourCC::ISG1)?;

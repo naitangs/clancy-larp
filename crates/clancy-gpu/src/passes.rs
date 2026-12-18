@@ -62,7 +62,8 @@ const RESOLVE: usize = 14;
 const CLEAR_BOUND: usize = 15;
 const CLEAR_UAV: usize = 16;
 const CLOSE: usize = 17;
-const CAUSES: usize = 18;
+const WAIT_WINDOW_VISIBILITY: usize = 18;
+const CAUSES: usize = 19;
 const CAUSE: [&str; CAUSES] = [
     "the title's barrier groups",
     "the title's wait for earlier work (0x420)",
@@ -82,6 +83,7 @@ const CAUSE: [&str; CAUSES] = [
     "clears of a bound target",
     "clears of an unordered access view",
     "the list's end",
+    "our wait after the distant windows' culling",
 ];
 
 /// The calls that suspend a pass.
@@ -226,6 +228,7 @@ pub(crate) fn by(site: usize) {
         sites::SITE_COPY_BETWEEN => WAIT_COPY_BETWEEN,
         sites::SITE_COPY_AFTER => WAIT_COPY_AFTER,
         sites::SITE_DUMP => WAIT_DUMP,
+        sites::SITE_WINDOW_VISIBILITY => WAIT_WINDOW_VISIBILITY,
         _ => BARRIER_OTHER,
     };
     BY.set(cause + 1);

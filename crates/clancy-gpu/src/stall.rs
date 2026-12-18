@@ -265,9 +265,218 @@ fn parse_stall_s(value: Option<&str>) -> u64 {
     value.and_then(|v| v.trim().parse().ok()).unwrap_or(20)
 }
 
-/// Starts the thread that watches for stalls, once.
+/// How long the graphics queue's fence stands still, behind what was sent to
+/// it, before the title's watchdog is fed for it ([`card_stall_feeds`]): past
+/// the frame times of a card that is merely busy.
+const CARD_STALL_AFTER_MS: u64 = 5_000;
+
+/// How long after the fence last moved the title's watchdog is fed at most: a
+/// card that has not gone on by then is not coming back, and the watchdog's
+/// 30 s then end a run whose GPU timeout was raised far (or turned off).
+const CARD_STALL_MOST_MS: u64 = 60_000;
+
+/// How long a query of the device's removal reason holds its caller before it
+/// counts as a removal under way (the query takes microseconds otherwise).
+const REMOVAL_PENDING_MS: u64 = 1_000;
+
+/// How often the card is looked at, and how long each look feeds for: a look
+/// that never comes back (a call into the driver that holds the thread) stops
+/// the feeding within the second look's time.
+const CARD_LOOK_MS: u64 = 250;
+const CARD_FEED_LEASE_MS: u64 = 1_500;
+
+/// What one look at the card found ([`CardWatch::see`]).
+#[derive(Clone, Copy, Debug)]
+struct CardLook {
+    /// What the graphics queue's fence has reached (`u64::MAX` once the device
+    /// is removed).
+    done: u64,
+    /// The last value signalled on it.
+    sent: u64,
+    /// The device was found removed: a creation found it so, or a query of
+    /// its removal reason said so. Whoever found it ends the run with the
+    /// removal's own report.
+    removed: bool,
+    /// A query of the removal reason has held its caller for
+    /// [`REMOVAL_PENDING_MS`] or more: the host is taking the device away.
+    removal_pending: bool,
+}
+
+/// Whether the title's watchdog is fed for the card, given what a look found
+/// and how long (`still_ms`) the fence has not moved: while the fence stands
+/// behind what was sent to it, or a removal is under way, from
+/// [`CARD_STALL_AFTER_MS`] to [`CARD_STALL_MOST_MS`], and never once the
+/// device is known removed.
+fn card_stall_feeds(look: CardLook, still_ms: u64) -> bool {
+    if look.removed || !(CARD_STALL_AFTER_MS..CARD_STALL_MOST_MS).contains(&still_ms) {
+        return false;
+    }
+    look.done < look.sent || look.removal_pending
+}
+
+/// How a stall the watchdog was fed for ended ([`card_stall_end`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StallEnd {
+    /// The fence moved or caught up: the card went on.
+    Recovered,
+    /// The device was found removed; the removal's report ends the run.
+    Removed,
+    /// The fence reads as reached with no removal said (a removed device's
+    /// fences read so).
+    ReadsReached,
+    /// [`CARD_STALL_MOST_MS`] passed with the fence still.
+    TimeLimit,
+}
+
+/// Why [`card_stall_feeds`] no longer feeds, given the look that stopped it.
+fn card_stall_end(look: CardLook, still_ms: u64) -> StallEnd {
+    if look.removed {
+        StallEnd::Removed
+    } else if still_ms >= CARD_STALL_MOST_MS {
+        StallEnd::TimeLimit
+    } else if look.done == u64::MAX {
+        StallEnd::ReadsReached
+    } else {
+        StallEnd::Recovered
+    }
+}
+
+/// What [`CardWatch::see`] makes of a look.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Seen {
+    /// No stall being fed.
+    Quiet,
+    /// Feed the watchdog.
+    Feed,
+    /// A stall that was fed has ended, `stood_ms` after the fence last moved.
+    Ended { stood_ms: u64, end: StallEnd },
+}
+
+/// The card watch's memory between looks.
+struct CardWatch {
+    /// The fence's value at the last look, and when it last moved.
+    last_done: u64,
+    moved_at: u64,
+    /// Removal queries ended at the last look, and since when one has stayed
+    /// begun with none ending.
+    last_ended: u64,
+    pending_since: Option<u64>,
+    /// While a stall is fed: when the fence last moved before it.
+    fed_since: Option<u64>,
+}
+
+impl CardWatch {
+    fn new(at: u64) -> CardWatch {
+        CardWatch { last_done: 0, moved_at: at, last_ended: 0, pending_since: None, fed_since: None }
+    }
+
+    /// A look at `at` (ms): the fence's `done` and `sent`, whether the device
+    /// is known `removed`, and the removal queries `(begun, ended)` so far.
+    fn see(&mut self, at: u64, done: u64, sent: u64, removed: bool, (begun, ended): (u64, u64)) -> Seen {
+        // A jump to `u64::MAX` is the device going, not the card going on.
+        if done != self.last_done && done != u64::MAX {
+            self.last_done = done;
+            self.moved_at = at;
+        }
+        if begun > ended {
+            if ended != self.last_ended || self.pending_since.is_none() {
+                self.pending_since = Some(at);
+            }
+        } else {
+            self.pending_since = None;
+        }
+        self.last_ended = ended;
+        let removal_pending = self.pending_since.is_some_and(|since| at.saturating_sub(since) >= REMOVAL_PENDING_MS);
+        let look = CardLook { done, sent, removed, removal_pending };
+        let still = at.saturating_sub(self.moved_at);
+        if card_stall_feeds(look, still) {
+            self.fed_since.get_or_insert(self.moved_at);
+            return Seen::Feed;
+        }
+        match self.fed_since.take() {
+            Some(since) => Seen::Ended { stood_ms: at.saturating_sub(since), end: card_stall_end(look, still) },
+            None => Seen::Quiet,
+        }
+    }
+}
+
+/// Whether the card watch runs (`CLANCY_STALL_FEEDS`, on unless `0` / `off`).
+fn stall_feeds_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::perf_flags::flag_on(std::env::var_os("CLANCY_STALL_FEEDS").as_deref());
+        tracing::info!(on, "stall: the title's watchdog is fed while the card stands still (CLANCY_STALL_FEEDS)");
+        on
+    })
+}
+
+/// Starts, once, the thread that feeds the title's watchdog while the card
+/// stands still ([`card_stall_feeds`]).
+///
+/// The title's watchdog was fed only by a thread of ours waiting for the card
+/// (`crate::host`'s `wait_card`). In two runs on an RX 7600 the card stood
+/// 13.4 and 14.6 s and then went on; the relay then stood inside the D3D12
+/// runtime (a query of the device's removal reason) with the title's thread
+/// waiting for it, nothing fed the watchdog, and the watchdog ended the run 30 s
+/// later. A third run of the same PC stood the same way and was told "device
+/// removed" 17 s after. Fed through the stall, a card that goes on leaves a
+/// pause, and one that does not ends with the removal's own report.
+///
+/// A thread of its own, not the stall reporter's: the fence's value is read
+/// (no call that waits for the device), but should a look ever hold this
+/// thread the reports still come out, and the feeding, renewed at each look
+/// ([`crate::pipeline::card_stall_feeds_until`]), ends within
+/// [`CARD_FEED_LEASE_MS`].
+fn start_card_watch() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if !stall_feeds_on() {
+            return;
+        }
+        let spawned = std::thread::Builder::new().name("clancy-card-watch".into()).spawn(|| {
+            let mut watch = CardWatch::new(crate::host::now_ms());
+            let mut fed = false;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(CARD_LOOK_MS));
+                let Some((done, sent)) = crate::host::graphics_fence_look() else { continue };
+                let at = crate::host::now_ms();
+                let removed = crate::host::lost() || crate::host::removal_seen();
+                match watch.see(at, done, sent, removed, crate::host::removal_queries()) {
+                    Seen::Quiet => {}
+                    Seen::Feed => fed = crate::pipeline::card_stall_feeds_until(at + CARD_FEED_LEASE_MS),
+                    Seen::Ended { stood_ms, end } => {
+                        let how = match end {
+                            StallEnd::Recovered => "the card went on",
+                            StallEnd::Removed => "the device was removed (its report follows)",
+                            StallEnd::ReadsReached => "the fence reads as reached with no removal said",
+                            StallEnd::TimeLimit => {
+                                "the card did not go on within 60 s; the watchdog is no longer fed for it"
+                            }
+                        };
+                        tracing::warn!(
+                            stood_ms,
+                            recovered = end == StallEnd::Recovered,
+                            watchdog_fed = fed,
+                            graphics_done = done,
+                            graphics_signalled = sent,
+                            "card stall: the title's watchdog was fed while the card stood still; {how}"
+                        );
+                        fed = false;
+                    }
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "stall: no thread to watch the card");
+        }
+    });
+}
+
+/// Starts the thread that watches for stalls, once, and the one that feeds the
+/// title's watchdog while the card stands still ([`start_card_watch`]).
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
+    start_card_watch();
     if after_s() == 0 {
         return;
     }
@@ -415,6 +624,123 @@ pub(crate) fn say(why: &str) {
     tracing::warn!("{head}");
     for line in lines.iter().chain(&queues) {
         tracing::warn!("  stall: {line}");
+    }
+}
+
+#[cfg(test)]
+mod card_watch_tests {
+    use super::{
+        CARD_STALL_AFTER_MS, CARD_STALL_MOST_MS, CardLook, CardWatch, Seen, StallEnd, card_stall_end, card_stall_feeds,
+    };
+
+    fn look(done: u64, sent: u64) -> CardLook {
+        CardLook { done, sent, removed: false, removal_pending: false }
+    }
+
+    #[test]
+    fn fed_only_while_the_fence_stands_behind_what_was_sent() {
+        assert!(card_stall_feeds(look(10, 26), 6_000));
+        assert!(!card_stall_feeds(look(26, 26), 6_000), "caught up: the card is idle, not stuck");
+        assert!(!card_stall_feeds(look(0, 0), 6_000));
+        assert!(!card_stall_feeds(look(u64::MAX, 26), 6_000), "a removed device's fence is not behind");
+    }
+
+    #[test]
+    fn fed_from_five_seconds_and_never_past_sixty() {
+        assert!(!card_stall_feeds(look(10, 26), 0));
+        assert!(!card_stall_feeds(look(10, 26), CARD_STALL_AFTER_MS - 1), "a merely busy card");
+        assert!(card_stall_feeds(look(10, 26), CARD_STALL_AFTER_MS));
+        assert!(card_stall_feeds(look(10, 26), CARD_STALL_MOST_MS - 1));
+        assert!(!card_stall_feeds(look(10, 26), CARD_STALL_MOST_MS));
+        assert!(!card_stall_feeds(look(10, 26), 10 * CARD_STALL_MOST_MS));
+        assert_eq!(card_stall_end(look(10, 26), CARD_STALL_MOST_MS), StallEnd::TimeLimit);
+    }
+
+    #[test]
+    fn never_fed_once_the_device_is_known_removed() {
+        let removed = CardLook { removed: true, ..look(10, 26) };
+        assert!(!card_stall_feeds(removed, 6_000));
+        assert!(!card_stall_feeds(CardLook { removal_pending: true, ..removed }, 6_000));
+        assert_eq!(card_stall_end(removed, 6_000), StallEnd::Removed);
+        assert_eq!(card_stall_end(removed, CARD_STALL_MOST_MS), StallEnd::Removed);
+    }
+
+    #[test]
+    fn a_removal_under_way_is_fed_within_the_same_limit() {
+        let pending = CardLook { removal_pending: true, ..look(u64::MAX, 26) };
+        assert!(card_stall_feeds(pending, 20_000));
+        assert!(!card_stall_feeds(pending, CARD_STALL_MOST_MS));
+        let caught_up = CardLook { removal_pending: true, ..look(26, 26) };
+        assert!(card_stall_feeds(caught_up, 20_000));
+    }
+
+    #[test]
+    fn how_a_stall_ends() {
+        assert_eq!(card_stall_end(look(26, 26), 0), StallEnd::Recovered);
+        assert_eq!(card_stall_end(look(u64::MAX, 26), 20_000), StallEnd::ReadsReached);
+    }
+
+    /// A card that stands 13 s and goes on: fed from 5 s, one end, recovered,
+    /// with the time it stood.
+    #[test]
+    fn a_stall_the_card_recovers_from_is_fed_and_ends_once() {
+        let mut w = CardWatch::new(0);
+        assert_eq!(w.see(100, 10, 12, false, (0, 0)), Seen::Quiet);
+        assert_eq!(w.see(4_000, 10, 26, false, (0, 0)), Seen::Quiet);
+        assert_eq!(w.see(5_100, 10, 26, false, (0, 0)), Seen::Feed);
+        assert_eq!(w.see(13_000, 10, 26, false, (5, 5)), Seen::Feed);
+        assert_eq!(
+            w.see(13_500, 26, 26, false, (5, 5)),
+            Seen::Ended { stood_ms: 13_400, end: StallEnd::Recovered }
+        );
+        assert_eq!(w.see(13_750, 26, 28, false, (5, 5)), Seen::Quiet);
+    }
+
+    /// A card that never goes on: fed until 60 s after the fence last moved,
+    /// then no more, said once.
+    #[test]
+    fn a_stall_that_never_recovers_stops_being_fed_at_sixty_seconds() {
+        let mut w = CardWatch::new(0);
+        w.see(1_000, 10, 26, false, (0, 0));
+        assert_eq!(w.see(30_000, 10, 26, false, (0, 0)), Seen::Feed);
+        assert_eq!(w.see(60_999, 10, 26, false, (0, 0)), Seen::Feed);
+        assert_eq!(
+            w.see(61_000, 10, 26, false, (0, 0)),
+            Seen::Ended { stood_ms: 60_000, end: StallEnd::TimeLimit }
+        );
+        assert_eq!(w.see(90_000, 10, 26, false, (0, 0)), Seen::Quiet);
+    }
+
+    /// The fence reads `u64::MAX` while a query of the removal reason holds
+    /// its caller: fed (the jump is not the card going on), and no longer once
+    /// the query says the device is removed.
+    #[test]
+    fn a_removal_under_way_is_fed_until_it_is_said() {
+        let mut w = CardWatch::new(0);
+        w.see(1_000, 10, 26, false, (3, 3));
+        assert_eq!(w.see(8_000, 10, 26, false, (3, 3)), Seen::Feed);
+        // The fence jumps; one query begins and does not end.
+        assert_eq!(w.see(14_000, u64::MAX, 26, false, (4, 3)), Seen::Ended {
+            stood_ms: 13_000,
+            end: StallEnd::ReadsReached
+        });
+        assert_eq!(w.see(14_900, u64::MAX, 26, false, (4, 3)), Seen::Quiet, "held for less than a second");
+        assert_eq!(w.see(15_000, u64::MAX, 26, false, (5, 3)), Seen::Feed);
+        assert_eq!(w.see(31_000, u64::MAX, 26, false, (6, 3)), Seen::Feed);
+        assert_eq!(w.see(32_000, u64::MAX, 26, true, (6, 5)), Seen::Ended { stood_ms: 31_000, end: StallEnd::Removed });
+    }
+
+    /// A query that ends restarts the count: queries that come and go are no
+    /// removal under way.
+    #[test]
+    fn queries_that_end_are_no_removal_under_way() {
+        let mut w = CardWatch::new(0);
+        w.see(1_000, 26, 26, false, (1, 0));
+        assert_eq!(w.see(6_000, 26, 26, false, (2, 1)), Seen::Quiet);
+        assert_eq!(w.see(6_500, 26, 26, false, (3, 2)), Seen::Quiet);
+        assert_eq!(w.see(7_000, 26, 26, false, (3, 3)), Seen::Quiet);
+        assert_eq!(w.see(7_100, 26, 26, false, (4, 3)), Seen::Quiet);
+        assert_eq!(w.see(8_100, 26, 26, false, (4, 3)), Seen::Feed);
     }
 }
 

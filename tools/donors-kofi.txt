@@ -1,0 +1,4 @@
+# Donations on the Ko-fi page (https://ko-fi.com/ka1qux), in reais at the day's reference rate:
+# <date>\t<amount in BRL cents>\t<name as shown>\t<amount as given>, one a line.
+# Add one with: python tools/donors.py kofi 2026-12-20 5.00 EUR "Name"
+2026-12-17	27329	Gilberto Tomás	47.50 USD

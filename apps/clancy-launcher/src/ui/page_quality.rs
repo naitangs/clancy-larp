@@ -9,13 +9,19 @@ impl App {
         let has_hw = self.hw.is_some();
         let mut picked = None;
         let names = [self.t("prof_light"), self.t("prof_balanced"), self.t("prof_high"), self.t("prof_ps5pro"), self.t("prof_reco")];
+        let last_id = ui.scope_id().with("profile_last_picked");
+        let last = ui.ctx().data(|d| d.get_temp::<usize>(last_id));
+        let active = self.active_profile(last);
         card(ui, self.t("prof_title"), self.t("prof_note"), has_hw, |ui| {
             for (n, name) in names.iter().enumerate().rev() {
-                if button(ui, name, n == 4, 0.0, 32.0).clicked() {
+                if button(ui, name, active == Some(n), 0.0, 32.0).clicked() {
                     picked = Some(n);
                 }
             }
         });
+        if let Some(n) = picked {
+            ui.ctx().data_mut(|d| d.insert_temp(last_id, n));
+        }
         match picked {
             Some(0) => self.profile(system::Profile::Light),
             Some(1) => self.profile(system::Profile::Balanced),
@@ -24,6 +30,48 @@ impl App {
             Some(_) => self.recommend(false, false),
             None => {}
         }
+    }
+
+    /// The profile button the settings are on now, launcher's and game's alike (0 light, 1
+    /// balanced, 2 high, 3 PS5 Pro, 4 the recommendation): the one drawn red. Where several
+    /// match, the last one clicked wins, else the most specific; none when the settings were
+    /// changed by hand or only some of a profile's lines were applied.
+    fn active_profile(&self, last: Option<usize>) -> Option<usize> {
+        let hw = self.hw.as_ref()?;
+        // No game folder chosen yet: the game's options are neither written nor read, so only
+        // the launcher's own choices are compared.
+        let text = self
+            .root
+            .layer
+            .as_ref()
+            .and_then(|l| options::Files::of(l, self.s.get("game_dir")))
+            .map(|f| options::read_text(&f.settings));
+        let game = |key: &str, default: &str| text.as_deref().and_then(|t| options::value_in(t, key)).unwrap_or_else(|| default.to_owned());
+        let ours_ok = |ours: &[(&'static str, String)]| ours.iter().all(|(k, v)| self.s.get(k) == v.as_str());
+        let game_ok = |list: &[(&'static str, String)]| {
+            text.is_none() || list.iter().all(|(k, v)| {
+                if *k == system::PS5_PRO_KEY {
+                    system::PS5_PRO.iter().all(|(k, v)| game(k, "default") == *v)
+                } else if *k == "motion_blur" {
+                    game(k, "default") == *v
+                } else {
+                    game(k, if k.ends_with("_density") { "100%" } else { "1" }) == *v
+                }
+            })
+        };
+        let profiles = [system::Profile::Light, system::Profile::Balanced, system::Profile::High, system::Profile::Ps5Pro];
+        let on = |n: usize| -> bool {
+            if n == 4 {
+                ours_ok(&system::recommendation(hw)) && game_ok(&system::recommendation_game(hw))
+            } else {
+                let (ours, gm) = system::profile(hw, profiles[n]);
+                ours_ok(&ours) && game_ok(&gm)
+            }
+        };
+        if let Some(n) = last.filter(|&n| n <= 4 && on(n)) {
+            return Some(n);
+        }
+        [3, 2, 1, 0, 4].into_iter().find(|&n| on(n))
     }
 
     pub(super) fn page_quality(&mut self, ui: &mut egui::Ui) {

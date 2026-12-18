@@ -13,6 +13,7 @@ anyhow.workspace = true
 blake3.workspace = true
 tracing.workspace = true
 clancy-tracy.workspace = true
+zlib-rs.workspace = true
 
 [lints]
 workspace = true

@@ -10,8 +10,10 @@
 //! - the host profiles it translated for, each by its settings ([`host_settings`],
 //!   [`host_signature`]);
 //! - the programs of the corpus, each with the epoch at which its output (its translation or its
-//!   quad mask variant) last changed in any profile, 0 for a program unchanged since the
-//!   baseline (the run the manifest's series began with).
+//!   quad mask variant) last changed, 0 for a program unchanged since the baseline (the run the
+//!   manifest's series began with). A program whose output changed in some profiles only has
+//!   that epoch for those profiles alone (`nvidia=14` after its common epoch): a change made for
+//!   one vendor's cards does not key the others' translations again.
 //!
 //! The cache keys a program on its epoch only where the manifest is for this build's very
 //! sources, names this host's settings among its profiles and lists the program; anywhere else
@@ -31,7 +33,7 @@ pub const MANIFEST: &str = include_str!("../../translation/manifest.txt");
 
 /// The manifest's own encoding, raised when [`Manifest::render`] changes: a manifest of another
 /// format verifies nothing.
-pub const MANIFEST_FORMAT: u32 = 1;
+pub const MANIFEST_FORMAT: u32 = 2;
 
 /// The digest (hex) of every source of this crate the translation can run through: the core
 /// sources, the scoped ones and the auxiliary ones (`omm.rs` decides a ray flag), with CRLF read
@@ -106,6 +108,22 @@ pub fn host_settings() -> String {
     put("no_live_quads", &super::no_live_quads_key().unwrap_or_default());
     put("rt_omm", &flag(super::rt_omm()));
     put("shader_opt", &super::shader_opt());
+    // The NVIDIA lowering switches: named only where on, so a host that has them off keys as
+    // before they existed.
+    for (name, on) in [
+        ("lower_opt", super::lower_opt()),
+        ("native_f16", super::native_f16()),
+        ("native_bit_ops", super::native_bit_ops()),
+        ("quad_swizzle", super::quad_swizzle()),
+        ("lds_batch", super::lds_batch()),
+        ("uniform_loads", super::uniform_loads()),
+        ("wide_loads", super::wide_loads()),
+        ("nvidia_forms", super::nvidia_forms()),
+    ] {
+        if on {
+            put(name, &1);
+        }
+    }
     put("loop_limit", &super::loop_limit());
     for name in crate::SWITCHES {
         match std::env::var_os(name) {
@@ -152,8 +170,11 @@ pub struct Manifest {
     /// The newest epoch: raised by a run that found a program's output changed.
     pub epoch: u32,
     pub profiles: Vec<Profile>,
-    /// Every program of the corpus and its epoch, by hash, in order.
+    /// Every program of the corpus and its common epoch, by hash, in order.
     pub programs: Vec<(u64, u32)>,
+    /// The programs whose epoch differs in some profiles, with those profiles' epochs by name
+    /// (in the order written): their output changed there only.
+    pub by_profile: std::collections::BTreeMap<u64, Vec<(String, u32)>>,
 }
 
 /// One host profile the release tool translated the corpus for.
@@ -200,15 +221,25 @@ impl Manifest {
                         return None;
                     }
                     let program = u64::from_str_radix(hash, 16).ok()?;
-                    let epoch = match words.next() {
-                        Some(e) => e.parse().ok()?,
-                        None => 0,
-                    };
+                    // `<hash> [<epoch>] [<profile>=<epoch> ...]`: the common epoch first.
+                    let mut epoch = 0;
+                    let mut own = Vec::new();
+                    for (i, word) in words.enumerate() {
+                        match word.split_once('=') {
+                            Some((name, e)) if !name.is_empty() => own.push((name.to_owned(), e.parse().ok()?)),
+                            None if i == 0 => epoch = word.parse().ok()?,
+                            _ => return None,
+                        }
+                    }
                     m.programs.push((program, epoch));
+                    if !own.is_empty() {
+                        m.by_profile.insert(program, own);
+                    }
                 }
             }
         }
-        if format != Some(MANIFEST_FORMAT) {
+        // Format 1 is format 2 with no epoch by profile.
+        if format != Some(MANIFEST_FORMAT) && !(format == Some(1) && m.by_profile.is_empty()) {
             return None;
         }
         // In order and each once, so a lookup can search.
@@ -235,30 +266,55 @@ impl Manifest {
         }
         let _ = writeln!(out, "programs {}", self.programs.len());
         for &(program, epoch) in &self.programs {
-            if epoch == 0 {
-                let _ = writeln!(out, "{program:016x}");
-            } else {
-                let _ = writeln!(out, "{program:016x} {epoch}");
+            let _ = write!(out, "{program:016x}");
+            if epoch != 0 {
+                let _ = write!(out, " {epoch}");
             }
+            for (name, e) in self.by_profile.get(&program).into_iter().flatten() {
+                let _ = write!(out, " {name}={e}");
+            }
+            out.push('\n');
         }
         out
     }
 
-    /// The epoch of `program`, if the manifest lists it.
+    /// The common epoch of `program`, if the manifest lists it.
     pub fn epoch_of(&self, program: u64) -> Option<u32> {
         let i = self.programs.binary_search_by_key(&program, |&(p, _)| p).ok()?;
         Some(self.programs[i].1)
     }
 
-    /// The programs listed at each epoch above 0, in order.
-    pub fn changed(&self) -> Vec<(u32, usize)> {
+    /// The epoch of `program` for the profile named `profile`: its own where its output changed
+    /// there alone, else the common one; `None` if the manifest does not list the program.
+    pub fn epoch_for(&self, program: u64, profile: &str) -> Option<u32> {
+        let common = self.epoch_of(program)?;
+        let own = self.by_profile.get(&program).and_then(|o| o.iter().find(|(n, _)| n == profile));
+        Some(own.map_or(common, |&(_, e)| e))
+    }
+
+    /// The programs listed at each epoch above 0, in order: for the profile `profile` where it is
+    /// given, else those that changed at the epoch in any profile.
+    pub fn changed_for(&self, profile: Option<&str>) -> Vec<(u32, usize)> {
         let mut by_epoch = std::collections::BTreeMap::new();
-        for &(_, epoch) in &self.programs {
-            if epoch > 0 {
+        for &(program, common) in &self.programs {
+            let mut epochs: Vec<u32> = match profile {
+                Some(name) => vec![self.epoch_for(program, name).unwrap_or(common)],
+                None => std::iter::once(common)
+                    .chain(self.by_profile.get(&program).into_iter().flatten().map(|&(_, e)| e))
+                    .collect(),
+            };
+            epochs.sort_unstable();
+            epochs.dedup();
+            for epoch in epochs.into_iter().filter(|&e| e > 0) {
                 *by_epoch.entry(epoch).or_insert(0) += 1;
             }
         }
         by_epoch.into_iter().collect()
+    }
+
+    /// [`Manifest::changed_for`] in any profile.
+    pub fn changed(&self) -> Vec<(u32, usize)> {
+        self.changed_for(None)
     }
 
     /// Whether this manifest holds for a build with the sources digest `sources` on a host of

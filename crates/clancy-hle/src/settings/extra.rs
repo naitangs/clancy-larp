@@ -616,6 +616,7 @@ pub(super) fn restart() -> bool {
             println!("settings       menu: restarting");
             crate::playtime::checkpoint();
             crate::modules::gameinput::shutdown();
+            clancy_core::logging::close();
             std::process::exit(0);
         }
         Err(e) => {

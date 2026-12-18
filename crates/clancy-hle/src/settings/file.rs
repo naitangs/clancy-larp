@@ -234,6 +234,8 @@ fn start_reason_key(why: &str) -> Option<&'static str> {
             "setting.start_reason.title_denoisers"
         }
         "the experimental HUD frame reset is unavailable" => "setting.start_reason.hud_reset",
+        clancy_game::settings::UPSCALER_AT_START => "setting.start_reason.upscaler_reset",
+        clancy_game::settings::SHADOW_TEXTURE_AT_START => "setting.start_reason.shadow_texture",
         _ => return None,
     };
     Some(key)

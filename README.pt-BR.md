@@ -14,7 +14,7 @@ do jogo. Ele não vem com o jogo: você precisa ter a pasta do jogo.
 </p>
 
 > [!IMPORTANT]
-> **Placa NVIDIA (GeForce GTX / RTX): um passo obrigatório, uma vez só.** Na pasta
+> **Placa NVIDIA (GeForce RTX): um passo obrigatório, uma vez só.** Na pasta
 > do Clancy, clique com o botão direito em **`nvidia-shader-heap.cmd`** >
 > **Executar como administrador**. Sem isso o driver da NVIDIA reserva só 512 MB
 > para os shaders do jogo, e o jogo **fecha depois de um tempo com "Device Lost" /
@@ -28,7 +28,7 @@ Nada de programar nem compilar: uns 10 minutos seus, mais uma espera maior na
 primeira vez que o jogo abre.
 
 **Antes de começar, você precisa de:**
-- Windows 10 ou 11 (64 bits) e uma placa de vídeo **DirectX 12 Ultimate** com 8 GB ou mais: AMD RX 6000 ou mais nova, NVIDIA GTX 16 ou RTX 20 ou mais nova, ou Intel Arc. Placas mais antigas (RX 400/500/5000, GTX 10 e anteriores) não rodam o jogo: ele usa mesh shaders e ray tracing.
+- Windows 10 ou 11 (64 bits) e uma placa de vídeo **DirectX 12 Ultimate** com 8 GB ou mais: AMD RX 6000 ou mais nova, NVIDIA RTX 20 ou mais nova, ou Intel Arc. Placas NVIDIA GeForce GTX (todas, inclusive as GTX 16) não são suportadas. Placas mais antigas (RX 400/500/5000) não rodam o jogo: ele usa mesh shaders e ray tracing.
 - **A sua cópia do jogo**: a pasta que tem o `game_scarlett_master.exe` dentro.
 - Uns 3 GB livres no disco onde você colocar o Clancy (ele guarda ali o cache
   de shaders).
@@ -142,9 +142,9 @@ a ajuda de linha de comando e fecha.
   SDR/HDR); **F9** mostra o painel de desempenho.
 - **F6** solta e recaptura o mouse; **[** e **]** mudam a sensibilidade;
   **F7** liga e desliga a primeira pessoa.
-- O modo do upscaler (nativo, qualidade, desempenho...) pode ser trocado no
-  F10 durante o jogo: a imagem para por um instante enquanto o jogo refaz as
-  texturas de tela, e o FPS volta em seguida.
+- O upscaler e o modo dele (nativo, qualidade, desempenho...) escolhidos no
+  F10 passam a valer na próxima abertura do jogo: trocá-los com o jogo
+  rodando derrubava o jogo.
 - As **opções gráficas do próprio jogo** no F10 (iluminação global, reflexos,
   espelhos...) ainda estão em teste: trocá-las com o jogo rodando pode
   estragar a imagem ou derrubar o FPS. Depois de mudar uma delas, reinicie o
@@ -197,3 +197,9 @@ resolução menor, ou com um processador mais lento, aparece como mais FPS.
 
 O resto da documentação (opções avançadas, como funciona, compilar a partir
 do código) está no [README em inglês](README.md).
+
+## Apoie
+
+O Clancy é gratuito e de código aberto. Se quiser apoiar o desenvolvimento: https://ko-fi.com/ka1qux
+
+Pix (Brasil): https://livepix.gg/ka1qux

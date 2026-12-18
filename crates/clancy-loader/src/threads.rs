@@ -127,7 +127,13 @@ extern "C" fn detach_all() {
             id => break id,
         }
     };
-    end_other_threads(&[watchdog]);
+    // The log's writer thread lives on: ended in a write, it would leave
+    // stderr's lock taken. Lines from here on are written by their thread.
+    clancy_core::logging::close();
+    match clancy_core::logging::writer_thread() {
+        Some(writer) => end_other_threads(&[watchdog, writer]),
+        None => end_other_threads(&[watchdog]),
+    }
     for image in dlls.iter().chain(&exes) {
         // SAFETY: attached images are bound. A non-null third argument
         // tells the entry points the process is ending.
@@ -144,6 +150,8 @@ extern "C" fn detach_all() {
 /// Ends this process when the title images do not detach in time. It does
 /// not use the heap or any lock: a thread that ended can hold them.
 fn end_process() {
+    // Bounded, with no lock and no allocation.
+    clancy_core::logging::flush();
     // SAFETY: ends this process, which is exiting anyway.
     unsafe {
         windows_sys::Win32::System::Threading::TerminateProcess(

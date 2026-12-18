@@ -114,19 +114,28 @@ impl App {
         let shown = self.donors.0.len().min(3);
         let podium = Rect::from_min_max(pos2(card.left(), card.top() - 12.0 - 26.0 - 24.0 * shown as f32), pos2(card.right(), card.top() - 12.0));
         if card.top() >= below {
-            let resp = ui.interact(card, ui.scope_id().with("donate"), Sense::click());
-            let p = ui.painter();
-            if resp.hovered() {
-                p.rect_filled(card, CornerRadius::same(9), c::NAV_HOVER);
-            }
-            p.rect_stroke(card, CornerRadius::same(9), Stroke::new(1.0, if resp.hovered() { c::ACCENT } else { c::FIELD_LINE }), StrokeKind::Inside);
-            let label = self.t("nav_support");
-            let lw = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), strong(), c::TEXT).size().x);
-            let x = card.center().x - (18.0 + lw) / 2.0;
-            paint_text(ui, pos2(x + 6.0, card.center().y), Align2::CENTER_CENTER, "\u{EB51}", icon(11.0), c::ACCENT);
-            paint_text(ui, pos2(x + 18.0, card.center().y), Align2::LEFT_CENTER, label, strong(), c::TEXT);
-            if resp.on_hover_text(self.t("donate_tip")).clicked() {
-                paths::open(paths::DONATE_URL);
+            // Two buttons side by side in the card's place, each with its own tip: PIX (the
+            // LivePix page, for Brazil) and Ko-fi (card or PayPal, for any other country).
+            const GAP: f32 = 6.0;
+            let half = ((card.width() - GAP) / 2.0).floor();
+            let ways = [
+                (Rect::from_min_size(card.min, vec2(half, card.height())), "donate", "PIX", "donate_tip", paths::DONATE_URL),
+                (Rect::from_min_size(pos2(card.max.x - half, card.top()), vec2(half, card.height())), "kofi", "Ko-fi", "donate_kofi_tip", paths::KOFI_URL),
+            ];
+            for (part, id, label, tip, url) in ways {
+                let resp = ui.interact(part, ui.scope_id().with(id), Sense::click());
+                let p = ui.painter();
+                if resp.hovered() {
+                    p.rect_filled(part, CornerRadius::same(9), c::NAV_HOVER);
+                }
+                p.rect_stroke(part, CornerRadius::same(9), Stroke::new(1.0, if resp.hovered() { c::ACCENT } else { c::FIELD_LINE }), StrokeKind::Inside);
+                let lw = ui.fonts_mut(|f| f.layout_no_wrap(label.to_owned(), strong(), c::TEXT).size().x);
+                let x = part.center().x - (18.0 + lw) / 2.0;
+                paint_text(ui, pos2(x + 6.0, part.center().y), Align2::CENTER_CENTER, "\u{EB51}", icon(11.0), c::ACCENT);
+                paint_text(ui, pos2(x + 18.0, part.center().y), Align2::LEFT_CENTER, label, strong(), c::TEXT);
+                if resp.on_hover_text(self.t(tip)).clicked() {
+                    paths::open(url);
+                }
             }
         }
         if shown > 0 && podium.top() >= below {

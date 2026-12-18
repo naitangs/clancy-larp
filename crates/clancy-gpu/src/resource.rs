@@ -1406,6 +1406,13 @@ pub(crate) struct HostTexture {
     /// Placed in the alias pool's heap (`crate::poolheap::in_heap`): its
     /// memory may hold what another member wrote ([`HostTexture::pooled`]).
     pooled: bool,
+    /// A title texture at an address in the alias pool that the title gave a
+    /// clear value, made with memory of its own
+    /// ([`HostTexture::committed_pool_target`]).
+    committed_pool_target: bool,
+    /// Placed there: the heap is no spare to lay out in while this lives
+    /// (`crate::poolheap::PoolToken`). After `texture`, so it goes after it.
+    pool_token: Option<crate::poolheap::PoolToken>,
 }
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
@@ -1836,7 +1843,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
             _ => 0,
         };
-        let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
+        let Some((texture, casts, pool_token)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -1867,6 +1874,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         let mut host = HostTexture::new(texture, layout);
         host.filled = fills(&r.desc);
         host.pooled = crate::poolheap::in_heap(&host.texture);
+        host.committed_pool_target =
+            !host.pooled && r.host.clear.is_some() && at != 0 && crate::regions::pool_range_of(at).is_some();
+        host.pool_token = pool_token;
         if !casts.is_empty() {
             use crate::formatviews::{N, add};
             add(N::Made, 1);
@@ -2152,6 +2162,11 @@ fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -
 }
 
 impl HostTexture {
+    /// The bytes the host gives it.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
     /// The host copy of a title texture, made in host layout `layout`.
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
@@ -2174,6 +2189,8 @@ impl HostTexture {
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             rest: None,
             pooled: false,
+            committed_pool_target: false,
+            pool_token: None,
         }
     }
 
@@ -2202,6 +2219,16 @@ impl HostTexture {
     /// gives a texture zeros where the title reads it unwritten).
     pub(crate) fn pooled(&self) -> bool {
         self.pooled
+    }
+
+    /// Whether it is a title texture of the alias pool with a clear value
+    /// that has memory of its own (not placed in the pool's heap: sharing
+    /// off, or a member made past the layout): what the title last wrote to
+    /// it is there until it is written, where on the console a discard
+    /// left it reading as cleared (`crate::barriers`, with
+    /// `CLANCY_POOL_ZEROS_COMMITTED`).
+    pub(crate) fn committed_pool_target(&self) -> bool {
+        self.committed_pool_target
     }
 
     /// The state it rests in, if it is a texture of the layer's own
@@ -2499,7 +2526,7 @@ fn host_texture(
     clear: *const c_void,
     title: Option<&[u32]>,
     at: usize,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>, Option<crate::poolheap::PoolToken>)> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
     if desc.dimension == BUFFER {
@@ -2552,7 +2579,7 @@ fn host_texture(
         let texture = crate::texheap::texture(host, (&raw const d).cast(), state)?;
         name(&texture, false);
         crate::host::note_texture(what, &texture);
-        return Some((texture, Box::default()));
+        return Some((texture, Box::default(), None));
     };
     let device = host.device10()?;
     let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
@@ -2577,7 +2604,20 @@ fn host_texture(
         SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
     };
     let pooled = std::cell::Cell::new(false);
-    let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
+    // One placed in a heap of its own instead of committed (`crate::placedrt`,
+    // `CLANCY_PLACED_RT`): that heap.
+    let own_heap: std::cell::Cell<Option<ID3D12Heap>> = std::cell::Cell::new(None);
+    // The place, and the token the host copy holds while it lives where it is placed there
+    // (dropped here where it is not).
+    let placed = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
+    let (in_pool, pool_token) = match placed {
+        Some((heap, offset, token)) => (Some((heap, offset)), Some(token)),
+        None => (None, None),
+    };
+    // A committed read-only texture is made not resident and handed to the
+    // paging queue (`crate::residency`, `CLANCY_ASYNC_RESIDENT`): its making
+    // does not wait for the system to page it in.
+    let paged = std::cell::Cell::new(crate::residency::pages_in_background(d.flags, crate::residency::async_resident()));
     let make = |casts: &[u32]| {
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
@@ -2620,6 +2660,16 @@ fn host_texture(
                 }
             }
         }
+        // A render target in a heap of its own (never one the paging queue
+        // takes: those are read-only); refused, committed as before.
+        if !paged.get() && crate::placedrt::enabled() && crate::placedrt::eligible(&plain) {
+            let _zone = clancy_tracy::zone!("host texture: placed in a heap of its own");
+            let clear = clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast());
+            if let Some(p) = crate::placedrt::make(host, device, &plain, &desc1, state, clear, casts) {
+                own_heap.set(Some(p.heap));
+                return Ok(Some(p.texture));
+            }
+        }
         let _zone = clancy_tracy::zone!("host texture: CreateCommittedResource3");
         // SAFETY: a description of the host's layout, a clear value of the
         // same (format, then color or depth and stencil), the formats as
@@ -2627,7 +2677,7 @@ fn host_texture(
         let made = unsafe {
             device.CreateCommittedResource3(
                 &heap,
-                D3D12_HEAP_FLAG_NONE,
+                if paged.get() { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE },
                 &desc1,
                 D3D12_BARRIER_LAYOUT(state as i32),
                 clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
@@ -2654,20 +2704,43 @@ fn host_texture(
         casts.clear();
         made = make(&casts);
     }
+    // Not resident: to the paging queue before anything can name it; refused,
+    // made again resident, as without the switch.
+    if paged.get()
+        && !pooled.get()
+        && let Ok(Some(t)) = &made
+        && !crate::residency::enqueue(&host.device, t)
+    {
+        paged.set(false);
+        drop(made);
+        made = make(&casts);
+    }
     match made {
         Ok(Some(t)) => {
             // (One placed in the alias pool's heap is counted with the heap.)
             if !pooled.get() {
-                crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
+                // (One placed in a heap of its own: the heap is its memory,
+                // freed with it, and takes its residency priority.)
+                let own_heap = own_heap.take();
+                match &own_heap {
+                    Some(h) => crate::hostmem::heap(crate::hostmem::Pool::Textures, h),
+                    None => crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t),
+                }
                 if let Some(priority) = crate::residency::for_texture_flags(d.flags) {
-                    crate::residency::set_resource(&host.device, &t, priority);
+                    match &own_heap {
+                        Some(h) => crate::residency::set_heap(&host.device, h, priority),
+                        None => crate::residency::set_resource(&host.device, &t, priority),
+                    }
                 }
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);
-            Some((t, casts.into_boxed_slice()))
+            Some((t, casts.into_boxed_slice(), pool_token.filter(|_| pooled.get())))
         }
         made => {
+            if let Err(e) = &made {
+                crate::host::note_out_of_memory(e, "a host texture");
+            }
             tracing::warn!(error = ?made.err(), desc = ?d, layout = state, "no host texture");
             None
         }
@@ -2824,6 +2897,10 @@ impl Drop for Resource {
         // The views of it first: their kept views hold its host copy, which
         // then goes with the lists that hold it alone.
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        // Its readback buffer, and a first copy into it still waiting, go
+        // before its host copy is retired: no later submission starts a
+        // copy of a texture the title has let go.
+        crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         let made = self
             .host
             .made
@@ -2862,16 +2939,21 @@ impl Drop for Resource {
             if let Some(twin) = &twin {
                 crate::descriptor::released(&twin.colour.texture);
             }
-            crate::host::retire(host);
+            // Its memory is a piece of a heap of placed textures where it fits there: held
+            // until every list live now has run where the hold of heaps is on. Counted only
+            // where this is its last holder (a list not yet reset holds it as well).
+            let last = |t: &std::sync::Arc<HostTexture>| if std::sync::Arc::strong_count(t) == 1 { t.bytes() } else { 0 };
+            let bytes = last(&host);
+            crate::host::retire_as(crate::host::Retiring::PlacedTexture, bytes, host);
             if let Some(twin) = twin {
-                crate::host::retire(twin);
+                let bytes = if std::sync::Arc::strong_count(&twin) == 1 { last(&twin.colour) } else { 0 };
+                crate::host::retire_as(crate::host::Retiring::PlacedTexture, bytes, twin);
             }
         }
         if let Backing::Address(at) = self.backing {
             crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
-        crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
                 std::ptr::from_ref::<Resource>(self) as usize,
@@ -3391,7 +3473,7 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Gr
     const COPY_DEST: u32 = 0x400;
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _)| t)
+    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, ..)| t)
 }
 
 /// Textures the title placed in its own memory and views without a

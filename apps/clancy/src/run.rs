@@ -257,17 +257,7 @@ pub fn run(
     }
     drop(original);
     clancy_loader::report_crashes();
-    // The run before ended in a host GPU failure: device-removed data on for this one, so that a failure
-    // again comes with the commands the card stood in (players send logs; few know the variable).
     let crashes = temp.with_file_name("crashes.log");
-    if std::env::var_os("CLANCY_D3D12_DRED").is_none()
-        && let Ok(text) = std::fs::read_to_string(&crashes)
-        && let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        && recent_gpu_failure(&text, now.as_secs())
-    {
-        clancy_gpu::dred_after_crash();
-        println!("crashes       a run of the last three days ended in a host GPU failure: device-removed data is on for this one (CLANCY_D3D12_DRED=0 turns it off)");
-    }
     clancy_loader::log_crashes_to(crashes);
     clancy_hle::modules::kernel::report_host_aborts();
     clancy_hle::runtime::use_console_timers();
@@ -280,6 +270,9 @@ pub fn run(
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
+    // After the recording threads (their count, and their detour of the
+    // phases), before the title runs.
+    crate::phase_order::install(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
@@ -314,6 +307,10 @@ pub fn run(
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::population(&hash, image.base());
     crate::hooks::title_guards(&hash, image.base());
+    crate::hooks::hair_tile_shadows(&hash, image.base());
+    // Job workers woken at the main thread's joins (`CLANCY_JOIN_WAKE`), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { clancy_hle::joinwake::install(&hash, image.base()) };
     keep_display_on();
     crate::hooks::first_person(&hash, image.base());
     // The vignette switch (F10), before the title runs.
@@ -373,27 +370,6 @@ pub fn run(
 /// the title starts), else the cache's `pipelines`. A folder asked for that
 /// is inside the source tree or cannot be made is said once, and the
 /// cache's is used.
-/// Whether `crashes.log` (`text`) has a host GPU failure of the last three days (`now` in Unix
-/// seconds), whatever else ended a run since: many reports of a card that stopped came without
-/// the recorder's data, a crash of the title having been the last entry. An entry starts with a
-/// line `unix time <seconds>, process <id>`; the line after it says what ended the run.
-fn recent_gpu_failure(text: &str, now: u64) -> bool {
-    let mut lines = text.lines().peekable();
-    while let Some(line) = lines.next() {
-        let Some(when) = line
-            .strip_prefix("unix time ")
-            .and_then(|rest| rest.split(',').next())
-            .and_then(|n| n.trim().parse::<u64>().ok())
-        else {
-            continue;
-        };
-        if lines.peek().is_some_and(|l| l.contains("host GPU failure")) && now.saturating_sub(when) <= 3 * 24 * 3600 {
-            return true;
-        }
-    }
-    false
-}
-
 fn pipelines_dir(cfg: &clancy_core::Config, settings: &Path) -> Result<std::path::PathBuf> {
     use clancy_core::config::{PipelinesFrom, cache_dir_at, pipelines_override};
     let setting = clancy_hle::settings::layer_value(settings, "pipeline_cache_dir");
@@ -1360,27 +1336,6 @@ mod quiet_title_watchdog_tests {
             worker: Some(worker),
         });
         assert!(finished.load(Ordering::Acquire));
-    }
-}
-
-#[cfg(test)]
-mod crash_log_tests {
-    use super::recent_gpu_failure;
-
-    const GPU: &str = "unix time 1796682035, process 12996\nclancy: host GPU failure: host GPU device removed after 12 submissions\n\n";
-    const TITLE: &str = "unix time 1796690291, process 14644\nclancy: unhandled exception 0x80000003 at clancy-image.dll+0x1330a44\n  rax 0x0\n";
-
-    #[test]
-    fn a_gpu_failure_of_the_last_three_days_counts_whatever_came_after() {
-        let now = 1796682035 + 3600;
-        assert!(recent_gpu_failure(GPU, now));
-        assert!(recent_gpu_failure(&format!("{GPU}{TITLE}"), 1796690291 + 60));
-        assert!(!recent_gpu_failure(TITLE, 1796690291 + 60));
-        // Older than three days, also with a newer crash of the title.
-        assert!(!recent_gpu_failure(GPU, 1796682035 + 4 * 24 * 3600));
-        assert!(!recent_gpu_failure(&format!("{GPU}{TITLE}"), 1796682035 + 4 * 24 * 3600));
-        assert!(!recent_gpu_failure("", now));
-        assert!(!recent_gpu_failure("unix time x, process 1\nclancy: host GPU failure\n", now));
     }
 }
 

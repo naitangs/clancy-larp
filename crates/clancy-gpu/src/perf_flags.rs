@@ -16,7 +16,7 @@ pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
 /// Whether a flag's value leaves its optimization on: unset, or anything but
 /// `0` / `off`. The value is trimmed first: `set CLANCY_OPT_COPY_BATCH=0 ` in a
 /// `.cmd` keeps the space, and the switch must still turn the path off.
-fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
+pub(crate) fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
     value
         .and_then(|v| v.to_str())
         .map(str::trim)
@@ -95,7 +95,8 @@ pub(crate) fn opt_list_reuse() -> bool {
 /// to 8 GB on an RX 7800 XT it doubled the objects waiting, kept ~170 MB more
 /// at peaks and made the slowest 1% of frames ~7 ms slower, with the same
 /// average frame rate; a switch for the cards that crash there until the hold
-/// is narrowed to the lists not submitted yet.
+/// is narrowed to the lists not submitted yet. [`retire_hold_heaps`] is the
+/// same hold for the kinds of objects those dumps named only.
 #[inline]
 pub(crate) fn retire_hold() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -104,6 +105,52 @@ pub(crate) fn retire_hold() -> bool {
         tracing::info!(on, "perf: what is let go waits for every list live then to have run (CLANCY_RETIRE_HOLD)");
         on
     })
+}
+
+/// [`retire_hold`] for the objects whose early release the removal dumps
+/// named, and only for them (`CLANCY_RETIRE_HOLD_HEAPS`; `crate::host::Retiring`):
+/// host textures placed in the layer's heaps, the alias pool's heaps,
+/// host copies of title memory (the small ones packed in shared heaps) and
+/// ray tracing's structure memory, its views and its slabs of prebuilt
+/// structures. Each waits for every list live when it was let go to have
+/// run, then for the submissions running. The RDNA2 dumps had page faults
+/// inside such freed heaps, one after 312 minutes of play; a list recorded
+/// but not submitted yet still named them. On by default on AMD cards,
+/// every generation, off on the others; `1`/`on` turns it on, `0`/`off`
+/// off. What it keeps longer is in the card memory summary
+/// (`held_for_lists_mb`).
+#[inline]
+pub(crate) fn retire_hold_heaps() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(on) = ON.get() {
+        return *on;
+    }
+    // Read once the host device has been made (its maker tells whether the
+    // card is AMD): an object let go before then is not held.
+    if crate::host::host_cell().get().is_none() {
+        return heaps_hold_asked(std::env::var_os("CLANCY_RETIRE_HOLD_HEAPS").as_deref(), false);
+    }
+    *ON.get_or_init(|| {
+        let amd = clancy_shader::emit::host_is_amd_now();
+        let on = heaps_hold_asked(std::env::var_os("CLANCY_RETIRE_HOLD_HEAPS").as_deref(), amd);
+        tracing::info!(
+            on,
+            amd,
+            "perf: placed textures, heaps, host copies and ray tracing structures let go wait for every list live \
+             then to have run (CLANCY_RETIRE_HOLD_HEAPS)"
+        );
+        on
+    })
+}
+
+/// [`retire_hold_heaps`]' value: `1`/`on` on, `0`/`off` off (trimmed, any
+/// case); unset or another word, on for an AMD card.
+fn heaps_hold_asked(value: Option<&std::ffi::OsStr>, amd: bool) -> bool {
+    match value.and_then(|v| v.to_str()).map(str::trim) {
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") => true,
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") => false,
+        _ => amd,
+    }
 }
 
 #[inline]
@@ -199,6 +246,24 @@ mod tests {
         }
         for v in ["1", " on ", "ON"] {
             assert!(skip_untouched_asked(Some(OsStr::new(v))), "{v:?}");
+        }
+    }
+
+    #[test]
+    fn heaps_hold_follows_the_card_unless_asked() {
+        use super::heaps_hold_asked;
+        use std::ffi::OsStr;
+        for amd in [false, true] {
+            assert_eq!(heaps_hold_asked(None, amd), amd);
+            for v in ["", "yes", "2", "default"] {
+                assert_eq!(heaps_hold_asked(Some(OsStr::new(v)), amd), amd, "{v:?}");
+            }
+            for v in ["1", " on ", "ON", "1\r\n"] {
+                assert!(heaps_hold_asked(Some(OsStr::new(v)), amd), "{v:?}");
+            }
+            for v in ["0", " off", "OFF", "0 "] {
+                assert!(!heaps_hold_asked(Some(OsStr::new(v)), amd), "{v:?}");
+            }
         }
     }
 

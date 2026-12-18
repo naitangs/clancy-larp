@@ -1074,7 +1074,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
     // when EXEC is empty (otherwise the watchdog aborts the tile and leaves dark 8x8
     // mosaic slabs on the water surface, Issue #24).
     let stalls = |b: usize, target: usize, first: usize, inside: &[bool]| -> bool {
-        use std::collections::{BTreeMap, BTreeSet, HashSet};
+        use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
         type Facts = (BTreeSet<Value>, BTreeMap<Value, bool>);
         type State = (usize, usize, Facts);
         let exec = |r: &(Reg, Value)| matches!(r.0, Reg::S(c) if c == EXEC || c == EXEC + 1);
@@ -1213,7 +1213,142 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             }
             false
         };
-        let any_cycle = |start: State| -> bool {
+        let exempt_back_edges = || -> HashSet<(usize, usize)> {
+            let mut exempt = HashSet::new();
+            let is_pure_scalar = |inst: &Inst, tainted: &HashSet<Value>| -> bool {
+                let name = inst.name();
+                matches!(inst.fields, crate::gfx10::Fields::Sop { .. })
+                    && !(name.starts_with("s_setpc")
+                        || name.starts_with("s_swappc")
+                        || name.starts_with("s_call")
+                        || name.starts_with("s_rfe")
+                        || name.starts_with("s_movrel")
+                        || name.starts_with("s_subvector")
+                        || name.starts_with("s_getreg")
+                        || name.starts_with("s_setreg")
+                        || name.contains("saveexec")
+                        || name.contains("wrexec"))
+                    && inst.reads.iter().all(|(r, v)| {
+                        !tainted.contains(v)
+                            && match r {
+                                Reg::Scc => true,
+                                Reg::S(c) => !matches!(*c, VCC | 107 | M0 | EXEC | 127),
+                                Reg::V(_) => false,
+                            }
+                    })
+            };
+            let mut tainted: HashSet<Value> = HashSet::new();
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for x in (0..n).filter(|&x| inside[x]) {
+                    for phi in &p.blocks[x].phis {
+                        if phi.args.iter().any(|a| tainted.contains(a)) {
+                            changed |= tainted.insert(phi.value);
+                        }
+                    }
+                    for inst in &p.blocks[x].insts {
+                        if !is_pure_scalar(inst, &tainted) {
+                            for &(_, w) in &inst.writes {
+                                changed |= tainted.insert(w);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut def_block: HashMap<Value, usize> = HashMap::new();
+            let mut def_inst: HashMap<Value, &Inst> = HashMap::new();
+            let mut def_phi: HashMap<Value, &Phi> = HashMap::new();
+            for x in (0..n).filter(|&x| inside[x]) {
+                for phi in &p.blocks[x].phis {
+                    def_block.insert(phi.value, x);
+                    def_phi.insert(phi.value, phi);
+                }
+                for inst in &p.blocks[x].insts {
+                    for &(_, w) in &inst.writes {
+                        def_block.insert(w, x);
+                        def_inst.insert(w, inst);
+                    }
+                }
+            }
+            for (header, body) in loops(&p.blocks) {
+                if !inside[header] {
+                    continue;
+                }
+                let back_edges: Vec<usize> = (0..n)
+                    .filter(|&q| inside[q] && body[q] && p.blocks[q].exit.successors().contains(&header))
+                    .collect();
+                if back_edges.len() != 1 {
+                    continue;
+                }
+                let q = back_edges[0];
+                let ctrl = match p.blocks[q].exit {
+                    Exit::Branch { taken, not_taken } if !body[taken] || !body[not_taken] => q,
+                    Exit::Jump(h) if h == header => match p.blocks[header].exit {
+                        Exit::Branch { taken, not_taken } if !body[taken] || !body[not_taken] => header,
+                        _ => continue,
+                    },
+                    _ => continue,
+                };
+                let Some(last) = p.blocks[ctrl].insts.last() else {
+                    continue;
+                };
+                if !matches!(last.name(), "s_cbranch_scc0" | "s_cbranch_scc1") {
+                    continue;
+                }
+                let Some(scc_val) = last.read(Reg::Scc) else {
+                    continue;
+                };
+                if tainted.contains(&scc_val) {
+                    continue;
+                }
+                let Some(q_pos) = p.blocks[header].preds.iter().position(|&pred| pred == q) else {
+                    continue;
+                };
+                let mut seen_vals: HashSet<Value> = HashSet::new();
+                let mut stack = vec![scc_val];
+                let mut has_counter_phi = false;
+                while let Some(v) = stack.pop() {
+                    if !seen_vals.insert(v) || tainted.contains(&v) {
+                        continue;
+                    }
+                    if !def_block.get(&v).is_some_and(|&db| body[db]) {
+                        continue;
+                    }
+                    if let Some(phi) = def_phi.get(&v) {
+                        if def_block.get(&v) == Some(&header)
+                            && let Some(&next_v) = phi.args.get(q_pos)
+                        {
+                            let mut cur = next_v;
+                            while let Some(inst) = def_inst.get(&cur)
+                                && matches!(inst.name(), "s_mov_b32" | "s_mov_b64")
+                                && inst.reads.len() == 1
+                            {
+                                cur = inst.reads[0].1;
+                            }
+                            if cur != phi.value
+                                && matches!(def_block.get(&cur), Some(&db) if db == header || db == q)
+                            {
+                                has_counter_phi = true;
+                                break;
+                            }
+                        }
+                        for &a in &phi.args {
+                            stack.push(a);
+                        }
+                    } else if let Some(inst) = def_inst.get(&v) {
+                        for &(_, r) in &inst.reads {
+                            stack.push(r);
+                        }
+                    }
+                }
+                if has_counter_phi {
+                    exempt.insert((q, header));
+                }
+            }
+            exempt
+        };
+        let any_cycle = |start: State, exempt: &HashSet<(usize, usize)>| -> bool {
             let mut visiting = HashSet::new();
             let mut finished = HashSet::new();
             let mut work = vec![(false, start)];
@@ -1232,8 +1367,13 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 }
                 budget -= 1;
                 let (_, next) = step(state.clone());
+                let from_block = state.0;
                 work.push((true, state));
-                work.extend(next.into_iter().map(|s| (false, s)));
+                work.extend(
+                    next.into_iter()
+                        .filter(|s| !exempt.contains(&(from_block, s.0)))
+                        .map(|s| (false, s)),
+                );
             }
             false
         };
@@ -1245,10 +1385,18 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         });
         let start: State = (first, b, facts);
         // A loop that provably never ends for a wave with no lane is always guarded. The
-        // second test (a region that reads lanes and has any loop at all) is a cautious one
-        // that also holds for loops bounded by scalar counters, which end on any wave; it is
-        // left out under `stall_guard_off`.
-        decided_cycle(start.clone()) || !stall_guard_off() && reads_lanes && any_cycle(start)
+        // second test (a region that reads lanes and has any loop at all) is a cautious one,
+        // exempting single-back-edge loops whose exit branch (`s_cbranch_scc*`) depends solely
+        // on untainted scalar counters; it is left out under `stall_guard_off`.
+        if decided_cycle(start.clone()) {
+            return true;
+        }
+        if !stall_guard_off() && reads_lanes {
+            // (the exemption with the NVIDIA forms only, `emit::nvidia_forms`)
+            let exempt = if crate::emit::nvidia_forms() { exempt_back_edges() } else { HashSet::new() };
+            return any_cycle(start, &exempt);
+        }
+        false
     };
     // The region a skip of `b` to `target` leaves out, if it is a pure skip.
     let skipped = |b: usize, target: usize, first: usize| -> Option<Vec<bool>> {
@@ -1446,6 +1594,70 @@ fn sparse_members_match_a_full_scan_in_register_order() {
     for i in [0, 63, 64, 255, 256, 257, 319, 320, REGS - 1] {
         insert(&mut spread, reg_at(i));
         verify(spread);
+    }
+}
+
+#[cfg(test)]
+mod skip_stall_tests {
+    use super::{build, without_skips};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    const VCC_LO: u32 = 106;
+    const EXEC_LO: u32 = 126;
+
+    fn make_skip_loop(tainted: bool) -> super::Program {
+        // 0: s_mov_b32 s0, 0
+        // 1: v_cmp_eq_u32 vcc, 0, v0
+        // 2: s_and_saveexec_b64 s[2:3], vcc
+        // 3: s_cbranch_execz +4
+        // 4: v_readfirstlane_b32 s4, v0
+        // 5: s_add_i32 s0, s0, 1
+        // 6: s_cmp_lt_i32 s0, 2 (or s_cmp_eq_u32 s4, 0 when tainted)
+        // 7: s_cbranch_scc1 -4 (or s_cbranch_scc0 -4 when tainted)
+        // 8: s_or_b64 exec, exec, s[2:3]
+        // 9: s_endpgm
+        let cmp = if tainted {
+            // s_cmp_eq_u32 s4, 0
+            0xBF00_0000 | (0x06 << 16) | (128 << 8) | 4
+        } else {
+            // s_cmp_lt_i32 s0, 2
+            0xBF00_0000 | (0x04 << 16) | (130 << 8) | 0
+        };
+        let back_op = if tainted { 0x04u32 } else { 0x05u32 };
+        let back = 0xBF80_0000 | (back_op << 16) | u32::from((-4i16) as u16);
+        let words = [
+            0xBE80_0000 | (0x03 << 8) | 128,
+            0x7C00_0000 | (0xC2 << 17) | 128,
+            0xBE80_0000 | (2 << 16) | (0x24 << 8) | VCC_LO,
+            0xBF80_0000 | (8 << 16) | 4,
+            0x7E00_0000 | (4 << 17) | (0x02 << 9) | 256,
+            0x8000_0000 | (0x02 << 23) | (129 << 8),
+            cmp,
+            back,
+            0x8000_0000 | (0x11 << 23) | (EXEC_LO << 16) | (2 << 8) | EXEC_LO,
+            S_ENDPGM,
+        ];
+        let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        build(&bytes, true, 8).expect("ir::build")
+    }
+
+    #[test]
+    fn without_skips_exempts_untainted_scalar_counter_loop() {
+        crate::emit::TEST_NVIDIA_FORMS.set(Some(true));
+        let p = make_skip_loop(false);
+        assert!(
+            without_skips(&p, false).is_some(),
+            "scalar-counter loop in skip region should be stripped",
+        );
+    }
+
+    #[test]
+    fn without_skips_keeps_skip_around_tainted_readfirstlane_loop() {
+        let p = make_skip_loop(true);
+        assert!(
+            without_skips(&p, false).is_none(),
+            "loop conditioned on v_readfirstlane inside skip region must stay guarded",
+        );
     }
 }
 

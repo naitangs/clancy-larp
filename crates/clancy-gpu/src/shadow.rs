@@ -150,6 +150,10 @@ pub(crate) struct Shadow {
     written_in: usize,
     /// Of such a copy: the bytes counted for it in [`UPLOAD_MAPPED`].
     written_counted: u64,
+    /// Placed in a heap of the alias pool's (`crate::poolheap`): the heap is no spare to lay
+    /// out in while this lives (`crate::poolheap::PoolToken`). After `buffer`, so it goes
+    /// after it; never for a copy in a heap shared with other copies (`crate::ownedslab`).
+    pool_token: Option<crate::poolheap::PoolToken>,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -2176,6 +2180,7 @@ impl Shadow {
             slab: None,
             written_in: 0,
             written_counted: 0,
+            pool_token: None,
         }
     }
 
@@ -2225,14 +2230,17 @@ impl Shadow {
             None
         };
         let mut slab = None;
+        let mut pool_token = None;
         let buffer = if let Some((buffer, ..)) = &mapped {
             buffer.clone()
         } else {
-            let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
+            let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset, token)| {
                 let buffer = host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::poolheap::hold(buffer, &heap));
                 if buffer.is_none() {
                     crate::poolheap::refused();
                 }
+                // Placed in the pool's heap: the copy holds the token (dropped here where not).
+                pool_token = buffer.is_some().then_some(token);
                 buffer
             });
             // Else placed with other copies (`crate::ownedslab`), zeroed as a
@@ -2240,6 +2248,12 @@ impl Shadow {
             let pooled = pooled.or_else(|| {
                 if !crate::perf_flags::copy_slab() {
                     return None;
+                }
+                // In a range freed by another copy and cleared since (`CLANCY_SLAB_REUSE`).
+                if crate::ownedslab::reuse_on()
+                    && let Some(buffer) = crate::ownedslab::reuse_buffer(size)
+                {
+                    return Some(buffer);
                 }
                 let (heap, offset, placed) = crate::ownedslab::place(size)?;
                 let buffer = host()?
@@ -2262,6 +2276,7 @@ impl Shadow {
         shadow.window = window;
         shadow.owned = true;
         shadow.slab = slab;
+        shadow.pool_token = pool_token;
         shadow.taken = taken;
         if let Some((_, data, counted)) = mapped {
             shadow.written_in = data as usize;
@@ -3913,7 +3928,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         crate::descriptor::stage::changed(start, told);
     }
     for shadow in stale {
-        crate::host::retire(shadow);
+        retire_copy(shadow);
     }
     if take.is_some() {
         let windows = {
@@ -3948,7 +3963,7 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
             .collect()
     };
     for shadow in gone {
-        crate::host::retire(shadow);
+        retire_copy(shadow);
     }
 }
 
@@ -4045,7 +4060,7 @@ pub(crate) fn let_go_taken(start: u64) -> bool {
     };
     let any = !gone.is_empty();
     for shadow in gone.into_iter().flatten() {
-        crate::host::retire(shadow);
+        retire_copy(shadow);
     }
     any
 }
@@ -4332,6 +4347,16 @@ fn insert_entry<S>(
     }
 }
 
+/// Lets go of a host copy the table no longer holds ([`crate::host::retire_as`]):
+/// with the hold of heaps on, once every list live now has run too, as a list
+/// recorded but not submitted yet may name its buffer (a small copy's is a
+/// piece of a heap shared with others, `crate::copyheaps`). Counted at its
+/// bytes only where this is its last holder.
+pub(crate) fn retire_copy(shadow: Arc<Shadow>) {
+    let bytes = if Arc::strong_count(&shadow) == 1 { shadow.len } else { 0 };
+    crate::host::retire_as(crate::host::Retiring::CopyHeap, bytes, shadow);
+}
+
 fn unregister_from<'a, S: 'a>(
     lock: impl FnOnce() -> std::sync::RwLockWriteGuard<'a, BTreeMap<(u64, usize), Entry<S>>>,
     resource: usize,
@@ -4361,7 +4386,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
         resource,
         start,
         crate::descriptor::stage::changed,
-        crate::host::retire,
+        retire_copy,
     );
 }
 
@@ -5058,7 +5083,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 (None, None) => {}
             }
             if let Some(old) = old {
-                crate::host::retire(old);
+                retire_copy(old);
             }
             note_small(&copy);
             return Some(copy);

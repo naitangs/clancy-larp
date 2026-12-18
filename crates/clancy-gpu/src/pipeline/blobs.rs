@@ -106,6 +106,85 @@ struct Store {
     /// for the run's store, given outright by tests so that none of them
     /// depends on `CLANCY_PIPELINE_BLOBS_MEMORY_MB` in the environment.
     retained_cap: u64,
+    /// With `CLANCY_PIPELINE_PACK`: the scope's entries in two append-only
+    /// files (`blobs.data`, `blobs.index`) beside the files of one entry each,
+    /// which are still read ([`read`]); new entries go to the pack ([`keep`]).
+    pack: Option<clancy_pipeline::PackfileStore>,
+}
+
+/// `CLANCY_PIPELINE_PACK` (off; `1` turns it on): the pipelines' blobs kept
+/// in two files of a pack per scope ([`Store::pack`]), instead of one file
+/// each (some 77,000 files in a scope after long play). An entry in a file of
+/// its own is still read when the pack lacks it, and with the switch off the
+/// pack is not read: a pipeline whose blob is in the pack alone is then made
+/// anew and written to a file of its own. Read once.
+fn pack_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = clancy_core::switch::on("CLANCY_PIPELINE_PACK");
+        if on {
+            tracing::info!("pipeline blobs: new entries kept in a pack of two files per scope (CLANCY_PIPELINE_PACK)");
+        }
+        on
+    })
+}
+
+/// The pack's name in a scope's folder (`blobs.data`, `blobs.index`, `blobs.lock`).
+const PACK_NAME: &str = "blobs";
+
+/// The key of the entry named `name` in a pack.
+fn pack_key(name: &str) -> [u8; 32] {
+    *blake3::hash(name.as_bytes()).as_bytes()
+}
+
+/// What ties a pack to its scope: a hash of the folder's own name (adapter,
+/// driver and mode, or the host under Wine).
+fn pack_scope(dir: &Path) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"clancy-pipeline-blobs-pack-v1\0");
+    if let Some(leaf) = dir.file_name() {
+        h.update(leaf.as_encoded_bytes());
+    }
+    *h.finalize().as_bytes()
+}
+
+/// Opens the pack in the scope's folder `dir`; `None` (and the files of one
+/// entry each, as without the switch) if it cannot be. Its writer runs
+/// below normal priority, as the files' writer does.
+fn open_pack(dir: &Path) -> Option<clancy_pipeline::PackfileStore> {
+    let below_normal = clancy_pipeline::WriterHook(Arc::new(|| {
+        thread_local!(static SET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+        if !SET.replace(true) {
+            // SAFETY: a plain call on the writer's own thread.
+            unsafe {
+                use windows::Win32::System::Threading::*;
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+        }
+    }));
+    let options = clancy_pipeline::PackfileOptions {
+        writer_thread_name: Some("clancy-pipeline-pack".to_owned()),
+        before_batch: Some(below_normal),
+        ..clancy_pipeline::PackfileOptions::default()
+    };
+    match clancy_pipeline::PackfileStore::open_with_options(dir, PACK_NAME, pack_scope(dir), options) {
+        Ok(pack) => {
+            let st = pack.open_stats();
+            tracing::info!(
+                entries = st.live_entries,
+                data_mb = st.data_bytes >> 20,
+                rebuilt = st.rebuilt_index,
+                merged_shards = st.merged_shards,
+                read_only = pack.is_read_only(),
+                "pipeline blobs: the pack opened (CLANCY_PIPELINE_PACK)"
+            );
+            Some(pack)
+        }
+        Err(error) => {
+            tracing::warn!(%error, folder = %dir.display(), "pipeline blobs: the pack did not open, entries kept a file each");
+            None
+        }
+    }
 }
 
 /// The blobs retained in process with no folder for them ([`retain`]):
@@ -182,11 +261,21 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-        Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
+        Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap, pack: None }
+    }
+
+    /// [`Store::new`] with the scope's pack opened ([`open_pack`]), where it
+    /// has a folder.
+    fn with_pack(mut self) -> Self {
+        self.pack = self.entries.as_deref().and_then(open_pack);
+        self
     }
 
     fn on_disk(&self, name: &str) -> bool {
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
+            return true;
+        }
+        if self.pack.as_ref().is_some_and(|pack| pack.contains(&pack_key(name))) {
             return true;
         }
         self.entries.as_ref().is_some_and(|dir| {
@@ -212,6 +301,7 @@ fn store() -> Option<&'static Store> {
             }
         };
         let store = Store::new(dir, scope, retained_cap_now());
+        let store = if pack_on() { store.with_pack() } else { store };
         if let Some(entries) = &store.entries {
             tracing::debug!(folder = %entries.display(), "pipeline blobs: scoped entries");
         } else {
@@ -665,6 +755,12 @@ pub(crate) fn removal_note() -> String {
     text
 }
 
+/// The threads that are inside a driver creation call (a make, a load from a blob, a hydrate)
+/// now, as the Windows thread ids [`crate::host::thread_id`] gives.
+pub(crate) fn creating_threads() -> Vec<u32> {
+    CALLS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|c| c.0).collect()
+}
+
 /// A pipeline's name on disk: the hash of what its host
 /// description holds.
 pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
@@ -706,6 +802,8 @@ thread_local! {
     /// The name of the pipeline [`pipeline`] was last asked for on this
     /// thread ([`take_last_name`]).
     static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// This thread makes a pipeline from its blob on disk only ([`cached_only`]).
+    static CACHE_ONLY: std::cell::Cell<Option<CacheOnly>> = const { std::cell::Cell::new(None) };
 }
 
 /// The name on disk of the pipeline [`pipeline`] was last asked for on this
@@ -748,6 +846,60 @@ pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, 
     let (_, passed) = WARMING.get();
     drop(done);
     (made, passed)
+}
+
+/// The bytes of blobs a [`cached_only`] making may still read, and whether
+/// the game is still idle enough for it.
+#[derive(Clone, Copy)]
+struct CacheOnly {
+    remaining: usize,
+    idle: fn() -> bool,
+}
+
+/// The most bytes [`cached_only`] reads for one blob.
+const CACHE_ONLY_BLOB_MOST: usize = 16 << 20;
+
+/// `make`'s result, where [`pipeline`] creates the pipeline only from its blob
+/// on disk (in a file of its own or the pack, not one still queued), of at
+/// most `limit` bytes (less what it read), and only while `idle` says so: a
+/// pipeline with no blob, or one `idle` no longer allows, is passed over
+/// ([`passed_over`]); one whose blob the host refuses is not made. Never
+/// compiled: for the idle making of pipelines made before and released
+/// (`super::make` `hydrate`).
+pub(crate) fn cached_only<T>(limit: &mut usize, idle: fn() -> bool, make: impl FnOnce() -> T) -> T {
+    CACHE_ONLY.set(Some(CacheOnly { remaining: *limit, idle }));
+    let (made, _) = unless_on_disk(false, make);
+    *limit = CACHE_ONLY.replace(None).map_or(0, |c| c.remaining);
+    made
+}
+
+/// The entry named `name` on disk, of at most `most` bytes of blob, for
+/// [`cached_only`]: `None` if there is none, it is larger, or it is damaged.
+fn read_persisted(store: &Store, name: &str, most: usize) -> Option<Arc<[u8]>> {
+    use std::io::Read;
+    let dir = store.entries.as_ref()?;
+    if let Some(pack) = &store.pack {
+        match pack.get_persisted_bounded(&pack_key(name), most)? {
+            clancy_pipeline::ReadOutcome::Hit(bytes) => return (!bytes.is_empty()).then(|| Arc::from(bytes)),
+            clancy_pipeline::ReadOutcome::Corrupt => return None,
+            clancy_pipeline::ReadOutcome::Miss => {}
+        }
+    }
+    let file = std::fs::File::open(path_of(dir, name)).ok()?;
+    let mut bytes = Vec::new();
+    file.take((most + HEADER + 1) as u64).read_to_end(&mut bytes).ok()?;
+    let whole = bytes.len() > HEADER
+        && bytes.len() <= most + HEADER
+        && &bytes[..8] == TAG
+        && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
+        && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
+    whole.then(|| Arc::from(&bytes[HEADER..]))
+}
+
+/// A creation [`cached_only`] passes over.
+fn defer_cached<T>() -> windows::core::Result<T> {
+    WARMING.set((false, true));
+    Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT))
 }
 
 /// Whether [`pipeline`] passed over the creation it was last asked for on
@@ -804,6 +956,20 @@ fn read(store: &Store, name: &str) -> Found {
     let Some(dir) = &store.entries else { return Found::Absent };
     let _zone = clancy_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
+    if let Some(pack) = &store.pack {
+        match pack.get_checked(&pack_key(name)) {
+            clancy_pipeline::ReadOutcome::Hit(bytes) => {
+                COUNTS.read.add(began.elapsed());
+                return if bytes.is_empty() { Found::Damaged } else { Found::Blob(Arc::from(bytes)) };
+            }
+            clancy_pipeline::ReadOutcome::Corrupt => {
+                COUNTS.read.add(began.elapsed());
+                return Found::Damaged;
+            }
+            // An entry in a file of its own, or none.
+            clancy_pipeline::ReadOutcome::Miss => {}
+        }
+    }
     let bytes = std::fs::read(path_of(dir, name));
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
@@ -989,6 +1155,37 @@ fn pipeline_in<T>(
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
+    if let Some(mut pass) = CACHE_ONLY.get() {
+        let most = pass.remaining.min(CACHE_ONLY_BLOB_MOST);
+        if most == 0 || !(pass.idle)() {
+            return defer_cached();
+        }
+        let Some(blob) = store.and_then(|store| read_persisted(store, name, most)) else {
+            return defer_cached();
+        };
+        if !(pass.idle)() {
+            return defer_cached();
+        }
+        pass.remaining -= blob.len();
+        CACHE_ONLY.set(Some(pass));
+        let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
+        let created = Instant::now();
+        let made = {
+            let _call = call("hydrate", name);
+            invoke_create(name, KINDS[kind], "hydrate", || create(Some(&blob)))
+        };
+        return match made {
+            Ok(pso) => {
+                COUNTS.with_blob[kind].add(created.elapsed());
+                COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
+                LOADED.fetch_add(1, Relaxed);
+                Ok(pso)
+            }
+            Err(e) if device_lost(e.code()) => Err(e),
+            // Refused: left to its first draw, which makes it and replaces the entry.
+            Err(_) => defer_cached(),
+        };
+    }
     if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
         WARMING.set((true, true));
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
@@ -1105,6 +1302,18 @@ enum Job {
 /// Publishes the blob for this process and, when scoped, for later runs;
 /// with no folder for them, retained in process within a cap ([`retain`]).
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
+    // To the pack, whose writer keeps what it is given readable until written;
+    // past its queue's room the entry is not kept (made anew by a later run).
+    if let Some(pack) = store.pack.as_ref().filter(|pack| !pack.is_read_only() && !pack.write_failed()) {
+        let len = blob.len() as u64;
+        if pack.try_put(pack_key(name), blob, replace) {
+            COUNTS.written.fetch_add(1, Relaxed);
+            COUNTS.written_bytes.fetch_add(len, Relaxed);
+        } else {
+            COUNTS.write_failed.fetch_add(1, Relaxed);
+        }
+        return;
+    }
     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     let Some(dir) = &store.entries else {
         let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
@@ -1244,6 +1453,12 @@ pub(crate) fn end() {
     let began = Instant::now();
     while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(10));
+    }
+    if let Some(pack) = store().and_then(|s| s.pack.as_ref()) {
+        let left = Duration::from_secs(2).saturating_sub(began.elapsed()).max(Duration::from_millis(200));
+        if !matches!(pack.flush_timeout(left), Ok(true)) {
+            tracing::warn!("pipeline blobs: the pack's writer did not finish in time; what it had not written is made anew next run");
+        }
     }
     say("the end");
 }

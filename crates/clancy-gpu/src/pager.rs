@@ -333,6 +333,34 @@ fn auto_stream_budget_for_adapter(
     budget
 }
 
+/// The most [`fifths_budget`] gives, in bytes.
+const FIFTHS_MOST: u64 = 4000 << 20;
+/// The least [`fifths_budget`] gives (at most half the process's budget).
+const FIFTHS_LEAST: u64 = 2880 << 20;
+
+/// `CLANCY_STREAM_AUTO_FIFTHS` (off; `1` turns it on): the automatic pool
+/// budget of a card from 7 to 10 GiB is [`fifths_budget`] instead of
+/// [`AUTO_MEDIUM_MB`]. Read once.
+fn stream_auto_fifths() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| clancy_core::switch::on("CLANCY_STREAM_AUTO_FIFTHS"))
+}
+
+/// The automatic pool budget of a card of `memory` bytes from 7 to 10 GiB
+/// with the process's card budget `process` (`CLANCY_STREAM_AUTO_FIFTHS`):
+/// three fifths of the smaller of the two, at most [`FIFTHS_MOST`] and at
+/// least [`FIFTHS_LEAST`] (or half the process's budget, if less), and never
+/// past two thirds of the process's budget; a multiple of 64 KiB. `None` for
+/// another card, or with no process budget.
+fn fifths_budget(process: u64, memory: u64) -> Option<u64> {
+    if process == 0 || !((7 << 30)..(10 << 30)).contains(&memory) {
+        return None;
+    }
+    let least = FIFTHS_LEAST.min(process / 2);
+    let target = (process.min(memory) * 3 / 5).min(FIFTHS_MOST).max(least);
+    Some(target.min(process - process.div_ceil(3)) & !0xFFFF)
+}
+
 /// Whether the automatic budget is sized by the card ([`auto_stream_budget`]): on unless
 /// `CLANCY_STREAM_AUTO=third`.
 fn auto_sized() -> bool {
@@ -345,14 +373,148 @@ static BUDGET_FROM: AtomicU8 = AtomicU8::new(BUDGET_TITLES);
 const BUDGET_TITLES: u8 = 0;
 const BUDGET_ASKED: u8 = 1;
 const BUDGET_AUTO: u8 = 2;
+const BUDGET_RAISED: u8 = 3;
 
 /// [`BUDGET_FROM`] in words, for the refusal line.
 fn budget_from(from: u8) -> &'static str {
     match from {
         BUDGET_ASKED => "asked for at launch",
         BUDGET_AUTO => "automatic for this card's memory",
+        BUDGET_RAISED => "raised for a card of 14 GiB or more (CLANCY_STREAM_POOL_12G)",
         _ => "the title's own",
     }
+}
+
+/// The pool budget [`raised_budget`] gives when none is asked for: 12 GiB.
+const RAISED_DEFAULT: u64 = 12 << 30;
+/// The most a budget asked for at launch is raised to.
+const RAISED_MOST: u64 = 16 << 30;
+/// The least dedicated memory of a card whose pool is raised (16 GB cards and up).
+const RAISED_MIN_CARD: u64 = 14 << 30;
+/// The most 64 KiB pages the title's mip job may be told are free
+/// ([`clamp_free_bytes`]).
+pub const FREE_PAGES_MOST: u64 = 0x7FFF;
+
+/// The title's mip job's allocation (title+0x20CF700, `fn(free_bytes)`) is
+/// detoured to [`clamp_free_bytes`]: without it the pool is never raised.
+static FREE_CLAMP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The pool's budget was raised ([`lower_budget`]): the detour clamps from now on.
+static RAISED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `CLANCY_STREAM_POOL_12G` (off; `1` turns it on): on a card of 14 GiB or
+/// more the title's pool budget, 6236 MB as Series X, is raised to 12 GiB
+/// (or to a budget asked for at launch above the title's, up to 16 GiB),
+/// within three fifths of the card's memory (three quarters for one asked
+/// for) and three quarters of the pager's arena, the category budgets in the
+/// same ratio. Only with the title's mip job clamped ([`clamp_free_bytes`]).
+/// Read once.
+pub fn stream_pool_12g() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = clancy_core::switch::on("CLANCY_STREAM_POOL_12G");
+        if on {
+            tracing::info!("streamed memory: the pool may be raised past the title's budget on cards of 14 GiB or more (CLANCY_STREAM_POOL_12G)");
+        }
+        on
+    })
+}
+
+/// The detour of the title's mip job allocation is in place (or not).
+pub fn set_free_clamp(placed: bool) {
+    FREE_CLAMP.store(placed, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether the pool's budget was raised past the title's ([`stream_pool_12g`]).
+pub fn raised() -> bool {
+    RAISED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The free bytes the title's mip job allocation is given with a raised pool:
+/// at most [`FREE_PAGES_MOST`] pages of 64 KiB. The job keeps
+/// `free_bytes >> 16` as a 32-bit count and later shifts it back left by 16
+/// in 32 bits, which a pool raised past 2 GiB free would overflow into a
+/// negative size. A count of zero or less is passed as it is.
+pub fn clamp_free_bytes(free_bytes: i64) -> u64 {
+    if free_bytes <= 0 {
+        free_bytes as u64
+    } else {
+        ((free_bytes as u64 >> 16).min(FREE_PAGES_MOST)) << 16
+    }
+}
+
+/// The raised pool budget for a title's `own`, a budget `asked` for at
+/// launch (0: none), an arena of `arena` bytes and a card of `card` bytes;
+/// `None` where it would be no raise.
+fn raised_budget(asked: u64, own: u64, arena: u64, card: u64) -> Option<u64> {
+    if own == 0 || card < RAISED_MIN_CARD {
+        return None;
+    }
+    let mut target = if asked > own {
+        asked.min(RAISED_MOST).min(card * 3 / 4)
+    } else {
+        RAISED_DEFAULT.min(card * 3 / 5)
+    };
+    if arena > 0 {
+        target = target.min(arena * 3 / 4);
+    }
+    let target = target & !0xFFFF;
+    (target > own).then_some(target)
+}
+
+/// [`lower_budget`] with [`stream_pool_12g`] on a card of 14 GiB or more:
+/// whether it dealt with the budget (raised it, or left the title's on
+/// purpose) or [`lower_budget`] goes on as without the switch.
+fn raise_budget(asked: u64, card: u64) -> bool {
+    if !stream_pool_12g() || card < RAISED_MIN_CARD {
+        return false;
+    }
+    let t = title();
+    // SAFETY: the title's pool budget, eight bytes in its mapped image.
+    let own = unsafe { (t.budget as *const u64).read_volatile() };
+    if asked != 0 && asked <= own {
+        return false;
+    }
+    if !FREE_CLAMP.load(std::sync::atomic::Ordering::Acquire) {
+        tracing::warn!(
+            title_mb = own >> 20,
+            "streamed memory: the pool is not raised (CLANCY_STREAM_POOL_12G): the title's mip job allocation is not              detoured to clamp its free pages; the title's budget stays"
+        );
+        return true;
+    }
+    let arena = RESERVED.load(Relaxed) as u64;
+    let Some(target) = raised_budget(asked, own, arena, card) else {
+        tracing::info!(
+            title_mb = own >> 20,
+            arena_mb = arena >> 20,
+            card_mb = card >> 20,
+            "streamed memory: the pool is not raised (CLANCY_STREAM_POOL_12G): no room above the title's budget"
+        );
+        return true;
+    };
+    RAISED.store(true, std::sync::atomic::Ordering::Release);
+    let mut categories = [[0u64; 2]; CATEGORIES];
+    for (i, c) in categories.iter_mut().enumerate() {
+        let at = (t.categories + i * 8) as *mut u64;
+        // SAFETY: the title's ten budgets in its mapped image, as in `lower_budget`.
+        unsafe {
+            c[0] = at.read_volatile();
+            c[1] = ((u128::from(c[0]) * u128::from(target) / u128::from(own)) as u64) & !0xFFFF;
+            at.write_volatile(c[1]);
+        }
+    }
+    // SAFETY: the title's pool budget, as above.
+    unsafe { (t.budget as *mut u64).write_volatile(target) };
+    BUDGET_FROM.store(if asked > own { BUDGET_ASKED } else { BUDGET_RAISED }, Relaxed);
+    let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
+    tracing::info!(
+        "streamed memory: the title's pool budget raised from {} MB to {} MB (CLANCY_STREAM_POOL_12G, its mip job's \
+         free pages clamped), its category budgets from {} MB to {} MB",
+        own >> 20,
+        target >> 20,
+        mb(0),
+        mb(1)
+    );
+    true
 }
 
 /// A category budget under this stays the title's own when the pool's is lowered (1.9).
@@ -403,6 +565,15 @@ fn lower_budget() {
     let from = if asked != 0 { BUDGET_ASKED } else { BUDGET_AUTO };
     let host = crate::host::host();
     let uma = host.and_then(crate::host::Host::uma);
+    if uma == Some(false) {
+        // A card budget the launch named below the card's memory sizes it as a card of that much.
+        let dedicated = host.map_or(0, crate::host::Host::adapter_memory);
+        let named = crate::cardmem::asked();
+        let card = if named != 0 && named < dedicated { named } else { dedicated };
+        if raise_budget(asked, card) {
+            return;
+        }
+    }
     let source = if asked != 0 {
         "--stream-budget"
     } else if uma == Some(true) {
@@ -417,7 +588,20 @@ fn lower_budget() {
     } else {
         let dedicated = host.map_or(0, crate::host::Host::adapter_memory);
         let named = crate::cardmem::asked();
-        auto_stream_budget_for_adapter(crate::cardmem::figures(), dedicated, named, uma, auto_sized())
+        let figures = crate::cardmem::figures();
+        let fifths = (uma == Some(false) && auto_sized() && stream_auto_fifths())
+            .then(|| {
+                let card = if named != 0 && named < dedicated { named } else { dedicated };
+                fifths_budget(figures.map_or(0, |f| f.budget), card)
+            })
+            .flatten();
+        match fifths {
+            Some(fifths) => {
+                tracing::info!(mb = fifths >> 20, "streamed memory: the automatic budget at three fifths of the card's (CLANCY_STREAM_AUTO_FIFTHS)");
+                fifths
+            }
+            None => auto_stream_budget_for_adapter(figures, dedicated, named, uma, auto_sized()),
+        }
     };
     if asked == 0 {
         return;
@@ -2374,23 +2558,27 @@ mod tests {
         const MB: u64 = 1 << 20;
         let (base, most, target) = (2400 * MB, 3977 * MB, 6645 * MB);
         let (used, card) = (2769 * MB, 5900 * MB);
-        // What the pressure ends at, the pool's use taken against `full` of the budget.
-        let after = |full: &dyn Fn(u64) -> u64| {
+        // What the pressure ends at, the pool's use taken against `full` of the budget, with
+        // a full pool holding the level (`CLANCY_STREAM_FULL_POOL_CALM=0`) or not.
+        let after_with = |full: &dyn Fn(u64) -> u64, full_holds: bool| {
             let mut p = Pressure::default();
             while p.level < MOST_PRESSURE {
-                p.step(Sample { refused: 1, pool_milli: 1000, card_most: 0 });
+                p.step(Sample { refused: 1, pool_milli: 1000, full_holds, card_most: 0 });
             }
             let mut budget = most;
             for calm in 0..20_000 {
                 budget = elastic_next(budget, base, most, used, 0, calm, card, 0, target);
                 let pool_milli = used * 1000 / full(budget);
-                p.step(Sample { refused: 0, pool_milli, card_most: 0 });
+                p.step(Sample { refused: 0, pool_milli, full_holds, card_most: 0 });
             }
             (p.level, budget)
         };
+        let after = |full: &dyn Fn(u64) -> u64| after_with(full, true);
         assert_eq!(after(&|budget| budget).1, 2784 * MB);
         assert_eq!(after(&|budget| elastic_roof(budget, most, used, card, 0, target)).0, 0);
         assert_eq!(after(&|budget| budget).0, MOST_PRESSURE);
+        // A full pool that takes what it asks is calm: the pressure comes off either way.
+        assert_eq!(after_with(&|budget| budget, false).0, 0);
     }
 
     #[test]
@@ -2421,6 +2609,58 @@ mod tests {
         assert_eq!(elastic_next(raised, base, most, 1500 * MB, 0, 10, 4000 * MB, 0, target), raised);
         // At the lowered budget nothing goes lower.
         assert_eq!(elastic_next(base, base, most, 100 * MB, 0, ELASTIC_CALM, 6000 * MB, 0, target), base);
+    }
+
+    /// Three fifths of an 8 GB card's budget, at most 4000 MiB and two thirds of the
+    /// process's budget, at least 2880 MiB (or half the process's budget); other cards none.
+    #[test]
+    fn fifths_budget_of_7_to_10_gib_cards() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(fifths_budget(7_400 * MIB, 8 << 30), Some(4000 * MIB));
+        assert_eq!(fifths_budget(6_000 * MIB, 8 << 30), Some(3600 * MIB));
+        assert_eq!(fifths_budget(4_000 * MIB, 8 << 30), Some(2400 * MIB));
+        assert_eq!(fifths_budget(9_000 * MIB, 7 << 30), Some(4000 * MIB), "by the card's memory, at most 4000");
+        assert_eq!(fifths_budget(1_000 * MIB, 8 << 30), Some(600 * MIB));
+        assert_eq!(fifths_budget(8 << 30, 6 << 30), None);
+        assert_eq!(fifths_budget(10 << 30, 10 << 30), None);
+        assert_eq!(fifths_budget(0, 8 << 30), None);
+        for p in [5_123_456_789u64, 7_777_777_777] {
+            assert_eq!(fifths_budget(p, 8 << 30).unwrap() & 0xFFFF, 0);
+        }
+    }
+
+    /// The raised pool: 12 GiB within three fifths of the card and three quarters of the
+    /// arena, one asked for up to 16 GiB within three quarters of the card; none on a card
+    /// under 14 GiB or where it would be no raise.
+    #[test]
+    fn raised_budget_by_card_arena_and_ask() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        let own = 6236 * MIB;
+        assert_eq!(raised_budget(0, own, 0, 12 * GIB), None);
+        assert_eq!(raised_budget(0, own, 0, 16 * GIB), Some((16 * GIB * 3 / 5) & !0xFFFF));
+        assert_eq!(raised_budget(0, own, 0, 24 * GIB), Some(12 * GIB));
+        assert_eq!(raised_budget(0, own, 12 * GIB, 24 * GIB), Some(9 * GIB));
+        assert_eq!(raised_budget(0, own, 8 * GIB, 24 * GIB), None, "the arena leaves no raise");
+        assert_eq!(raised_budget(20 * GIB, own, 0, 32 * GIB), Some(16 * GIB));
+        assert_eq!(raised_budget(20 * GIB, own, 0, 16 * GIB), Some(12 * GIB));
+        assert_eq!(raised_budget(0, 0, 0, 24 * GIB), None);
+        for b in [raised_budget(0, own, 0, 17 * GIB + 12345), raised_budget(13 * GIB + 7, own, 0, 24 * GIB)] {
+            assert_eq!(b.unwrap() & 0xFFFF, 0, "a multiple of 64 KiB");
+        }
+    }
+
+    /// The mip job's free bytes are clamped to 0x7FFF pages of 64 KiB, and pass as they are
+    /// at zero or less and under the clamp.
+    #[test]
+    fn free_bytes_clamped_to_the_jobs_count() {
+        assert_eq!(clamp_free_bytes(0), 0);
+        assert_eq!(clamp_free_bytes(-65536), (-65536i64) as u64);
+        assert_eq!(clamp_free_bytes(65536 * 10), 65536 * 10);
+        assert_eq!(clamp_free_bytes(65536 * 10 + 5), 65536 * 10, "whole pages, as the job keeps them");
+        assert_eq!(clamp_free_bytes(8 << 30), FREE_PAGES_MOST << 16);
+        assert_eq!(((clamp_free_bytes(i64::MAX) >> 16) as u32) << 16, (FREE_PAGES_MOST as u32) << 16);
+        assert!((((clamp_free_bytes(i64::MAX) >> 16) as u32) << 16) as i32 > 0, "no overflow in 32 bits");
     }
 
     #[test]

@@ -60,7 +60,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::{AcqRel, Relaxed, Release}};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
@@ -112,6 +112,7 @@ enum Kind {
     SubmitEnd = 3,
     PresentStart = 4,
     PresentEnd = 5,
+    PcLatencyPing = 8,
 }
 
 struct Api {
@@ -207,7 +208,7 @@ fn effective_mode(
 /// The mode asked for; at least on while NVIDIA frame generation (Streamline
 /// or direct NGX DLSS-G) generates frames, which needs Reflex.
 fn wanted_now() -> u8 {
-    let is_nvidia = crate::host::host().is_some_and(|h| h.is_nvidia());
+    let is_nvidia = crate::host::host().is_some_and(|h| h.reports_nvidia());
     let streamline_fg = crate::slfg::live() && crate::dlssfg::asked_count() != 0;
     let ngx_fg = is_nvidia && crate::dlssfg::ngx_fg_active();
     let guard_tripped = SLEEP_GUARD_TRIPPED.load(Relaxed);
@@ -282,7 +283,7 @@ fn give(wanted: u8) {
 fn load() -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     let host = crate::host::host().ok_or("no host device")?;
-    if !host.is_nvidia() {
+    if !host.reports_nvidia() {
         return Err("host adapter is not NVIDIA".into());
     }
     if crate::slfg::reflex_ready() {
@@ -336,6 +337,7 @@ fn load() -> Result<Api, String> {
     if status != 0 {
         return Err(format!("NvAPI_Initialize: status {status}"));
     }
+    crate::pclstats::init();
     Ok(Api { streamline: false, device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker })
 }
 
@@ -388,6 +390,20 @@ static OF_THEIR_OWN: AtomicU64 = AtomicU64::new(0);
 static NOT_BEGUN: AtomicU64 = AtomicU64::new(0);
 static NOT_RUN: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
+static PENDING_PING: AtomicBool = AtomicBool::new(false);
+static PINGS: AtomicU64 = AtomicU64::new(0);
+
+/// Records an incoming `PC_Latency_Stats_Ping` window message so the next
+/// frame attaches [`Kind::PcLatencyPing`] to measure PC latency end-to-end.
+pub fn handle_window_message(message: u32) -> bool {
+    let ping = crate::pclstats::ping_message();
+    if ping != 0 && message == ping {
+        PENDING_PING.store(true, Release);
+        true
+    } else {
+        false
+    }
+}
 
 fn mark(api: &Api, frame: u64, kind: Kind) {
     if api.streamline {
@@ -396,11 +412,13 @@ fn mark(api: &Api, frame: u64, kind: Kind) {
         }
         return;
     }
-    let mut marker = Marker { version: version::<Marker>(), frame, kind: kind as u32, reserved0: 0, reserved: [0; 56] };
+    let kind_raw = kind as u32;
+    let mut marker = Marker { version: version::<Marker>(), frame, kind: kind_raw, reserved0: 0, reserved: [0; 56] };
     // SAFETY: the host device and a structure of the version it names.
     if unsafe { (api.marker)(api.device as *mut c_void, &mut marker) } != 0 {
         REFUSED.fetch_add(1, Relaxed);
     }
+    crate::pclstats::marker(kind_raw, frame);
 }
 
 fn parse_sleep_enabled(value: Option<&str>) -> bool {
@@ -458,6 +476,15 @@ pub fn tick_begin() {
     }
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);
+    ping(api, frame);
+}
+
+/// Marks a latched `PC_Latency_Stats_Ping` on `frame`, once.
+fn ping(api: &Api, frame: u64) {
+    if PENDING_PING.swap(false, AcqRel) {
+        mark(api, frame, Kind::PcLatencyPing);
+        PINGS.fetch_add(1, Relaxed);
+    }
 }
 
 /// Counts a sleep before a game tick of `us` microseconds, for [`line`].
@@ -603,6 +630,9 @@ impl Present {
             && let Some(api) = api()
         {
             for kind in kinds[..len].iter().flatten() {
+                if *kind == Kind::PresentStart {
+                    ping(api, self.frame);
+                }
                 mark(api, self.frame, *kind);
             }
         }
@@ -631,7 +661,7 @@ impl Present {
 /// `swap_chain.Present`. Returns [`Present::inactive`] on non-NVIDIA hosts
 /// or when Reflex is off.
 pub(crate) fn present_begin() -> Present {
-    if !crate::host::host().is_some_and(|h| h.is_nvidia()) {
+    if !crate::host::host().is_some_and(|h| h.reports_nvidia()) {
         return Present::inactive();
     }
     if api().is_none() {
@@ -678,7 +708,7 @@ pub(crate) fn line() {
         );
     }
     tracing::debug!(
-        "Reflex since the last line: {} sleeps before a game tick, {:.1} ms on average, the longest {:.1} ms; presents with a tick's frame number {} and with one of their own {}; built frames the render thread did not begin {} and posted ones the submit thread did not {}; calls refused {}",
+        "Reflex since the last line: {} sleeps before a game tick, {:.1} ms on average, the longest {:.1} ms; presents with a tick's frame number {} and with one of their own {}; built frames the render thread did not begin {} and posted ones the submit thread did not {}; pcl pings {}; calls refused {}",
         sleeps,
         slept as f64 / 1e3 / sleeps.max(1) as f64,
         longest as f64 / 1e3,
@@ -686,6 +716,7 @@ pub(crate) fn line() {
         OF_THEIR_OWN.swap(0, Relaxed),
         NOT_BEGUN.swap(0, Relaxed),
         NOT_RUN.swap(0, Relaxed),
+        PINGS.swap(0, Relaxed),
         REFUSED.swap(0, Relaxed),
     );
 }
@@ -811,5 +842,16 @@ mod tests {
         };
         assert_eq!(early.finish_markers(), Some(Kind::SubmitEnd));
         assert_eq!(early.finish_markers(), None);
+    }
+
+    #[test]
+    fn handle_window_message_latches_only_matching_ping() {
+        crate::pclstats::set_ping_message(0xC123);
+        super::PENDING_PING.store(false, super::Relaxed);
+        assert!(!super::handle_window_message(0));
+        assert!(!super::handle_window_message(0xC124));
+        assert!(!super::PENDING_PING.load(super::Relaxed));
+        assert!(super::handle_window_message(0xC123));
+        assert!(super::PENDING_PING.swap(false, super::Relaxed));
     }
 }

@@ -46,6 +46,7 @@ mod mips;
 mod mods;
 #[cfg(windows)]
 mod nvprofile;
+mod phase_order;
 mod pieces;
 mod run;
 mod shader;
@@ -156,19 +157,21 @@ unsafe impl std::alloc::GlobalAlloc for Heap {
     #[inline]
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: as the caller's.
-        unsafe { if system_heap() { std::alloc::System.alloc(layout) } else { mimalloc::MiMalloc.alloc(layout) } }
+        let at = unsafe { if system_heap() { std::alloc::System.alloc(layout) } else { mimalloc::MiMalloc.alloc(layout) } };
+        refused_if_null(at, layout.size())
     }
 
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: as the caller's.
-        unsafe {
+        let at = unsafe {
             if system_heap() {
                 std::alloc::System.alloc_zeroed(layout)
             } else {
                 mimalloc::MiMalloc.alloc_zeroed(layout)
             }
-        }
+        };
+        refused_if_null(at, layout.size())
     }
 
     #[inline]
@@ -186,14 +189,32 @@ unsafe impl std::alloc::GlobalAlloc for Heap {
     #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
         // SAFETY: as the caller's; given by the same allocator.
-        unsafe {
+        let at = unsafe {
             if system_heap() {
                 std::alloc::System.realloc(ptr, layout, new_size)
             } else {
                 mimalloc::MiMalloc.realloc(ptr, layout, new_size)
             }
-        }
+        };
+        refused_if_null(at, new_size)
     }
+}
+
+/// `at`, after saying in the crash log, where it is null, that the allocator refused `size`
+/// bytes (`clancy_loader::log_out_of_memory`, once per process; it allocates nothing): the
+/// standard library ends the process right after, and the end is no exception any filter sees.
+#[inline(always)]
+fn refused_if_null(at: *mut u8, size: usize) -> *mut u8 {
+    if at.is_null() {
+        refused(size);
+    }
+    at
+}
+
+#[cold]
+#[inline(never)]
+fn refused(size: usize) {
+    clancy_loader::log_out_of_memory(size);
 }
 
 #[cfg(test)]
@@ -503,9 +524,20 @@ fn main() -> Result<()> {
     let _ = PURGE_DELAY_SET.set(tune_mimalloc());
     agility::choose();
     clancy_core::logging::init();
+    // The lines left in the log's queue (`CLANCY_ASYNC_LOG`) when `main` returns.
+    struct FlushLog;
+    impl Drop for FlushLog {
+        fn drop(&mut self) {
+            clancy_core::logging::flush();
+        }
+    }
+    let _flush_log = FlushLog;
     clancy_tracy::thread_name("clancy-main");
     clancy_tracy::wait_for_profiler();
-    let cli = Cli::parse();
+    let cli = Cli::try_parse().unwrap_or_else(|e| {
+        clancy_core::logging::flush();
+        e.exit()
+    });
     clancy_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
         Command::Inspect {
@@ -615,7 +647,7 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::Unzip { archive, dir, members } => fetch::unzip(&archive, &dir, &members),
         Command::Adapter => match clancy_hle::host_adapter() {
-            Some((name, bytes, vendor, maps, bar, lacks, draws, omm)) => {
+            Some((name, bytes, vendor, maps, bar, lacks, card, omm)) => {
                 // rebar: the layer maps the card's memory (Resizable BAR in use); bar: the card's
                 // own BAR is large (on in the BIOS), known or not; none: the card has no
                 // Resizable BAR at all (no BIOS setting gives it one).
@@ -626,14 +658,31 @@ fn main() -> Result<()> {
                     None => "unknown",
                 };
                 // caps: the card has what the game's pipelines need (mesh shaders, barycentrics).
-                let caps = match draws {
+                let caps = match card.draws() {
                     Some(true) => "ok",
                     Some(false) => "missing",
                     None => "unknown",
                 };
                 // omm: the layer uses opacity micromaps on this card by itself.
                 let (rebar, omm) = (if maps { "on" } else { "off" }, if omm { "on" } else { "off" });
-                println!("{name}\t{}\t{vendor:#06x}\trebar={rebar}\tbar={bar}\tcaps={caps}\tomm={omm}", bytes >> 20);
+                let mut line = format!("{name}\t{}\t{vendor:#06x}\trebar={rebar}\tbar={bar}\tcaps={caps}\tomm={omm}", bytes >> 20);
+                // Which of the checks behind caps said no (`barycentrics`, `mesh_tier`,
+                // `shader_model`: below 6.6), and what the card answered: its highest shader
+                // model, its mesh shader tier (0 none, 10 tier 1) and its driver's version.
+                let missing = card.missing();
+                if !missing.is_empty() {
+                    line.push_str(&format!("\tmissing={}", missing.join(",")));
+                }
+                if let Some(model) = &card.shader_model {
+                    line.push_str(&format!("\tsm={model}"));
+                }
+                if let Some(tier) = card.mesh_tier {
+                    line.push_str(&format!("\tmesh_tier={tier}"));
+                }
+                if let Some(driver) = &card.driver {
+                    line.push_str(&format!("\tdriver={driver}"));
+                }
+                println!("{line}");
                 Ok(())
             }
             None => anyhow::bail!("no graphics card makes a device the layer can use"),

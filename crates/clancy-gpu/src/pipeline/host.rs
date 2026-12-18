@@ -1138,7 +1138,13 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
-        let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+        let root_stages = RootStages {
+            compute: compute.is_some(),
+            mesh: mesh.is_some(),
+            pixel: stages.iter().any(|&(_, visibility, _)| visibility == D3D12_SHADER_VISIBILITY_PIXEL),
+            inputs: compute.is_none() && mesh.is_none() && g.is_some_and(|g| !g.inputs.is_empty()),
+        };
+        let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, root_stages) {
             Ok(root) => root,
             Err(e) if crate::host::creation_lost(&e, "a root signature's creation") => return None,
             Err(e) => {
@@ -1704,17 +1710,84 @@ fn code_slice(t: Option<&Translated>) -> &[u8] {
     t.map_or(&[], |t| &t.host.dxil[..])
 }
 
+/// The stages a pipeline runs, for its root signature's flags ([`root_flags`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RootStages {
+    compute: bool,
+    mesh: bool,
+    pixel: bool,
+    /// Whether the pipeline has an input layout.
+    inputs: bool,
+}
+
+/// Whether a graphics root signature denies the stages its pipeline does not run
+/// (`CLANCY_ROOT_FLAGS`): on by default on NVIDIA cards, under Windows, where the driver can
+/// then leave out the root arguments of those stages and the input assembler's setup of a draw
+/// with no input layout; off on other cards, whose pipelines keep the root signatures (and so
+/// the names in the cache) they had. `1` turns it on, `0` off, on any card.
+fn deny_unused_stages() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    let set = std::env::var_os("CLANCY_ROOT_FLAGS").is_some_and(|v| !v.to_string_lossy().trim().is_empty());
+    let asked = set.then(|| clancy_core::switch::on("CLANCY_ROOT_FLAGS"));
+    // Before the host is made the card is not known: answered without being kept.
+    let Some(host) = crate::host::host_if_initialized() else {
+        return asked.unwrap_or(false);
+    };
+    *ON.get_or_init(|| {
+        let nvidia = host.is_nvidia() && !crate::host::on_wine();
+        let on = asked.unwrap_or(nvidia);
+        tracing::info!(
+            on,
+            nvidia,
+            "host root signatures: the stages a pipeline does not run are denied the root arguments (CLANCY_ROOT_FLAGS)"
+        );
+        on
+    })
+}
+
+/// The flags of a root signature for a pipeline of `stages`: views and samplers indexed in the
+/// heaps, and for a graphics pipeline the input layout allowed. With `deny`, a graphics
+/// pipeline's signature also denies the hull, domain and geometry stages (the only geometry
+/// shader is the rectangle list's, which reads no resource), the amplification stage, the
+/// vertex stage of a mesh pipeline or the mesh stage of a vertex one, the pixel stage where
+/// there is none, and allows the input layout only where the pipeline has one.
+fn root_flags(stages: RootStages, deny: bool) -> D3D12_ROOT_SIGNATURE_FLAGS {
+    let mut flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+        | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+    if stages.compute {
+        return flags;
+    }
+    if !deny {
+        return flags | D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+    }
+    flags |= D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS
+        | D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS
+        | D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS
+        | D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS;
+    if stages.mesh {
+        flags |= D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS;
+    } else {
+        flags |= D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS;
+        if stages.inputs {
+            flags |= D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        }
+    }
+    if !stages.pixel {
+        flags |= D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS;
+    }
+    flags
+}
+
 fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
-    compute: bool,
+    stages: RootStages,
 ) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
-    let input = if compute {
-        D3D12_ROOT_SIGNATURE_FLAG_NONE
-    } else {
-        D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
-    };
+    let flags = root_flags(stages, deny_unused_stages());
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
         Version: windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION_1_1,
         Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
@@ -1723,9 +1796,7 @@ fn root_signature(
                 pParameters: params.as_ptr(),
                 NumStaticSamplers: samplers.len() as u32,
                 pStaticSamplers: samplers.as_ptr(),
-                Flags: input
-                    | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                Flags: flags,
             },
         },
     };
@@ -2051,5 +2122,84 @@ mod unreplaced_tests {
         // Replaced, with a container that does not translate: none either.
         let s = shader(translated(1, true), None);
         assert!(s.unreplaced().is_none());
+    }
+}
+
+#[cfg(test)]
+mod root_flags_tests {
+    use super::{RootStages, root_flags};
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    const HEAPS: D3D12_ROOT_SIGNATURE_FLAGS = D3D12_ROOT_SIGNATURE_FLAGS(
+        D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED.0
+            | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED.0,
+    );
+
+    fn has(flags: D3D12_ROOT_SIGNATURE_FLAGS, flag: D3D12_ROOT_SIGNATURE_FLAGS) -> bool {
+        flags.0 & flag.0 == flag.0
+    }
+
+    #[test]
+    fn without_deny_the_flags_are_those_of_before() {
+        let compute = RootStages { compute: true, ..Default::default() };
+        assert_eq!(root_flags(compute, false), HEAPS);
+        assert_eq!(root_flags(compute, true), HEAPS);
+        for stages in [
+            RootStages::default(),
+            RootStages { mesh: true, pixel: true, ..Default::default() },
+            RootStages { pixel: true, inputs: true, ..Default::default() },
+        ] {
+            assert_eq!(
+                root_flags(stages, false).0,
+                HEAPS.0 | D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT.0
+            );
+        }
+    }
+
+    #[test]
+    fn deny_leaves_out_only_the_stages_not_run() {
+        let vertex_pixel_inputs = root_flags(RootStages { pixel: true, inputs: true, ..Default::default() }, true);
+        assert!(has(vertex_pixel_inputs, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT));
+        assert!(!has(vertex_pixel_inputs, D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS));
+        assert!(!has(vertex_pixel_inputs, D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS));
+        assert!(has(vertex_pixel_inputs, D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS));
+        assert!(has(vertex_pixel_inputs, D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS));
+
+        let vertex_only = root_flags(RootStages::default(), true);
+        assert!(!has(vertex_only, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT));
+        assert!(has(vertex_only, D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS));
+        assert!(!has(vertex_only, D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS));
+
+        let mesh_pixel = root_flags(RootStages { mesh: true, pixel: true, inputs: true, ..Default::default() }, true);
+        assert!(!has(mesh_pixel, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT));
+        assert!(has(mesh_pixel, D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS));
+        assert!(has(mesh_pixel, D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS));
+        assert!(!has(mesh_pixel, D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS));
+        assert!(!has(mesh_pixel, D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS));
+    }
+
+    /// The runtime's serializer takes every set of flags made here.
+    #[test]
+    fn every_set_of_flags_serializes() {
+        for compute in [false, true] {
+            for mesh in [false, true] {
+                for pixel in [false, true] {
+                    for inputs in [false, true] {
+                        for deny in [false, true] {
+                            let flags = root_flags(RootStages { compute, mesh, pixel, inputs }, deny);
+                            let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+                                Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+                                Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                                    Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 { Flags: flags, ..Default::default() },
+                                },
+                            };
+                            // SAFETY: an empty signature: no pointers to follow.
+                            let made = unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut None, None) };
+                            assert!(made.is_ok(), "{flags:?}: {made:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

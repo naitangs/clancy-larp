@@ -49,6 +49,9 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+#[path = "make/hydrate.rs"]
+mod hydrate;
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
@@ -75,11 +78,12 @@ pub(crate) struct Pending {
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
     dropped: Mutex<Option<(u64, u64, u64)>>,
-    /// A budgeted wait already dropped a draw or dispatch with this
-    /// pipeline: never budget-drop it again (`ready` waits in full), so a
-    /// one-time draw unknown to [`Pending::lasting`] can only be lost once
-    /// per pipeline, not forever (#335).
-    dropped_once: AtomicBool,
+    /// The frame a budgeted wait first dropped a draw with this pipeline in
+    /// (`u64::MAX`: none): the rest of that frame's draws with it are
+    /// dropped too, and from the next frame on `ready` waits in full, so a
+    /// one-time draw unknown to [`Pending::lasting`] can only be lost in one
+    /// frame per pipeline, not forever (#335) ([`dropped_before`]).
+    dropped_in: AtomicU64,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -91,6 +95,9 @@ pub(crate) struct Pending {
     /// One of its shaders draws the title's shadows, by its name
     /// ([`Pending::draws_shadows`]); found at the first look.
     shadow: OnceLock<bool>,
+    /// Its pixel program is one of the title's culling passes, by its name
+    /// ([`Pending::draws_cull_chain`]); found at the first look.
+    cull: OnceLock<bool>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -142,11 +149,12 @@ impl Pending {
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            dropped_in: AtomicU64::new(u64::MAX),
             base: None,
             used: AtomicU64::new(0),
             first: AtomicBool::new(false),
             shadow: OnceLock::new(),
+            cull: OnceLock::new(),
         }
     }
 
@@ -166,11 +174,12 @@ impl Pending {
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            dropped_in: AtomicU64::new(u64::MAX),
             base: Some(base.clone()),
             used: AtomicU64::new(0),
             first: AtomicBool::new(false),
             shadow: OnceLock::new(),
+            cull: OnceLock::new(),
         }
     }
 
@@ -443,18 +452,29 @@ impl Pending {
     /// decoration bake draws its characters' skin once, while it loads, and
     /// a far shadow cascade is drawn once and kept, so a caster skipped
     /// there stays missing until the cascade is drawn again
-    /// ([`shadow_wait`]). A quad mask variant of a shadow pipeline is not:
-    /// its draw falls back to the base pipeline meanwhile.
+    /// ([`shadow_wait`]), and the pixel passes of the title's culling on the
+    /// card build the depth pyramid its culling dispatches read in the same
+    /// frame ([`cull_first`]). A quad mask variant of a shadow or culling
+    /// pipeline is not: its draw falls back to the base pipeline meanwhile.
     fn lasting(&self) -> bool {
         self.computes()
             || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
             || (self.base.is_none() && shadow_wait() && self.draws_shadows())
+            || (self.base.is_none() && cull_first() && self.draws_cull_chain())
     }
 
     /// Whether one of its shaders draws the title's shadows: its name
     /// ([`entry_name`]) has `Shadow` in it. Found once, at the first look.
     fn draws_shadows(&self) -> bool {
         *self.shadow.get_or_init(|| self.shaders.iter().any(|s| shadow_named(&s.container)))
+    }
+
+    /// Whether its pixel program is one of the title's culling passes
+    /// ([`cull_chain_named`]). Found once, at the first look.
+    fn draws_cull_chain(&self) -> bool {
+        *self
+            .cull
+            .get_or_init(|| self.shaders.iter().any(|s| s.stage == "pixel" && cull_chain_named(&s.container)))
     }
 
     /// Its shaders with the title's names for them, from their containers
@@ -572,7 +592,7 @@ pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, grap
 
 /// Whether the title's name of the shader in `container` ([`entry_name`])
 /// says it draws shadows: cascaded, cached, local and tiled
-/// (`MS_VS_CascadeShadows_draw`, ...). From vodka-rdna 35afbfb.
+/// (`MS_VS_CascadeShadows_draw`, ...).
 fn shadow_named(container: &[u8]) -> bool {
     entry_name(container).is_some_and(|n| n.contains("Shadow"))
 }
@@ -584,7 +604,6 @@ fn shadow_named(container: &[u8]) -> bool {
 /// skipped there stayed missing until the cascade was drawn again (on an
 /// RX 7900 XT, 209 draws dropped, `MS_VS_CascadeShadows_draw` among them).
 /// The cost: a short hitch the first time such a pipeline is not ready.
-/// After vodka-rdna 35afbfb (VGLALALA's `LARP_SHADOW_WAIT`).
 fn shadow_wait() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -597,6 +616,65 @@ fn shadow_wait() -> bool {
 /// [`shadow_wait`] by `CLANCY_SHADOW_WAIT`: on unless `0` or `off`.
 fn shadow_wait_for(asked: Option<&str>) -> bool {
     !matches!(asked.map(str::trim), Some("0" | "off"))
+}
+
+/// Whether the title's name of the shader in `container` ([`entry_name`])
+/// says it is part of its culling on the card: the depth pyramid
+/// (`PS_DownsampleMinDepth`, the `HiZ` passes, `CS_DepthPyramid`), the
+/// resets of the culling's counts and the culling itself, which the indirect
+/// mesh draws of the frame read. A pass of it dropped leaves those draws with
+/// another frame's pyramid or counts: objects flicker in and out.
+fn cull_chain_named(container: &[u8]) -> bool {
+    entry_name(container).is_some_and(|n| cull_chain_bare(bare_name(n)))
+}
+
+/// A name of [`entry_name`] without `_Wrapped` and its hash (`_445ed429`).
+fn bare_name(name: &str) -> &str {
+    let name = name.strip_suffix("_Wrapped").unwrap_or(name);
+    match name.rsplit_once('_') {
+        Some((head, tail)) if tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_hexdigit()) => head,
+        _ => name,
+    }
+}
+
+/// [`cull_chain_named`] of a bare name ([`bare_name`]).
+fn cull_chain_bare(n: &str) -> bool {
+    const PARTS: [&str; 10] = [
+        "DepthPyramid",
+        "DownsampleMinDepth",
+        "HiZ",
+        "Hiz",
+        "BatchCull",
+        "CullMeshlets",
+        "CulledMeshlet",
+        "BatchCSCull",
+        "BatchNoCull",
+        "CullMaskPass",
+    ];
+    PARTS.iter().any(|p| n.contains(p)) || n == "CS_Visibility"
+}
+
+/// `CLANCY_CULL_FIRST` (on; `0`, `off`, `false` or `no` turns it off): a
+/// draw of a pixel pass of the title's culling on the card
+/// ([`cull_chain_named`]) whose pipeline is still being made waits for it, as
+/// a dispatch does ([`Pending::lasting`]), instead of being skipped. The
+/// cost: a short hitch the first time such a pipeline is not ready.
+fn cull_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = cull_first_for(std::env::var_os("CLANCY_CULL_FIRST").as_deref());
+        tracing::info!(on, "pipelines: the culling's pixel passes wait for their pipeline, never skipped while it is made (CLANCY_CULL_FIRST)");
+        on
+    })
+}
+
+/// [`cull_first`] by `CLANCY_CULL_FIRST`: on unless an off word.
+fn cull_first_for(value: Option<&std::ffi::OsStr>) -> bool {
+    const WORDS: [&str; 8] = ["0", "off", "false", "no", "1", "on", "true", "yes"];
+    !matches!(
+        clancy_core::switch::word_in("CLANCY_CULL_FIRST", value, &WORDS),
+        Some(w) if WORDS[..4].contains(&w)
+    )
 }
 
 /// The title's name of a shader (`PS_<name>_<hash>_Wrapped`), as its
@@ -788,7 +866,8 @@ fn dispatched_list() -> &'static HashSet<String> {
 ///   priority ([`role`], `CLANCY_PIPELINE_BACKGROUND_THREADS`). A draw with
 ///   one of them not made yet asks for it ahead of the rest and waits for
 ///   it as with `all` ([`ready`]); with `CLANCY_PIPELINE_WAIT_MS` it is
-///   dropped for a frame instead, never a draw or dispatch whose loss would
+///   dropped for a frame instead (from the next frame on it waits as with
+///   `all`, [`dropped_before`]), never a draw or dispatch whose loss would
 ///   last ([`Pending::lasting`]).
 ///
 /// `drawn` stands as `all` when the drawn list has fewer than
@@ -942,7 +1021,7 @@ fn keep_drawn_pipeline(key: &str) -> bool {
 /// The card's use, in tenths of its budget, past which the drawn pipelines
 /// made while the title is held at its menu are no longer kept: the rest are
 /// made at their first draw. The drawn list grows with every session (one
-/// player's went from 12 to 3,804 entries after 2.5 h, in vodka-rdna's
+/// player's went from 12 to 3,804 entries after 2.5 h, in a player's
 /// report), and a kept pipeline's code lies in the card's memory, which no
 /// guard of the PC's commit sees: kept at the warm start, they took the room
 /// the world's copies of title memory are placed in (`crate::cardmem`
@@ -1041,7 +1120,12 @@ impl SystemCommit {
     /// The commit left: under today's limit, and what the page files can
     /// still grow by (`CLANCY_COMMIT_GROWTH`, `crate::pagefile`).
     pub(crate) fn headroom(&self) -> u64 {
-        self.limit.saturating_sub(self.used).saturating_add(self.growth)
+        self.left_now().saturating_add(self.growth)
+    }
+
+    /// The commit left under today's limit alone, whatever the page files may grow by.
+    pub(crate) fn left_now(&self) -> u64 {
+        self.limit.saturating_sub(self.used)
     }
 
     fn report(&self, threshold: u64, phase: &str) {
@@ -1067,6 +1151,13 @@ impl SystemCommit {
 static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
+
+/// Host pipelines kept for the rest of the run (graphics and compute): a
+/// kept one is never let go, and its code stays in the card's memory, in
+/// no pool of the layer's (the session watch's minute line).
+pub(crate) fn kept() -> u64 {
+    KEPT_FOR_DRAWS.load(Ordering::Relaxed) + KEPT_COMPUTE.load(Ordering::Relaxed)
+}
 
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
@@ -1112,7 +1203,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
-            p.dropped_once.load(Ordering::Relaxed),
+            dropped_before(p.dropped_in.load(Ordering::Relaxed), frame),
             pipeline_wait_budget(),
             quad_variant_waits(),
         ) {
@@ -1125,10 +1216,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             BudgetedWait::Wait(budget) => {
                 wait_budgeted(p, frame, budget);
                 if p.made.get().is_none() {
-                    // This pipeline has now lost a draw to the budget once;
-                    // the next ask waits in full (below), so an unknown
-                    // one-time draw can only be lost once, never forever.
-                    p.dropped_once.store(true, Ordering::Relaxed);
+                    // This pipeline has now lost a draw to the budget: the
+                    // rest of this frame's draws with it are budgeted (and
+                    // dropped) too, and the first ask of a later frame
+                    // waits in full (below), so an unknown one-time draw
+                    // can only be lost in one frame, never forever.
+                    let _ = p.dropped_in.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed);
                 }
             }
             BudgetedWait::DefaultPath => {
@@ -1162,7 +1255,7 @@ enum BudgetedWait {
 fn budgeted_wait(
     lasting: bool,
     is_quad_variant: bool,
-    dropped_once: bool,
+    dropped_before: bool,
     budget: Option<Duration>,
     quad_variant_waits: bool,
 ) -> BudgetedWait {
@@ -1174,9 +1267,20 @@ fn budgeted_wait(
     }
     match budget {
         Some(_) if !lasting && is_quad_variant => BudgetedWait::SkipQuadVariant,
-        Some(d) if !lasting && !dropped_once => BudgetedWait::Wait(d),
+        Some(d) if !lasting && !dropped_before => BudgetedWait::Wait(d),
         _ => BudgetedWait::DefaultPath,
     }
+}
+
+/// Whether a budgeted wait dropped a draw with a pipeline in a frame before
+/// `frame` (`dropped_in`, [`Pending`]'s; `u64::MAX`: never): its draws wait
+/// in full from then on ([`budgeted_wait`]). In the frame of the first drop
+/// they stay budgeted, so `CLANCY_PIPELINE_WAIT_MS` skips the pipeline's
+/// draws for that frame as it says, not only the first of them: with the
+/// first drop alone, the very next draw with it (a few microseconds later,
+/// the same frame) waited however long the pipeline took.
+fn dropped_before(dropped_in: u64, frame: u64) -> bool {
+    dropped_in != u64::MAX && dropped_in != frame
 }
 
 /// Whether a draw waits for its quad mask variant (`Pending::quad_of`)
@@ -1238,8 +1342,10 @@ fn waits_for_all() -> bool {
         let on = HEARTBEAT.load(Ordering::Relaxed) != 0;
         tracing::info!(
             on,
+            wait_budget_ms = pipeline_wait_budget().map(|d| d.as_millis() as u64),
             "pipelines: draws and dispatches wait for every pipeline being made, however long (where the title's \
-             watchdog is fed)"
+             watchdog is fed); with CLANCY_PIPELINE_WAIT_MS a graphics draw whose loss does not last is skipped in \
+             the frame its pipeline is first not ready, and waits from the next frame on"
         );
         on
     })
@@ -1517,6 +1623,7 @@ fn feeder() {
                         || IN_WAIT.load(Ordering::Relaxed) != 0
                         || AT_PHASES.load(Ordering::Relaxed)
                         || CARD_WAITS.load(Ordering::Relaxed) != 0
+                        || crate::host::now_ms() < CARD_STALL_UNTIL.load(Ordering::Relaxed)
                         || feeds_always())
                 {
                     // SAFETY: the heartbeat of this build of the title
@@ -1577,6 +1684,24 @@ pub(crate) fn card_wait_feeds() -> Option<CardWaitFeed> {
     CARD_WAITS.fetch_add(1, Ordering::Relaxed);
     feeder();
     Some(CardWaitFeed(()))
+}
+
+/// Until when (`crate::host::now_ms`) the card's stall feeds the watchdog
+/// ([`card_stall_feeds_until`]).
+static CARD_STALL_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// Feeds the title's watchdog until `ms` (`crate::host::now_ms`) for a stall of
+/// the card (`crate::stall`'s card watch); `false` where its heartbeat is not
+/// known for this build. A deadline and not a guard: the thread that renews it
+/// asks the card each time, and if that ever holds it the feeding ends of itself
+/// within the deadline, and the watchdog's 30 s then run as before.
+pub(crate) fn card_stall_feeds_until(ms: u64) -> bool {
+    if HEARTBEAT.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    CARD_STALL_UNTIL.fetch_max(ms, Ordering::Relaxed);
+    feeder();
+    true
 }
 
 /// Whether the queue feeds the watchdog ([`feeder`]): while anything is
@@ -2235,6 +2360,7 @@ pub fn wait_until_all_made() {
     }
     AT_PHASES.store(false, Ordering::Relaxed);
     PHASES_DONE.store(true, Ordering::Relaxed);
+    crate::drivercache::warm_after_phases();
     if drawn {
         tracing::info!(
             queued_at_its_start = waiting,
@@ -2901,7 +3027,19 @@ fn next(index: usize, workers: usize, slot: usize) -> Option<(Arc<Pending>, bool
         if let Some(job) = queue.pop(role == Role::Any, slot) {
             return Some(job);
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        // The idle making of released pipelines (`CLANCY_PSO_IDLE_HYDRATE`).
+        let (guard, look) = hydrate::step(index, queue);
+        queue = guard;
+        // (Its lock may have been let go meanwhile: a pipeline queued then is taken now.)
+        if look.is_some()
+            && let Some(job) = queue.pop(role == Role::Any, slot)
+        {
+            return Some(job);
+        }
+        queue = match look {
+            Some(delay) => AVAILABLE.wait_timeout(queue, delay).unwrap_or_else(|e| e.into_inner()).0,
+            None => AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner()),
+        };
     }
 }
 
@@ -3036,16 +3174,28 @@ fn leaves(index: usize, steady: usize, holding: bool) -> bool {
 /// The host driver compiles on these threads: under Wine, vkd3d-proton's
 /// DXIL to SPIR-V translation recurses deep enough to pass 2 MiB on some of
 /// the title's programs (taken from the Darner fork, `0a7cc751e`).
+/// The translator runs on them too, and on Windows its structuring passed
+/// the 2 MiB default once (#1153, 1.9.5: `Bools::forget` in
+/// `clancy_shader::structure` recursing over a decision diagram of some
+/// 650,000 nodes, at the first preparation of the title's pipelines).
 /// `CLANCY_WORKER_STACK_MB=<n>` sets it (`0`: the default); unset, 64 MiB
-/// under Wine, the default elsewhere. Reserved, not committed: it costs
-/// address space, not memory.
+/// under Wine, 8 MiB elsewhere ([`default_worker_stack`]). Reserved, not
+/// committed (the standard library creates the thread with
+/// `STACK_SIZE_PARAM_IS_A_RESERVATION`): it costs address space, and memory
+/// only for the pages a worker's stack does reach.
 fn worker_stack() -> Option<usize> {
     let mb = std::env::var("CLANCY_WORKER_STACK_MB").ok().and_then(|v| v.trim().parse::<usize>().ok());
     match mb {
         Some(0) => None,
         Some(mb) => Some(mb.min(1024) << 20),
-        None => crate::host::on_wine().then_some(64 << 20),
+        None => Some(default_worker_stack(crate::host::on_wine())),
     }
+}
+
+/// The workers' stack when `CLANCY_WORKER_STACK_MB` is unset: 64 MiB under
+/// Wine, 8 MiB on Windows.
+fn default_worker_stack(on_wine: bool) -> usize {
+    if on_wine { 64 << 20 } else { 8 << 20 }
 }
 
 /// Starts the workers ([`worker_count`]) on first use.
@@ -3574,6 +3724,46 @@ fn the_glass_prepass_is_kept_on_rx_6000_and_7000_only_unless_asked() {
     assert!(glass_left_out_on(Some(AmdGen::Rdna3), Some(" 0 ")));
 }
 
+/// The alpha prepass pixel program of car lamp lenses (PS_AlphaPrepass, `3f1c61d954b46f31`): on
+/// AMD cards its pipelines are left out by default ([`lens_prepass_left_out`]), which takes away
+/// the "TV static" sparkle on head and tail lamp lenses there (the lens itself is drawn by other
+/// programs and stays). Provisional, until the program's translation is fixed on AMD.
+const AMD_LENS_PREPASS: &str = "3f1c61d954b46f31";
+
+/// Whether the lamp lens prepass is left out, `asked` being `CLANCY_AMD_SKIP_LENS_PREPASS`
+/// (`0`/`off`/`false`/`no` keep it): on AMD cards only.
+fn lens_prepass_left_out(is_amd: bool, asked: Option<&str>) -> bool {
+    let kept = asked.map(str::trim).is_some_and(|v| {
+        v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no")
+    });
+    is_amd && !kept
+}
+
+#[test]
+fn the_lens_prepass_is_left_out_on_amd_only_unless_kept() {
+    assert!(lens_prepass_left_out(true, None));
+    assert!(lens_prepass_left_out(true, Some("1")));
+    assert!(lens_prepass_left_out(true, Some("")));
+    assert!(!lens_prepass_left_out(true, Some("0")));
+    assert!(!lens_prepass_left_out(true, Some(" off ")));
+    assert!(!lens_prepass_left_out(false, None));
+    assert!(!lens_prepass_left_out(false, Some("1")));
+}
+
+fn amd_lens_left_out(shaders: &[Arc<Shader>]) -> bool {
+    static OUT: OnceLock<bool> = OnceLock::new();
+    let out = *OUT.get_or_init(|| {
+        let is_amd = crate::host::host().is_some_and(|h| h.is_amd());
+        let asked = std::env::var("CLANCY_AMD_SKIP_LENS_PREPASS").ok();
+        let out = lens_prepass_left_out(is_amd, asked.as_deref());
+        if is_amd {
+            tracing::info!(left_out = out, "pipelines: the lamp lens prepass on this AMD card (CLANCY_AMD_SKIP_LENS_PREPASS)");
+        }
+        out
+    });
+    out && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_LENS_PREPASS))
+}
+
 /// Parses `CLANCY_LEAVE_OUT` hashes (with an optional `0x` prefix) and invalid entries.
 fn parse_leave_out(value: Option<&str>) -> (Vec<String>, Vec<String>) {
     let mut hashes = Vec::new();
@@ -3636,6 +3826,9 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     }
     if amd_glass_left_out(shaders) {
         return Some("the AMD compiler's breakable-glass prepass crash (CLANCY_AMD_GLASS_PREPASS=1 keeps it)");
+    }
+    if amd_lens_left_out(shaders) {
+        return Some("the lamp lens prepass on AMD (CLANCY_AMD_SKIP_LENS_PREPASS=0 keeps it)");
     }
     None
 }
@@ -3761,11 +3954,11 @@ fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
     keys
 }
 
-/// A first crash of `key`'s pipeline under `fingerprint`: a comment line, so
-/// it leaves nothing out by itself ([`parse_bad_keys`] and older builds skip
-/// `#` lines).
-fn strike_line(key: &str, fingerprint: &str, shaders: &str) -> String {
-    format!("# strike {key} fp={fingerprint} ended the compiler once: {shaders}")
+/// A first crash of `key`'s pipeline under `fingerprint` (`once`: what ended it, in words,
+/// [`Ended::words`]): a comment line, so it leaves nothing out by itself ([`parse_bad_keys`]
+/// and older builds skip `#` lines).
+fn strike_line(key: &str, fingerprint: &str, once: &str, shaders: &str) -> String {
+    format!("# strike {key} fp={fingerprint} {once}: {shaders}")
 }
 
 /// Whether `listed` holds a strike for `key` under `fingerprint`.
@@ -3775,6 +3968,97 @@ fn has_strike(listed: &str, key: &str, fingerprint: &str) -> bool {
         let mut parts = line.trim_start().strip_prefix("# strike ").into_iter().flat_map(str::split_whitespace);
         parts.next() == Some(key) && parts.next() == Some(tag.as_str())
     })
+}
+
+/// What a pipeline was in the middle of when a run was cut short, for [`note_bad_pipeline`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ended {
+    /// The driver's compiler crashed under it (caught by the guard).
+    Compiler,
+    /// The host device was removed while it was being made.
+    Removal,
+}
+
+impl Ended {
+    /// The words of the strike (the first time) and of the entry (the second, in a later run).
+    fn words(self) -> (&'static str, &'static str) {
+        match self {
+            Ended::Compiler => ("ended the compiler once", "ended the compiler in two runs"),
+            Ended::Removal => (
+                "was being made when the device was removed, once",
+                "was being made when the device was removed, in two runs",
+            ),
+        }
+    }
+}
+
+/// The line `warm-bad.txt` takes for `key`'s pipeline (`shaders`: what it is made of) ended by
+/// `what`, given what the file holds (`listed`): a strike the first time under `fingerprint`
+/// (a comment, which no reader of the file takes as an entry), the entry that leaves the
+/// pipeline out from then on the second time, in a later run. What ends a compile this way
+/// depends on load and does not hit the same pipelines every run, and a lasting pipeline left
+/// out stays broken in every later run.
+fn bad_line(listed: &str, key: &str, fingerprint: &str, shaders: &str, what: Ended) -> String {
+    let (once, twice) = what.words();
+    if has_strike(listed, key, fingerprint) {
+        format_bad_entry(key, fingerprint, &format!("{twice}: {shaders}"))
+    } else {
+        strike_line(key, fingerprint, once, shaders)
+    }
+}
+
+/// Notes in `warm-bad.txt` that `key`'s pipeline was in the making when the run was ended
+/// (`what`): by [`bad_line`]'s rule, for the next runs.
+fn note_bad_pipeline(key: &str, shaders: &str, what: Ended) {
+    let Some(dir) = super::blobs::dir() else {
+        return;
+    };
+    let path = dir.join(WARM_BAD_FILE);
+    let listed = std::fs::read_to_string(&path).unwrap_or_default();
+    let line = bad_line(&listed, key, &warm_fingerprint(), shaders, what);
+    if let Err(e) = append_line(&path, &line) {
+        tracing::warn!(error = %e, path = %path.display(), "pipelines: the crash could not be noted for later runs");
+    }
+}
+
+/// The host device was found removed (by whichever thread found it first): the pipelines the
+/// workers were inside the driver's creation call for at that moment are noted in
+/// `warm-bad.txt`, as the ones the driver's compiler crashed under are ([`lost`]). An Intel Arc
+/// B580's driver removes the device while it compiles a mesh pipeline (#1151, #1154: eight or
+/// nine of them in the driver, two of them the same in both reports); a strike for each, and a
+/// second removal with the same one in the making leaves it out from the run after, which is
+/// what lets the run get past the load. A pipeline made by a title thread is not among them
+/// (only the workers' are noted).
+pub(crate) fn removed_while_making() {
+    if warm_bad_disabled() || !guard_on() {
+        return;
+    }
+    let creating = super::blobs::creating_threads();
+    // Not waited for: the lock is held for a moment by a worker as it begins or ends a pipeline.
+    let jobs = match ACTIVE_JOBS.try_lock() {
+        Ok(jobs) => jobs,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    let making: Vec<Arc<Pending>> = jobs
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, job)| {
+            let thread = ACTIVE_THREADS.get(slot)?.load(Ordering::Relaxed);
+            job.as_ref().filter(|_| thread != 0 && creating.contains(&thread)).cloned()
+        })
+        .collect();
+    drop(jobs);
+    for p in &making {
+        note_bad_pipeline(&p.key, &format!("{:?}", p.shaders), Ended::Removal);
+    }
+    if !making.is_empty() {
+        tracing::error!(
+            pipelines = making.len(),
+            "pipelines: the device was removed with these inside the driver's creation call, noted in {WARM_BAD_FILE} \
+             (one that is in it in two runs is left out from the next run on)"
+        );
+    }
 }
 
 /// Appends `line` to the list at `path` on a line of its own, in one write. A run that ended
@@ -3850,6 +4134,9 @@ static CRASHED: [AtomicBool; MAX_SLOTS] = [const { AtomicBool::new(false) }; MAX
 static FAULT_ADDR: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
 static FAULT_RIP: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
 static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
+/// Per worker slot: the Windows id of the thread that is making a pipeline there now (0: none),
+/// to tell which of them are inside the driver's creation call ([`removed_while_making`]).
+static ACTIVE_THREADS: [std::sync::atomic::AtomicU32; MAX_SLOTS] = [const { std::sync::atomic::AtomicU32::new(0) }; MAX_SLOTS];
 /// The event the handler signals (a Win32 handle).
 static CRASH_EVENT: AtomicUsize = AtomicUsize::new(0);
 /// What each slot's worker is making. Never locked by the handler.
@@ -3875,6 +4162,7 @@ impl Compile {
                 jobs.resize(MAX_SLOTS, None);
             }
             jobs[slot] = Some(p.clone());
+            ACTIVE_THREADS[slot].store(crate::host::thread_id(), Ordering::Relaxed);
             COMPILING.set(true);
         }
         Compile { slot }
@@ -3884,6 +4172,7 @@ impl Compile {
 impl Drop for Compile {
     fn drop(&mut self) {
         if COMPILING.replace(false) && self.slot < MAX_SLOTS {
+            ACTIVE_THREADS[self.slot].store(0, Ordering::Relaxed);
             let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(job) = jobs.get_mut(self.slot) {
                 *job = None;
@@ -4234,25 +4523,8 @@ fn lost(slot: usize) {
     );
     // Left out for the rest of this run either way.
     let known = bad_keys(|keys| !keys.insert(p.key.clone()));
-    if !known
-        && let Some(dir) = super::blobs::dir()
-    {
-        let path = dir.join(WARM_BAD_FILE);
-        let fingerprint = warm_fingerprint();
-        // These crashes depend on load and do not hit the same pipelines
-        // every run, and a lasting pipeline left out stays broken in every
-        // later run: the first crash is only a strike (a comment, which no
-        // reader of the file takes as an entry); a second crash of the same
-        // pipeline under the same fingerprint, in a later run, lists it.
-        let listed = std::fs::read_to_string(&path).unwrap_or_default();
-        let line = if has_strike(&listed, &p.key, &fingerprint) {
-            format_bad_entry(&p.key, &fingerprint, &format!("ended the compiler in two runs: {:?}", p.shaders))
-        } else {
-            strike_line(&p.key, &fingerprint, &format!("{:?}", p.shaders))
-        };
-        if let Err(e) = append_line(&path, &line) {
-            tracing::warn!(error = %e, path = %path.display(), "pipelines: the crash could not be noted for later runs");
-        }
+    if !known {
+        note_bad_pipeline(&p.key, &format!("{:?}", p.shaders), Ended::Compiler);
     }
     let _ = p.made.set(None);
     std::sync::atomic::fence(Ordering::SeqCst);
@@ -4299,6 +4571,7 @@ fn preload_done(made: u64) {
     }
     let not_written = super::blobs::queued_writes();
     tracing::info!(made, blobs_not_written = not_written, "pipelines: preload done, leaving");
+    clancy_core::logging::close();
     std::process::exit(0);
 }
 
@@ -4329,6 +4602,54 @@ fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn workers_get_8_mib_of_stack_on_windows_and_64_under_wine() {
+        assert_eq!(default_worker_stack(false), 8 << 20);
+        assert_eq!(default_worker_stack(true), 64 << 20);
+    }
+
+    /// A worker's stack as the builder gives it is reserved, not committed:
+    /// only the pages the thread reaches take memory.
+    #[cfg(windows)]
+    #[test]
+    fn a_workers_stack_is_reserved_not_committed() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+        let (reserved, committed) = std::thread::Builder::new()
+            .stack_size(default_worker_stack(false))
+            .spawn(|| {
+                let here = 0u8;
+                let query = |at: usize| {
+                    // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid; only the bookkeeping is read.
+                    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                    // SAFETY: as above.
+                    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+                    assert_ne!(n, 0);
+                    info
+                };
+                let base = query(std::ptr::addr_of!(here) as usize).AllocationBase as usize;
+                let (mut at, mut reserved, mut committed) = (base, 0usize, 0usize);
+                loop {
+                    let info = query(at);
+                    if info.AllocationBase as usize != base {
+                        break;
+                    }
+                    reserved += info.RegionSize;
+                    if info.State == MEM_COMMIT {
+                        committed += info.RegionSize;
+                    } else {
+                        assert_eq!(info.State, MEM_RESERVE);
+                    }
+                    at += info.RegionSize;
+                }
+                (reserved, committed)
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(reserved >= 8 << 20, "{reserved} bytes reserved");
+        assert!(committed <= 1 << 20, "{committed} bytes committed");
+    }
+
     /// Shadow programs are found by the title's name in the container, and the switch reads
     /// as `CLANCY_SHADOW_WAIT` says.
     #[test]
@@ -4341,6 +4662,28 @@ mod tests {
         assert!(shadow_wait_for(Some("1")));
         assert!(!shadow_wait_for(Some(" 0 ")));
         assert!(!shadow_wait_for(Some("off")));
+    }
+
+    /// The culling's passes are found by the title's name in the container, without its
+    /// hash, and the switch is on unless an off word.
+    #[test]
+    fn cull_chain_programs_by_name_and_switch() {
+        use std::ffi::OsStr;
+        assert!(cull_chain_named(b"\0\x01depth:PS_DownsampleMinDepth_445ed429_Wrapped\0"));
+        assert!(cull_chain_named(b"PS_HiZDownsample_0123abcd_Wrapped"));
+        assert!(cull_chain_named(b"CS_Visibility_0123abcd_Wrapped"));
+        assert!(cull_chain_named(b"CS_BatchCullMeshlets_Wrapped"));
+        assert!(!cull_chain_named(b"CS_VisibilityBuffer_0123abcd_Wrapped"));
+        assert!(!cull_chain_named(b"PS_DeferredLighting_0123abcd_Wrapped\0HiZ"));
+        assert!(!cull_chain_named(b"no name: DownsampleMinDepth"));
+        assert_eq!(bare_name("PS_X_0123abcd_Wrapped"), "PS_X");
+        assert_eq!(bare_name("PS_X_Y_Wrapped"), "PS_X_Y");
+        assert!(cull_first_for(None));
+        assert!(cull_first_for(Some(OsStr::new("1"))));
+        assert!(cull_first_for(Some(OsStr::new("maybe"))));
+        assert!(!cull_first_for(Some(OsStr::new(" 0 "))));
+        assert!(!cull_first_for(Some(OsStr::new("OFF"))));
+        assert!(!cull_first_for(Some(OsStr::new("no"))));
     }
 
     /// A kept description keys as [`key_of_described`] does for names and texts of every
@@ -5029,7 +5372,7 @@ mod tests {
     fn a_first_compiler_crash_is_a_strike_that_leaves_nothing_out() {
         let key = "0123456789abcdef0123456789abcdef";
         let fp = "8899aabbccddeeff";
-        let strike = strike_line(key, fp, "[\"aa\", \"bb\"]");
+        let strike = strike_line(key, fp, "ended the compiler once", "[\"aa\", \"bb\"]");
         // A strike alone quarantines nothing, for this reader and older ones.
         assert!(parse_bad_keys(&strike, fp).is_empty());
         assert!(has_strike(&strike, key, fp));
@@ -5039,6 +5382,39 @@ mod tests {
         // The second crash's entry, with the strike before it, lists the key.
         let both = format!("{strike}\n{}\n", format_bad_entry(key, fp, "ended the compiler in two runs"));
         assert_eq!(parse_bad_keys(&both, fp), HashSet::from([key.to_owned()]));
+    }
+
+    #[test]
+    fn a_pipeline_in_the_making_at_a_device_removal_is_left_out_after_two_runs() {
+        let key = "7a5221c05c1908c7794569cf035a3e8d";
+        let other = "10837189576e9c64bb0020eada6c0bd9";
+        let fp = "8899aabbccddeeff";
+        let shaders = "[mesh ab56a3caa428829c, pixel edd1598d58e33e4f]";
+        // The first removal: a strike, which leaves nothing out.
+        let mut file = String::new();
+        let first = bad_line(&file, key, fp, shaders, Ended::Removal);
+        assert!(first.starts_with("# strike "), "{first}");
+        assert!(first.contains("was being made when the device was removed, once"), "{first}");
+        assert!(parse_bad_keys(&first, fp).is_empty());
+        file.push_str(&format!("{first}\n"));
+        // Another pipeline's removal is its own first.
+        assert!(bad_line(&file, other, fp, shaders, Ended::Removal).starts_with("# strike "));
+        // The same pipeline in a later run, under the same fingerprint: listed, with the compiler's
+        // guard's own entries beside it as before.
+        let second = bad_line(&file, key, fp, shaders, Ended::Removal);
+        assert!(!second.starts_with('#'), "{second}");
+        assert_eq!(second.split(' ').next(), Some(key));
+        assert!(second.contains("was being made when the device was removed, in two runs"), "{second}");
+        file.push_str(&format!("{second}\n"));
+        assert_eq!(parse_bad_keys(&file, fp), HashSet::from([key.to_owned()]));
+        // A translator or driver update (another fingerprint) tries it again.
+        assert!(parse_bad_keys(&file, "0011223344556677").is_empty());
+        assert!(bad_line(&file, key, "0011223344556677", shaders, Ended::Removal).starts_with("# strike "));
+        // The compiler guard's lines are the ones they were.
+        let crash = bad_line("", key, fp, shaders, Ended::Compiler);
+        assert_eq!(crash, format!("# strike {key} fp={fp} ended the compiler once: {shaders}"));
+        let twice = bad_line(&format!("{crash}\n"), key, fp, shaders, Ended::Compiler);
+        assert_eq!(twice, format!("{key} fp={fp} ended the compiler in two runs: {shaders}"));
     }
 
     #[test]
@@ -5064,6 +5440,23 @@ mod tests {
             BudgetedWait::Wait(Duration::from_millis(8))
         );
         assert_eq!(budgeted_wait(false, false, true, b, true), BudgetedWait::DefaultPath);
+    }
+
+    #[test]
+    fn a_budget_drop_skips_the_pipeline_for_its_frame_then_waits_in_full() {
+        let b = Some(Duration::from_millis(8));
+        // Never dropped: budgeted.
+        assert!(!dropped_before(u64::MAX, 40));
+        // Dropped in this frame: the frame's later draws stay budgeted.
+        assert!(!dropped_before(40, 40));
+        assert_eq!(
+            budgeted_wait(false, false, dropped_before(40, 40), b, false),
+            BudgetedWait::Wait(Duration::from_millis(8))
+        );
+        // A later frame (or a thread still on an older one): waits in full.
+        assert!(dropped_before(40, 41));
+        assert!(dropped_before(40, 39));
+        assert_eq!(budgeted_wait(false, false, dropped_before(40, 41), b, false), BudgetedWait::DefaultPath);
     }
 
     #[test]

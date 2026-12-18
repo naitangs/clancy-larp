@@ -1809,6 +1809,7 @@ mod tests {
             unsafe { list.Close() }.unwrap();
 
             fence_val += 1;
+            crate::residency::gate(&queue);
             unsafe { queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]) };
             unsafe { queue.Signal(&fence, fence_val) }.unwrap();
             unsafe { fence.SetEventOnCompletion(fence_val, event) }.unwrap();

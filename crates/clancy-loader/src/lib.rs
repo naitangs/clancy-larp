@@ -55,7 +55,9 @@ macro_rules! eprint {
 
 mod console_insn;
 mod crash;
+mod crashdump;
 mod detour;
+mod entity_test;
 mod hooks;
 pub mod prepare;
 pub mod ps5_rumble;
@@ -63,6 +65,7 @@ mod after;
 pub mod callhook;
 mod relocate;
 mod replay;
+mod script_vm;
 pub mod resolve;
 mod stacks;
 mod threads;
@@ -75,7 +78,7 @@ mod windows;
 pub mod zeroloops;
 
 pub use crash::{
-    locate, log_crash, log_crashes_to, note_title_output, read_failed, report_crashes, report_unhandled,
+    locate, log_crash, log_crashes_to, log_out_of_memory, note_title_output, read_failed, report_crashes, report_unhandled,
 };
 pub use after::call_after;
 pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};

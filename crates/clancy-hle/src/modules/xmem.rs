@@ -538,6 +538,21 @@ pub extern "system" fn XMemVirtualAlloc(
             )
         };
     }
+    if at.is_null() && kind & MEM_COMMIT != 0 {
+        // Refused for the commit limit while Windows grows a page file: asked again.
+        // SAFETY: the same arguments as the call above.
+        at = commit_again(|| unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                base,
+                size,
+                kind,
+                protect,
+                if constrained { &mut parameter } else { std::ptr::null_mut() },
+                constrained.into(),
+            )
+        });
+    }
     if at.is_null() {
         let error = std::io::Error::last_os_error();
         tracing::warn!(
@@ -1139,6 +1154,30 @@ fn physical() -> MutexGuard<'static, Physical> {
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `CLANCY_XMEM_LAZY_COMMIT` (off; `1` turns it on): every section of
+/// physical pages but the alias pool's is made reserved, its pages
+/// committed as they are mapped (`commit`), as one is today when Windows
+/// refuses to commit it whole. Windows charges a section committed whole
+/// to the commit limit at once (the title asks for 6.1 GiB at a time), pages
+/// the title never maps among them. Read once.
+fn lazy_commit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = clancy_core::switch::on("CLANCY_XMEM_LAZY_COMMIT");
+        if on {
+            tracing::info!("physical pages: sections reserved, their pages committed as they are mapped (CLANCY_XMEM_LAZY_COMMIT)");
+        }
+        on
+    })
+}
+
+/// Whether a section of physical pages is made reserved, its pages
+/// committed as they are mapped: the alias pool's always, the others with
+/// [`lazy_commit`].
+fn reserved_section(pool: bool, lazy: bool) -> bool {
+    pool || lazy
+}
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
@@ -1158,7 +1197,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // charged to the commit limit at once, and the title asks for 6.1 GiB
     // at a time, which a busy host may not have (errors 1450, 1455): then a
     // reserved section, its pages committed when first mapped or written
-    // (`commit`).
+    // (`commit`), as every one is with `CLANCY_XMEM_LAZY_COMMIT`.
     let make = |kind| {
         // SAFETY: plain section creation.
         unsafe {
@@ -1173,9 +1212,10 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         }
     };
     let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
-    let mut handle = if pool { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
-    let whole = !pool && !handle.is_null();
-    if !whole && !pool {
+    let reserved = reserved_section(pool, lazy_commit());
+    let mut handle = if reserved { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
+    let whole = !reserved && !handle.is_null();
+    if !whole && !reserved {
         let error = std::io::Error::last_os_error();
         tracing::warn!(
             n,
@@ -1748,7 +1788,12 @@ fn commit(base: usize, len: usize, slice: &Slice) -> bool {
         return true;
     }
     // SAFETY: `[base, base + len)` is a view of a reserved section.
-    if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+    let commit_now = || unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) };
+    let mut done = commit_now();
+    if done.is_null() {
+        done = commit_again(commit_now);
+    }
+    if !done.is_null() {
         for i in pages {
             committed[i / 64].fetch_or(1 << (i % 64), Release);
         }
@@ -1767,6 +1812,56 @@ fn commit(base: usize, len: usize, slice: &Slice) -> bool {
         tracing::warn!(len, %error, "physical pages: committing failed");
     }
     false
+}
+
+/// Whether a refused commit is worth asking again: only `ERROR_COMMITMENT_LIMIT` (1455, the
+/// page file is too small), which a page file that grows can lift. `ERROR_NOT_ENOUGH_MEMORY` (8)
+/// and `ERROR_OUTOFMEMORY` (14) are not the commit limit: asked again they only hold the thread
+/// up to 10 s and fail the same way.
+fn commit_limit_refusal(error: u32) -> bool {
+    error == ERROR_COMMITMENT_LIMIT
+}
+
+/// `CLANCY_COMMIT_RETRY` (`0`: off; default on). A commit Windows refuses for its commit limit
+/// (`ERROR_COMMITMENT_LIMIT` only: the page file is too small and may still grow) is asked again, up to 12 asks within 10 s, 20 ms apart at
+/// first and doubling to 500 ms, before the caller gets its failure (and the crash note). `once`
+/// is the call; the refusal that made the caller come here is the thread's last error. Returns
+/// the call's pointer, or null with the last refusal's error set again. The calling thread waits
+/// (up to 10 s), which only happens where the call would have failed.
+fn commit_again(mut once: impl FnMut() -> *mut c_void) -> *mut c_void {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    const ASKS: u32 = 12;
+    const MOST: std::time::Duration = std::time::Duration::from_secs(10);
+    let spent = commit_limit_refusal;
+    // SAFETY: reads this thread's last error.
+    let mut last = unsafe { GetLastError() };
+    if !*ON.get_or_init(|| std::env::var("CLANCY_COMMIT_RETRY").map_or(true, |v| v.trim() != "0")) || !spent(last) {
+        return std::ptr::null_mut();
+    }
+    let start = std::time::Instant::now();
+    let mut pause = std::time::Duration::from_millis(20);
+    for ask in 2..=ASKS {
+        if start.elapsed() >= MOST {
+            break;
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(std::time::Duration::from_millis(500));
+        let at = once();
+        if !at.is_null() {
+            tracing::info!(ask, ms = start.elapsed().as_millis(), "memory: a commit Windows refused for its limit was met when asked again");
+            return at;
+        }
+        // SAFETY: reads this thread's last error.
+        last = unsafe { GetLastError() };
+        if !spent(last) {
+            break;
+        }
+    }
+    tracing::warn!(ms = start.elapsed().as_millis(), "memory: a commit Windows refused for its limit was refused again every time");
+    // SAFETY: sets this thread's last error, for the caller's report.
+    unsafe { SetLastError(last) };
+    std::ptr::null_mut()
 }
 
 fn commit_limit_message(
@@ -2018,6 +2113,15 @@ pub(crate) fn release_module() -> HleModule {
 mod tests {
     use super::*;
 
+    /// The alias pool's section is always reserved; the others only with the switch.
+    #[test]
+    fn sections_reserved_with_lazy_commit() {
+        assert!(reserved_section(true, false));
+        assert!(reserved_section(true, true));
+        assert!(!reserved_section(false, false));
+        assert!(reserved_section(false, true));
+    }
+
     /// Serializes the tests that snapshot and mutate the global
     /// `HEAP_BYTES` counter: unit tests run in parallel, so without this
     /// an allocation or free in another such test can change the counter
@@ -2026,6 +2130,15 @@ mod tests {
 
     fn heap_bytes_guard() -> MutexGuard<'static, ()> {
         HEAP_BYTES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn commit_is_asked_again_only_at_the_commit_limit() {
+        assert!(commit_limit_refusal(1455));
+        // ERROR_NOT_ENOUGH_MEMORY, ERROR_OUTOFMEMORY, ERROR_INVALID_PARAMETER, success.
+        for error in [8, 14, 87, 0] {
+            assert!(!commit_limit_refusal(error), "error {error}");
+        }
     }
 
     #[test]

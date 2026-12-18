@@ -143,6 +143,8 @@ struct Functions {
     reflex_set_options: Option<abi::SlReflexSetOptions>,
     reflex_sleep: Option<abi::SlReflexSleep>,
     pcl_set_marker: Option<abi::SlPclSetMarker>,
+    pcl_set_options: Option<abi::SlPclSetOptions>,
+    pcl_get_state: Option<abi::SlPclGetState>,
 }
 
 static FUNCTIONS: OnceLock<Functions> = OnceLock::new();
@@ -699,10 +701,41 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         reflex_set_options: f!(abi::FEATURE_REFLEX, c"slReflexSetOptions", abi::SlReflexSetOptions),
         reflex_sleep: f!(abi::FEATURE_REFLEX, c"slReflexSleep", abi::SlReflexSleep),
         pcl_set_marker: f!(abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker),
+        pcl_set_options: f!(abi::FEATURE_PCL, c"slPCLSetOptions", abi::SlPclSetOptions),
+        pcl_get_state: f!(abi::FEATURE_PCL, c"slPCLGetState", abi::SlPclGetState),
     };
     log_version(sl, abi::FEATURE_DLSS_G, "DLSS Frame Generation");
     log_version(sl, abi::FEATURE_REFLEX, "Reflex");
     let reflex = functions.reflex_set_options.is_some() && functions.reflex_sleep.is_some() && functions.pcl_set_marker.is_some();
+    if reflex {
+        if let Some(set_pcl) = functions.pcl_set_options {
+            let options = abi::PclOptions {
+                base: abi::BaseStructure::new(abi::PCL_OPTIONS, 1),
+                virtual_key: 0,
+                _pad: 0,
+                id_thread: 0,
+            };
+            // SAFETY: initialized options struct passed to `slPCLSetOptions`.
+            let code = unsafe { set_pcl(&options) };
+            if code != 0 {
+                tracing::warn!("Streamline: slPCLSetOptions failed: {} ({code})", abi::result_name(code));
+            }
+        }
+        if let Some(get_pcl) = functions.pcl_get_state {
+            let mut state = abi::PclState {
+                base: abi::BaseStructure::new(abi::PCL_STATE, 1),
+                stats_window_message: 0,
+            };
+            // SAFETY: initialized state struct passed to `slPCLGetState`.
+            let code = unsafe { get_pcl(&mut state) };
+            if code == 0 && state.stats_window_message != 0 {
+                crate::pclstats::set_ping_message(state.stats_window_message);
+                tracing::info!(stats_window_message = state.stats_window_message, "Streamline: PCL stats ping message registered");
+            } else if code != 0 {
+                tracing::warn!("Streamline: slPCLGetState failed: {} ({code})", abi::result_name(code));
+            }
+        }
+    }
     let have = reflex && functions.dlssg_set_options.is_some() && functions.dlssg_get_state.is_some();
     let _ = FUNCTIONS.set(functions);
     REFLEX_READY.store(reflex, Release);

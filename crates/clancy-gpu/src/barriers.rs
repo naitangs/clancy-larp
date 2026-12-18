@@ -858,7 +858,11 @@ impl Read {
         // given between this barrier, which takes it where they are given,
         // and a second to the layout the title named ([`zeroing`]).
         let mut zeroed = false;
-        if self.direct && r.layout[0] == LAYOUT_UNDEFINED && copy.pooled() && zeros_on() {
+        if self.direct
+            && r.layout[0] == LAYOUT_UNDEFINED
+            && zeros_for(copy.pooled(), copy.committed_pool_target(), zeros_committed())
+            && zeros_on()
+        {
             // SAFETY: a plain query on a live resource.
             let d = unsafe { copy.texture.GetDesc() };
             if let Some(how) = zeroing(r.layout, r.flags, d.Flags.0 as u32, d.Dimension.0, d.SampleDesc.Count, d.Format.0 as u32)
@@ -1046,6 +1050,11 @@ pub(crate) enum Wait {
     /// After the DOF temporal resolve compute dispatch on native Windows
     /// NVIDIA Blackwell (`c89f7bd38af4f529`), before typed history reads.
     BlackwellDofAfter,
+    /// After a dispatch of the distant windows' emissive culling
+    /// (`CS_DistanceWindowEmissivesCulling`, [`WINDOW_CULL_HASH`]), before
+    /// any later work reads the visibility list and draw arguments it writes
+    /// ([`after_compute`]).
+    WindowVisibility,
     /// Before a copy on the card (`crate::list` `copy_owned`, the texture
     /// and buffer copies of memory the GPU owns).
     CopyBefore,
@@ -1082,6 +1091,10 @@ impl Wait {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
             },
+            Wait::WindowVisibility => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
+            },
             Wait::CopyBefore => COPY_WAIT,
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
@@ -1095,6 +1108,7 @@ impl Wait {
         match self {
             Wait::ClampAfter => "after a clamp",
             Wait::BlackwellDofAfter => "after Blackwell DOF temporal resolve",
+            Wait::WindowVisibility => "after the distant windows' culling",
             Wait::CopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
@@ -1107,12 +1121,48 @@ impl Wait {
         match self {
             Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
             Wait::BlackwellDofAfter => stats::SITE_BLACKWELL_DOF_AFTER,
+            Wait::WindowVisibility => stats::SITE_WINDOW_VISIBILITY,
             Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
             Wait::Dump => stats::SITE_DUMP,
         }
     }
+}
+
+/// `CS_DistanceWindowEmissivesCulling`: culls the distant windows' emissive
+/// cards on the GPU, writing the visibility list and the draw arguments the
+/// draws after it read.
+pub(crate) const WINDOW_CULL_HASH: &str = "a1f6cdf8874960a9";
+
+/// Whether a global barrier follows each dispatch of the distant windows'
+/// culling ([`Wait::WindowVisibility`]): `CLANCY_WINDOW_CULL_BARRIER`, on
+/// unless set to `0`. Without it the work after the dispatch could read the
+/// visibility list and draw arguments before the dispatch wrote them: windows
+/// at night that flicker or are missing.
+fn window_cull_barrier_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("CLANCY_WINDOW_CULL_BARRIER").is_none()
+            || clancy_core::switch::on("CLANCY_WINDOW_CULL_BARRIER");
+        tracing::info!(
+            on,
+            "a global barrier after the distant windows' culling dispatch (CLANCY_WINDOW_CULL_BARRIER)"
+        );
+        on
+    })
+}
+
+/// The wait of the layer's own that follows a dispatch, direct or indirect,
+/// of the compute program `hash`, if any.
+pub(crate) fn after_compute(hash: &str) -> Option<Wait> {
+    after_compute_for(hash, window_cull_barrier_on)
+}
+
+/// [`after_compute`] with the switch's reading given (read only for the
+/// culling's program).
+fn after_compute_for(hash: &str, on: impl FnOnce() -> bool) -> Option<Wait> {
+    (hash == WINDOW_CULL_HASH && on()).then_some(Wait::WindowVisibility)
 }
 
 /// Records the wait `wait` of the layer's own into `list`: its global
@@ -1135,9 +1185,127 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[wait.global()], &[]);
 }
 
+/// Records a global barrier of everything before and everything after ([`FULL`]) into `list`:
+/// around the layer's clears of a dropped ray-tracing dispatch's outputs (`crate::draw`,
+/// `CLANCY_RT_DROP_CLEAR`), whose sync (a clear of an unordered view) the title's barriers
+/// around the dispatch, made for a compute shader's, do not name.
+pub(crate) fn full(list: &HostList) {
+    list.noted_barrier();
+    record(&list.list7, &[FULL], &[]);
+}
+
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
+/// With `CLANCY_BARRIER_BATCH` the groups are made shorter first, with the
+/// same effect ([`texture_runs`], [`distinct_globals`]).
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    if (textures.len() > 1 || globals.len() > 1) && batch_on() {
+        let (globals, textures) = (distinct_globals(globals), texture_runs(textures));
+        return record_groups(list7, &globals, &textures);
+    }
+    record_groups(list7, globals, textures);
+}
+
+/// `CLANCY_BARRIER_BATCH=1`: in each `Barrier` call the layer makes (the
+/// title's calls and its own), neighbouring texture barriers of one
+/// texture that differ only in their range, ranges that make one larger
+/// range, are one barrier ([`joined`]), and a global barrier given twice
+/// is given once. A group's barriers take effect together, so the call
+/// does what it did: the same textures and subresources, from and to the
+/// same layouts, with the same syncs and accesses, in the same call. Off
+/// by default.
+fn batch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = clancy_core::switch::on("CLANCY_BARRIER_BATCH");
+        tracing::info!(on, "barriers: neighbouring texture ranges joined, repeated global barriers given once (CLANCY_BARRIER_BATCH)");
+        on
+    })
+}
+
+/// D3D12_BARRIER_SYNC_SPLIT: half of a split barrier.
+const SYNC_SPLIT: u32 = 0x8000_0000;
+
+/// Texture barriers `a` and then `b` as one, where that is the same: the
+/// same texture, syncs, accesses and layouts, no flags (a discard is left
+/// as it is), neither half of a split barrier, both explicit ranges (mips,
+/// slices, planes; never a flat subresource index, whose range needs the
+/// texture's shape) of the same planes, and the same in one of mips and
+/// slices while in the other `b`'s range starts where `a`'s ends. `None`
+/// otherwise, and for a range that would wrap.
+fn joined(a: &Texture, b: &Texture) -> Option<Texture> {
+    if a.resource != b.resource
+        || a.sync != b.sync
+        || a.access != b.access
+        || a.layout != b.layout
+        || a.flags != 0
+        || b.flags != 0
+        || a.sync.contains(&SYNC_SPLIT)
+        || a.sub[4..] != b.sub[4..]
+        || a.sub[5] == 0
+    {
+        return None;
+    }
+    let mut one = *a;
+    let mut grown = false;
+    // Mips (0, 1), then slices (2, 3).
+    for i in [0, 2] {
+        let (first, n, next, m) = (a.sub[i], a.sub[i + 1], b.sub[i], b.sub[i + 1]);
+        if n == 0 || m == 0 {
+            return None;
+        }
+        if (first, n) == (next, m) {
+            continue;
+        }
+        if grown || first.checked_add(n)? != next {
+            return None;
+        }
+        next.checked_add(m)?;
+        one.sub[i + 1] = n.checked_add(m)?;
+        grown = true;
+    }
+    grown.then_some(one)
+}
+
+/// `textures` in order, with each run of neighbours that join ([`joined`])
+/// as one barrier: two mips joined, then that with the next two, and so on;
+/// two runs of mips of neighbouring slices as one of both.
+fn texture_runs(textures: &[Texture]) -> std::borrow::Cow<'_, [Texture]> {
+    use std::borrow::Cow;
+    let Some(first) = textures.windows(2).position(|w| joined(&w[0], &w[1]).is_some()) else {
+        return Cow::Borrowed(textures);
+    };
+    let mut runs: Vec<Texture> = Vec::with_capacity(textures.len());
+    runs.extend_from_slice(&textures[..=first]);
+    for &texture in &textures[first + 1..] {
+        let mut next = texture;
+        while let Some(one) = runs.last().and_then(|last| joined(last, &next)) {
+            runs.pop();
+            next = one;
+        }
+        runs.push(next);
+    }
+    Cow::Owned(runs)
+}
+
+/// `globals` with each barrier once, the first of each in its place.
+fn distinct_globals(globals: &[Global]) -> std::borrow::Cow<'_, [Global]> {
+    use std::borrow::Cow;
+    let repeated = globals.iter().enumerate().any(|(i, g)| globals[..i].contains(g));
+    if !repeated {
+        return Cow::Borrowed(globals);
+    }
+    let mut once: Vec<Global> = Vec::with_capacity(globals.len());
+    for g in globals {
+        if !once.contains(g) {
+            once.push(*g);
+        }
+    }
+    Cow::Owned(once)
+}
+
+/// [`record`]'s call, of the groups as given.
+fn record_groups(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
@@ -1286,6 +1454,30 @@ const ZEROS_ALL: u8 = 2;
 
 fn zeros_on() -> bool {
     zeros_mode() != ZEROS_NONE
+}
+
+/// `CLANCY_POOL_ZEROS_COMMITTED` (off; `1` turns it on): the alias pool's
+/// textures with a clear value that have memory of their own
+/// (`crate::resource::HostTexture::committed_pool_target`) are given zeros
+/// at a discard as those of the pool's heap are ([`zeroing`]). Their memory
+/// holds what they themselves held before, which the title reads where the
+/// console gives zero (stale texels a frame on). Read once.
+fn zeros_committed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = clancy_core::switch::on("CLANCY_POOL_ZEROS_COMMITTED");
+        if on {
+            tracing::info!("alias pool: its targets with memory of their own given zeros at a discard too (CLANCY_POOL_ZEROS_COMMITTED)");
+        }
+        on
+    })
+}
+
+/// Whether a texture may be given zeros at a discard ([`zeroing`]): one of
+/// the pool's heap, and with `committed` an alias pool target with a clear
+/// value and memory of its own.
+fn zeros_for(pooled: bool, committed_pool_target: bool, committed: bool) -> bool {
+    pooled || (committed && committed_pool_target)
 }
 
 /// What a texture of the alias pool's heap gets at a title entry of
@@ -1781,7 +1973,8 @@ pub(crate) mod stats {
     pub(crate) const TWINS_OUT: usize = 32;
     pub(crate) const TWINS_NOT: usize = 33;
     pub(crate) const SITE_BLACKWELL_DOF_AFTER: usize = 34;
-    const COUNTERS: usize = 35;
+    pub(crate) const SITE_WINDOW_VISIBILITY: usize = 35;
+    const COUNTERS: usize = 36;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
@@ -1949,7 +2142,7 @@ pub(crate) mod stats {
         tracing::debug!(
             "  host barrier calls per frame by site: {:.1} for the title's groups, {:.1} before, {:.1} between and \
              {:.1} after copies on the card, {:.1} before the dump's copies, {:.1} for pipeline syncs, {:.1} after a \
-             clamp, {:.1} after Blackwell DOF; {:.1} of these between \
+             clamp, {:.1} after Blackwell DOF, {:.1} after the distant windows' culling; {:.1} of these between \
              two draws of one target set in a host list (an upper bound on the render passes they end); pipeline \
              syncs seen: {:.1} 0x420, {:.1} 0x418",
             c[SITE_TITLE],
@@ -1960,6 +2153,7 @@ pub(crate) mod stats {
             c[SITE_SYNC],
             c[SITE_CLAMP_AFTER],
             c[SITE_BLACKWELL_DOF_AFTER],
+            c[SITE_WINDOW_VISIBILITY],
             c[BETWEEN_DRAWS],
             c[SYNC_420],
             c[SYNC_418],
@@ -1970,6 +2164,124 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Committed alias pool targets are given zeros only with their switch; the pool's
+    /// heap's always (as `CLANCY_POOL_ZEROS` says).
+    #[test]
+    fn committed_pool_targets_zeroed_with_their_switch() {
+        assert!(zeros_for(true, false, false));
+        assert!(zeros_for(true, false, true));
+        assert!(!zeros_for(false, true, false));
+        assert!(zeros_for(false, true, true));
+        assert!(!zeros_for(false, false, true));
+    }
+
+    /// A barrier of texture `n` over mips `mips` and slices `slices` of
+    /// plane 0, to the shader-read layout.
+    fn ranged(n: usize, mips: [u32; 2], slices: [u32; 2]) -> Texture {
+        Texture {
+            sync: [SYNC_ALL, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_COMMON, ACCESS_SHADER_RESOURCE],
+            layout: [LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE],
+            resource: (0x1000 * n) as *mut core::ffi::c_void,
+            sub: [mips[0], mips[1], slices[0], slices[1], 0, 1],
+            flags: 0,
+        }
+    }
+
+    fn shape(t: &[Texture]) -> Vec<(usize, [u32; 6])> {
+        t.iter().map(|t| (t.resource as usize, t.sub)).collect()
+    }
+
+    #[test]
+    fn neighbouring_mips_and_slices_of_one_texture_are_one_barrier() {
+        // Mips 0, 1, 2 of slices 0-5: one barrier of mips 0-2.
+        let mips = [ranged(1, [0, 1], [0, 6]), ranged(1, [1, 1], [0, 6]), ranged(1, [2, 1], [0, 6])];
+        assert_eq!(shape(&texture_runs(&mips)), [(0x1000, [0, 3, 0, 6, 0, 1])]);
+        // Slices one at a time, all mips: one barrier of the slices.
+        let slices: Vec<_> = (0..4).map(|s| ranged(1, [0, 10], [s, 1])).collect();
+        assert_eq!(shape(&texture_runs(&slices)), [(0x1000, [0, 10, 0, 4, 0, 1])]);
+        // Mips of slice 0, then mips of slice 1: one run each, then both.
+        let grid = [
+            ranged(1, [0, 1], [0, 1]),
+            ranged(1, [1, 1], [0, 1]),
+            ranged(1, [0, 1], [1, 1]),
+            ranged(1, [1, 1], [1, 1]),
+        ];
+        assert_eq!(shape(&texture_runs(&grid)), [(0x1000, [0, 2, 0, 2, 0, 1])]);
+        // What joins is left in its place among the others.
+        let mixed = [ranged(2, [0, 1], [0, 1]), ranged(1, [0, 1], [0, 1]), ranged(1, [1, 1], [0, 1]), ranged(3, [0, 1], [0, 1])];
+        assert_eq!(
+            shape(&texture_runs(&mixed)),
+            [(0x2000, [0, 1, 0, 1, 0, 1]), (0x1000, [0, 2, 0, 1, 0, 1]), (0x3000, [0, 1, 0, 1, 0, 1])]
+        );
+    }
+
+    #[test]
+    fn barriers_that_differ_or_do_not_touch_stay_apart() {
+        let a = ranged(1, [0, 1], [0, 1]);
+        let apart = |b: Texture| {
+            let two = [a, b];
+            let runs = texture_runs(&two);
+            assert!(matches!(runs, std::borrow::Cow::Borrowed(_)), "{:?}", shape(&runs));
+        };
+        // A gap, the same range, an overlap, another texture.
+        apart(ranged(1, [2, 1], [0, 1]));
+        apart(ranged(1, [0, 1], [0, 1]));
+        apart(ranged(1, [0, 2], [0, 1]));
+        apart(ranged(2, [1, 1], [0, 1]));
+        // Both axes at once: not a rectangle.
+        apart(ranged(1, [1, 1], [1, 1]));
+        let b = ranged(1, [1, 1], [0, 1]);
+        // Another layout, access or sync.
+        apart(Texture { layout: [LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS], ..b });
+        apart(Texture { access: [ACCESS_COMMON, ACCESS_COPY_SOURCE], ..b });
+        apart(Texture { sync: [SYNC_ALL, SYNC_COPY], ..b });
+        // Another plane.
+        apart(Texture { sub: [1, 1, 0, 1, 1, 1], ..b });
+        // A discard, a split barrier.
+        apart(Texture { flags: FLAG_DISCARD, ..b });
+        let split = Texture { sync: [SYNC_SPLIT, SYNC_COMPUTE_SHADING], ..a };
+        let two = [split, Texture { sync: split.sync, ..b }];
+        assert_eq!(texture_runs(&two).len(), 2);
+        // Flat subresource indices (NumMipLevels 0), whole textures among them.
+        let flat = |i| Texture { sub: [i, 0, 0, 0, 0, 0], ..a };
+        assert_eq!(texture_runs(&[flat(0), flat(1)]).len(), 2);
+        assert_eq!(texture_runs(&[Texture { sub: WHOLE, ..a }, Texture { sub: WHOLE, ..a }]).len(), 2);
+        // A range that would wrap.
+        let top = Texture { sub: [u32::MAX - 1, 1, 0, 1, 0, 1], ..a };
+        let wraps = Texture { sub: [u32::MAX, 1, 0, 1, 0, 1], ..a };
+        assert!(joined(&top, &wraps).is_none());
+    }
+
+    #[test]
+    fn joined_ranges_cover_the_same_subresources() {
+        // Every pair of neighbours a test above joins: the union of their
+        // subresources, mip by slice, is the joined barrier's.
+        let covered = |t: &Texture| -> std::collections::BTreeSet<(u32, u32)> {
+            (t.sub[0]..t.sub[0] + t.sub[1]).flat_map(|m| (t.sub[2]..t.sub[2] + t.sub[3]).map(move |s| (m, s))).collect()
+        };
+        for (a, b) in [
+            (ranged(1, [0, 2], [0, 3]), ranged(1, [2, 3], [0, 3])),
+            (ranged(1, [1, 4], [2, 1]), ranged(1, [1, 4], [3, 5])),
+        ] {
+            let one = joined(&a, &b).expect("neighbours");
+            let mut both = covered(&a);
+            both.extend(covered(&b));
+            assert_eq!(covered(&one), both);
+            assert!(covered(&a).is_disjoint(&covered(&b)));
+        }
+    }
+
+    #[test]
+    fn a_repeated_global_barrier_is_given_once() {
+        let g = Global { sync: [SYNC_COMPUTE_SHADING; 2], access: [ACCESS_UNORDERED_ACCESS; 2] };
+        let h = Global { sync: [SYNC_ALL; 2], access: [ACCESS_COMMON; 2] };
+        assert!(matches!(distinct_globals(&[g, h]), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(distinct_globals(&[g, h, g, g, h]).as_ref(), [g, h]);
+        assert_eq!(distinct_globals(&[FULL, FULL]).as_ref(), [FULL]);
+        assert!(distinct_globals(&[]).is_empty());
+    }
 
     #[test]
     fn only_pooled_textures_taken_unwritten_into_a_read_layout_get_zeros() {
@@ -2122,5 +2434,22 @@ mod tests {
         assert_eq!(b.access, [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE]);
         assert!(b.global_takes());
         assert!(b.known());
+    }
+
+    #[test]
+    fn the_window_culling_is_followed_by_a_wait_for_everything_after_unless_switched_off() {
+        let wait = after_compute_for(WINDOW_CULL_HASH, || true);
+        assert!(wait == Some(Wait::WindowVisibility));
+        let b = Wait::WindowVisibility.global();
+        assert_eq!(b.sync, [SYNC_COMPUTE_SHADING, SYNC_ALL]);
+        assert_eq!(b.access, [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]);
+        assert!(b.global_takes());
+        assert!(b.known());
+        // Draws and indirect executions after it read what it wrote.
+        assert!(b.orders_indirect());
+        // Switched off (CLANCY_WINDOW_CULL_BARRIER=0): none.
+        assert!(after_compute_for(WINDOW_CULL_HASH, || false).is_none());
+        // Other programs: none, and the switch is not read for them.
+        assert!(after_compute_for("577248728544d74b", || panic!("read")).is_none());
     }
 }

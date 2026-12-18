@@ -502,6 +502,50 @@ extern "C" HRESULT clancy_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, I
     return hr;
 }
 
+// Whether the pools keep the heaps that empty until `clancy_d3d12ma_keep_empty` gives them back
+// (`CLANCY_TEXHEAP_KEEP_EMPTY`). Said before the allocator is made.
+extern "C" void clancy_d3d12ma_keep_empty_heaps(BOOL keep) { D3D12MA::SetKeepEmptyBlocks(keep); }
+
+// The bytes of the pools' empty heaps together (counts the pools keep, no pass over the heaps).
+extern "C" UINT64 clancy_d3d12ma_empty_bytes(Heaps* heaps) {
+    UINT64 empty = 0;
+    for (D3D12MA::Pool* pool : heaps->pools)
+        if (pool) empty += pool->GetEmptyBlockBytes();
+    return empty;
+}
+
+// The pool holding the heap that has been empty the longest, and when it emptied
+// (`GetTickCount64`, ms); null with no empty heap. A pass over the heaps.
+static D3D12MA::Pool* oldest_empty(Heaps* heaps, UINT64* since) {
+    D3D12MA::Pool* oldest = nullptr;
+    *since = UINT64_MAX;
+    for (D3D12MA::Pool* pool : heaps->pools) {
+        UINT64 at = 0;
+        if (pool && pool->GetOldestEmptySince(&at) && at < *since) {
+            oldest = pool;
+            *since = at;
+        }
+    }
+    return oldest;
+}
+
+// How long, in ms, the heap empty the longest has been empty, whichever pool holds it; 0 with
+// none. A pass over the heaps: for a line, not a frame.
+extern "C" UINT64 clancy_d3d12ma_oldest_empty_ms(Heaps* heaps) {
+    UINT64 since = 0;
+    return oldest_empty(heaps, &since) ? GetTickCount64() - since : 0;
+}
+
+// Gives empty heaps back to the driver until the pools together hold `max_bytes` of them or
+// fewer, the one empty the longest first, whichever pool holds it. Cheap while they hold no more.
+extern "C" void clancy_d3d12ma_keep_empty(Heaps* heaps, UINT64 max_bytes) {
+    while (clancy_d3d12ma_empty_bytes(heaps) > max_bytes) {
+        UINT64 since = 0;
+        D3D12MA::Pool* oldest = oldest_empty(heaps, &since);
+        if (oldest == nullptr || !oldest->ReleaseOldestEmptyBlock()) break;
+    }
+}
+
 // The pools' heaps: their count and bytes (a pass over them, for a line said now and then). What
 // `clancy_d3d12ma_bytes` counts beyond these bytes is in heaps of one texture.
 extern "C" void clancy_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) {

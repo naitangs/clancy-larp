@@ -436,8 +436,24 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     });
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
-    original(list, b, c, d)
+    let result = original(list, b, c, d);
+    crate::phase_order::phases_run();
+    result
 }
+
+/// Whether `frame_run_render_phases` is detoured here (to [`run_phases`],
+/// which tells `crate::phase_order` when the phases have run).
+pub(crate) fn run_phases_detoured() -> bool {
+    RUN_PHASES.load(Ordering::Acquire) != 0
+}
+
+/// The recording threads the title runs: the build's, or as many as
+/// [`recording_threads`] gave it.
+pub(crate) fn recording_thread_count() -> usize {
+    THREADS.load(Ordering::Acquire)
+}
+
+static THREADS: AtomicUsize = AtomicUsize::new(BUILT);
 
 /// The function of `reset` as it was.
 static RESET: AtomicUsize = AtomicUsize::new(0);
@@ -712,9 +728,12 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     }
 
     match place(s, base, tls, threads) {
-        Ok(replayed) => tracing::info!(
-            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
-        ),
+        Ok(replayed) => {
+            THREADS.store(threads, Ordering::Release);
+            tracing::info!(
+                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+            )
+        }
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }
 }

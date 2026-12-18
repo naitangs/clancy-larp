@@ -909,9 +909,12 @@ fn sweep() {
         return;
     }
     crate::pipeline::save_lists_soon();
-    // The commit headroom, with the low-RAM mode on, before what it shortens.
+    // The commit headroom, with the low-RAM mode or the commit pressure on,
+    // before what it shortens.
     crate::lowram::look();
     crate::shadow::let_go_idle();
+    crate::rt::let_go_stale_table();
+    crate::cardmem::trim_spill();
     crate::heaps::let_go_quiet_spares();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
@@ -1234,23 +1237,114 @@ fn retire_at() -> Option<u64> {
 /// What [`retire`] let go while a list made live at or before its stamp
 /// (`crate::descriptor::stage::list_watermark`) had not run yet: such a list
 /// may name it and be submitted later, out of the order of submissions. Moved
-/// to [`RETIRED`] by [`bury`] once no such list is live.
-static RETIRED_LISTS: Mutex<std::collections::VecDeque<(u64, Retired)>> =
+/// to [`RETIRED`] by [`bury`] once no such list is live. With each, the bytes
+/// it was counted at ([`HELD_FOR_LISTS`]).
+static RETIRED_LISTS: Mutex<std::collections::VecDeque<(u64, u64, Retired)>> =
     Mutex::new(std::collections::VecDeque::new());
+
+/// What [`retire_as`] lets go of, for the hold of heaps
+/// ([`crate::perf_flags::retire_hold_heaps`]): the kinds whose early release
+/// the removal dumps named (page faults inside a freed heap of placed
+/// textures, a heap of small host copies, ray tracing's prebuilt structures
+/// and structure memory) wait for every list live then to have run; the
+/// rest only for the submissions running, as before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Retiring {
+    /// Anything else: upload memory, a list's own objects, readback buffers,
+    /// descriptor heaps, a slot's kept view.
+    Other,
+    /// A title texture's host copy (and a depth texture's twin), placed in
+    /// the layer's heaps of textures (`crate::texheap`) where it fits there,
+    /// and a texture object's texture (`crate::texevents`).
+    PlacedTexture,
+    /// A heap of the title's alias pool (`crate::poolheap`), its textures and
+    /// buffers placed in it.
+    PlacedHeap,
+    /// A host copy of title memory (`crate::shadow`; the small ones packed in
+    /// shared heaps, `crate::copyheaps`) or a range of a heap of owned copies
+    /// (`crate::ownedslab`).
+    CopyHeap,
+    /// Ray tracing: a block of structure memory (a piece of a heap of placed
+    /// buffers, or a reserved buffer and its pieces), a heap slot's view of a
+    /// top level, what a top level held before a build over it.
+    RtStructure,
+    /// Ray tracing: a slab of prebuilt structures.
+    RtPrebuilt,
+}
+
+impl Retiring {
+    /// Whether the hold of heaps holds this kind.
+    pub(crate) const fn held_by_heaps_hold(self) -> bool {
+        !matches!(self, Retiring::Other)
+    }
+}
+
+/// Whether an object of `kind` waits for every list live now: with the
+/// whole hold (`CLANCY_RETIRE_HOLD`, `all`) every kind does, with the hold
+/// of heaps (`heaps`) only the kinds it names.
+fn waits_for_lists(kind: Retiring, all: bool, heaps: bool) -> bool {
+    all || (heaps && kind.held_by_heaps_hold())
+}
+
+/// What waits in [`RETIRED_LISTS`] now: objects and the bytes they were
+/// counted at (an object a list or a slot holds as well counts its bytes
+/// all the same, so this is what is held longer at most); the most bytes
+/// ever; and since the start, objects and bytes that waited there. For the
+/// card memory summary ([`held_for_lists`]).
+static HELD_FOR_LISTS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+const HELD_N: usize = 0;
+const HELD_BYTES: usize = 1;
+const HELD_PEAK: usize = 2;
+const HELD_TOTAL_N: usize = 3;
+const HELD_TOTAL_BYTES: usize = 4;
+
+/// Bytes waiting for lists past which a warning is said, once: a list the
+/// title keeps live holds back every held object let go after it.
+const HELD_WARN_BYTES: u64 = 512 << 20;
+
+/// [`HELD_FOR_LISTS`]: objects and bytes waiting for live lists now, the
+/// most bytes ever, and objects and bytes that waited since the start.
+pub(crate) fn held_for_lists() -> [u64; 5] {
+    std::array::from_fn(|i| HELD_FOR_LISTS[i].load(Ordering::Relaxed))
+}
 
 /// Drops `object` once every list that may name it has run: every list
 /// live now ([`RETIRED_LISTS`]), then every submission running then; with
 /// none running, once the next one has (`CLANCY_RETIRE_HOLD=1`). By default,
 /// once the submissions running now have finished, at once if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
-    if crate::perf_flags::retire_hold() {
+    retire_as(Retiring::Other, 0, object);
+}
+
+/// [`retire`] for an object of `kind`, counted at `bytes` while it waits for
+/// live lists: one of the kinds of the hold of heaps
+/// ([`crate::perf_flags::retire_hold_heaps`], on AMD cards by default) waits
+/// for every list live now, as every kind does with `CLANCY_RETIRE_HOLD=1`.
+pub(crate) fn retire_as<T: 'static>(kind: Retiring, bytes: u64, object: T) {
+    let heaps = kind.held_by_heaps_hold() && crate::perf_flags::retire_hold_heaps();
+    if waits_for_lists(kind, crate::perf_flags::retire_hold(), heaps) {
         let (stamp, oldest) = crate::descriptor::stage::list_watermark();
         if oldest <= stamp {
             RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+            HELD_FOR_LISTS[HELD_N].fetch_add(1, Ordering::Relaxed);
+            HELD_FOR_LISTS[HELD_TOTAL_N].fetch_add(1, Ordering::Relaxed);
+            if bytes != 0 {
+                HELD_FOR_LISTS[HELD_TOTAL_BYTES].fetch_add(bytes, Ordering::Relaxed);
+                let now = HELD_FOR_LISTS[HELD_BYTES].fetch_add(bytes, Ordering::Relaxed) + bytes;
+                let before = HELD_FOR_LISTS[HELD_PEAK].fetch_max(now, Ordering::Relaxed);
+                if now > HELD_WARN_BYTES && before <= HELD_WARN_BYTES {
+                    tracing::warn!(
+                        held_mb = now >> 20,
+                        objects = HELD_FOR_LISTS[HELD_N].load(Ordering::Relaxed),
+                        "objects let go wait for a list live long ago: card memory held longer \
+                         (CLANCY_RETIRE_HOLD_HEAPS=0 frees them sooner)"
+                    );
+                }
+            }
             RETIRED_LISTS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push_back((stamp, Retired(Box::new(object))));
+                .push_back((stamp, bytes, Retired(Box::new(object))));
             return;
         }
     }
@@ -1370,10 +1464,17 @@ fn bury(finished: u64) {
             // this read carries a stamp at or above a list live then.
             let (_, oldest) = crate::descriptor::stage::list_watermark();
             let at = retire_at().unwrap_or(STARTED.load(Ordering::Acquire) + 1);
-            while lists.front().is_some_and(|(stamp, _)| *stamp < oldest) {
-                if let Some((_, object)) = lists.pop_front() {
+            let (mut n, mut bytes) = (0u64, 0u64);
+            while lists.front().is_some_and(|(stamp, ..)| *stamp < oldest) {
+                if let Some((_, b, object)) = lists.pop_front() {
+                    n += 1;
+                    bytes += b;
                     promoted.push((at, object));
                 }
+            }
+            if n != 0 {
+                HELD_FOR_LISTS[HELD_N].fetch_sub(n, Ordering::Relaxed);
+                HELD_FOR_LISTS[HELD_BYTES].fetch_sub(bytes, Ordering::Relaxed);
             }
             // (A list that stays live holds back everything let go after
             // it: said once.)
@@ -1382,7 +1483,7 @@ fn bury(finished: u64) {
                 ONCE.call_once(|| {
                     tracing::warn!(
                         waiting = lists.len(),
-                        "retired objects wait for a list made live long ago (unset CLANCY_RETIRE_HOLD frees them sooner)"
+                        "retired objects wait for a list made live long ago (unset CLANCY_RETIRE_HOLD, or CLANCY_RETIRE_HOLD_HEAPS=0, frees them sooner)"
                     )
                 });
             }
@@ -1598,6 +1699,9 @@ pub(crate) fn log_removal_context() {
         return;
     }
     tracing::error!("device removal: {}", removal_context());
+    // The pipelines being created now are noted for the next runs (a driver that removes the device
+    // as it compiles one: Intel Arc B580, #1151 and #1154).
+    crate::pipeline::removed_while_making();
     crate::tdr::note_removal();
     let line = match LINE.try_lock() {
         Ok(line) => line,
@@ -2162,6 +2266,57 @@ pub(crate) fn frame_thread() {
     }
 }
 
+/// Calls of [`removed_reason`] begun (0) and ended (1): one that stays
+/// begun is a thread held inside the query (`crate::stall`'s card watch).
+static REMOVAL_QUERIES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Set once [`removed_reason`] has answered that the device is removed.
+static REMOVAL_SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The device's removal reason, counted ([`removal_queries`], [`removal_seen`]).
+///
+/// The query can hold its caller while the host takes the device away: in three
+/// runs a card wait ended 12.6 to 14.6 s into a stall, the relay then stood inside
+/// this query (its landing's check) with the title waiting behind it, and one of
+/// them was told "device removed" 17 s later; the other two were ended by the
+/// title's watchdog first. A call that stays begun is seen as a removal under
+/// way, during which the watchdog is fed (`crate::stall`).
+pub(crate) fn removed_reason(device: &ID3D12Device) -> windows::core::Result<()> {
+    REMOVAL_QUERIES[0].fetch_add(1, Ordering::Relaxed);
+    // SAFETY: a plain query.
+    let reason = unsafe { device.GetDeviceRemovedReason() };
+    REMOVAL_QUERIES[1].fetch_add(1, Ordering::Relaxed);
+    if reason.is_err() {
+        REMOVAL_SEEN.store(true, Ordering::Relaxed);
+    }
+    reason
+}
+
+/// Calls of [`removed_reason`] begun and ended so far.
+pub(crate) fn removal_queries() -> (u64, u64) {
+    // Ended first: a call that begins and ends between the two loads is then
+    // counted as begun and not yet ended, never as ended without having begun.
+    let ended = REMOVAL_QUERIES[1].load(Ordering::Relaxed);
+    (REMOVAL_QUERIES[0].load(Ordering::Relaxed), ended)
+}
+
+/// Whether [`removed_reason`] has answered that the device is removed.
+pub(crate) fn removal_seen() -> bool {
+    REMOVAL_SEEN.load(Ordering::Relaxed)
+}
+
+/// The graphics queue's fence: what the card has finished (`u64::MAX` once the
+/// device is removed) and the last value signalled on the queue. No call that
+/// waits: a fence's value is read, not the device's state.
+pub(crate) fn graphics_fence_look() -> Option<(u64, u64)> {
+    let host = host_if_initialized()?;
+    let g = crate::queues::GRAPHICS;
+    let sent = host.signalled[g].load(Ordering::Acquire);
+    // SAFETY: a plain query of a fence of ours.
+    let done = unsafe { host.fences[g].GetCompletedValue() };
+    Some((done, sent))
+}
+
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`CLANCY_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
@@ -2169,10 +2324,12 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     let mut text = what.to_string();
     let mut removed = false;
     if let Some(host) = host() {
-        // SAFETY: a plain query.
-        if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
+        if let Err(e) = removed_reason(&host.device) {
             removed = true;
             text.push_str(&format!("; device removed: {e}"));
+            if let Some(kind) = removal_kind(e.code()) {
+                text.push_str(&format!(" [{kind}]"));
+            }
             // A copy/upload/view thread can discover the removal before a
             // submitting thread does. Collect DRED here too, or that first
             // failure loses the fault address and command-list breadcrumbs.
@@ -2228,6 +2385,32 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         Some(report) => report(&text),
         None => std::process::abort(),
     }
+}
+
+/// The removal reason by name, with what it means, for the failure text.
+/// Windows' own text for DEVICE_RESET says another application sent invalid
+/// commands, which reads as if something else on the PC were to blame (#1216);
+/// the name lets the reports be grouped by reason.
+fn removal_kind(code: windows::core::HRESULT) -> Option<&'static str> {
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+    };
+    Some(match code {
+        c if c == DXGI_ERROR_DEVICE_HUNG => "DEVICE_HUNG: the card stopped on a command or faulted and was reset",
+        c if c == DXGI_ERROR_DEVICE_RESET => "DEVICE_RESET: the driver or Windows reset the card after a bad command",
+        c if c == DXGI_ERROR_DRIVER_INTERNAL_ERROR => "DRIVER_INTERNAL_ERROR: the card's driver failed",
+        c if c == DXGI_ERROR_DEVICE_REMOVED => "DEVICE_REMOVED: the card was taken away (driver update, restart or unplugged)",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn removal_kinds_are_named() {
+    use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_RESET};
+    assert!(removal_kind(DXGI_ERROR_DEVICE_HUNG).is_some_and(|k| k.starts_with("DEVICE_HUNG:")));
+    assert!(removal_kind(DXGI_ERROR_DEVICE_RESET).is_some_and(|k| k.starts_with("DEVICE_RESET:")));
+    assert!(removal_kind(windows::Win32::Foundation::E_FAIL).is_none());
 }
 
 /// Whether the failure text already includes a DRED report from a submission path.
@@ -2289,8 +2472,8 @@ pub(crate) fn creation_lost(e: &windows::core::Error, what: &str) -> bool {
     if lost() {
         return true;
     }
-    // SAFETY: a plain query of the live device.
-    let removed = || host_if_initialized().map_or(Ok(()), |host| unsafe { host.device.GetDeviceRemovedReason() });
+    note_out_of_memory(e, what);
+    let removed = || host_if_initialized().map_or(Ok(()), |host| removed_reason(&host.device));
     if !loss_of(e, removed) {
         return false;
     }
@@ -2300,14 +2483,78 @@ pub(crate) fn creation_lost(e: &windows::core::Error, what: &str) -> bool {
         // with nothing made. Everything gated on `lost()` makes nothing more meanwhile.
         // Should no thread be had, the report is made here: with `LOST` set and no report,
         // nothing would ever end the run.
-        let text = format!("host GPU failure: {what} on a removed device: {e}");
-        let inline = text.clone();
-        if std::thread::Builder::new().name("clancy-device-lost".into()).spawn(move || fail(format_args!("{text}"))).is_err()
-        {
-            fail(format_args!("{inline}"));
+        let found = format!("{what}: {e}");
+        let inline = found.clone();
+        let report = |found: &str| -> ! { fail(format_args!("{}", removed_by_creation(flights_in_line(), found))) };
+        if std::thread::Builder::new().name("clancy-device-lost".into()).spawn(move || report(&found)).is_err() {
+            report(&inline);
         }
     }
     true
+}
+
+/// Says once per run, at the first creation refused with `E_OUTOFMEMORY`,
+/// what `what` was and how much of the card's own memory and of the PC's
+/// memory shared with it the system counted for this process right then.
+/// A burst of such refusals for objects of 256 bytes, with the card at 9.8 of
+/// 15.2 GB and 98 GB of commit left, came 5 s before a DEVICE_RESET (#1216):
+/// the numbers at the first refusal tell a real shortage from a driver that
+/// refuses with room left.
+pub(crate) fn note_out_of_memory(e: &windows::core::Error, what: &str) {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if e.code() != windows::Win32::Foundation::E_OUTOFMEMORY || SAID.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    match host_if_initialized().and_then(Host::video_memory_groups) {
+        Some([own, shared]) => tracing::error!(
+            "first creation refused for want of memory: {what}; the card's own memory: in use {} of a {} MB budget; \
+             the PC's memory shared with the card: in use {} of a {} MB budget",
+            own[1] >> 20,
+            own[0] >> 20,
+            shared[1] >> 20,
+            shared[0] >> 20
+        ),
+        None => tracing::error!("first creation refused for want of memory: {what}; the system gave no memory counts"),
+    }
+}
+
+/// The flights in [`LINE`] and their lists, if the line is free: a
+/// creation that finds the device removed may be made by the thread that
+/// holds it.
+fn flights_in_line() -> Option<(usize, usize)> {
+    let line = match LINE.try_lock() {
+        Ok(line) => line,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    let flights = flights_of(&line);
+    Some((flights.len(), flights.iter().map(|f| f.order.len()).sum()))
+}
+
+/// The headline of a removal a creation found (`found`: what was being made
+/// and its error): worded as a submission's, so reports of either start
+/// alike, with the creation after it.
+fn removed_by_creation(flights: Option<(usize, usize)>, found: &str) -> String {
+    match flights {
+        Some((flights, lists)) => {
+            format!("host GPU device removed after {flights} submissions sent ahead of {lists} lists; found by {found}")
+        }
+        None => format!("host GPU device removed after submissions not counted (the line was busy); found by {found}"),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_removal_found_by_a_creation_is_worded_as_a_submissions() {
+    let text = removed_by_creation(Some((2, 14)), "a placed buffer's creation: 0x887A0005");
+    assert_eq!(
+        text,
+        "host GPU device removed after 2 submissions sent ahead of 14 lists; found by a placed buffer's creation: 0x887A0005"
+    );
+    assert!(text.starts_with("host GPU device removed after "));
+    let busy = removed_by_creation(None, "an upload buffer's creation: 0x887A0006");
+    assert!(busy.starts_with("host GPU device removed after "), "{busy}");
+    assert!(busy.ends_with("found by an upload buffer's creation: 0x887A0006"), "{busy}");
 }
 
 #[cfg(test)]
@@ -2532,6 +2779,15 @@ fn memory_is_unified(device: &ID3D12Device) -> Option<bool> {
 /// (`D3D12_OPTIONS7.MeshShaderTier` and `D3D12_FEATURE_SHADER_MODEL`), `None`
 /// if a required query fails.
 pub(crate) fn mesh_shaders_supported(device: &ID3D12Device) -> Option<bool> {
+    if mesh_shader_tier(device)? == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED.0 {
+        return Some(false);
+    }
+    shader_model_6_6(device)
+}
+
+/// The device's mesh shader tier (`D3D12_OPTIONS7.MeshShaderTier`: 0 none, 10 tier 1), `None`
+/// if the query fails.
+pub(crate) fn mesh_shader_tier(device: &ID3D12Device) -> Option<i32> {
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
     // SAFETY: a plain query into a struct of its size.
     unsafe {
@@ -2542,9 +2798,12 @@ pub(crate) fn mesh_shaders_supported(device: &ID3D12Device) -> Option<bool> {
         )
     }
     .ok()?;
-    if options.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED {
-        return Some(false);
-    }
+    Some(options.MeshShaderTier.0)
+}
+
+/// Whether the device and the runtime offer shader model 6.6 (the translated pipelines' dynamic
+/// resources need it), `None` if the query fails.
+pub(crate) fn shader_model_6_6(device: &ID3D12Device) -> Option<bool> {
     let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
         HighestShaderModel: D3D_SHADER_MODEL_6_6,
     };
@@ -2557,6 +2816,172 @@ pub(crate) fn mesh_shaders_supported(device: &ID3D12Device) -> Option<bool> {
         )
     };
     asked.is_ok().then_some(model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0)
+}
+
+/// What the checks behind a card's refusal found, each as the device answered (`None`: the query
+/// failed): for `clancy adapter`, which the launcher's message for a refused card is made from,
+/// and for the refusal a run stops with.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CardCaps {
+    /// `D3D12_OPTIONS3.BarycentricsSupported`.
+    pub barycentrics: Option<bool>,
+    /// `D3D12_OPTIONS7.MeshShaderTier` (0 none, 10 tier 1).
+    pub mesh_tier: Option<i32>,
+    /// Whether shader model 6.6 is offered.
+    pub shader_model_6_6: Option<bool>,
+    /// The highest shader model offered, as "6.x".
+    pub shader_model: Option<String>,
+    /// The graphics driver's version as DXGI gives it ("31.0.101.5186").
+    pub driver: Option<String>,
+}
+
+impl CardCaps {
+    /// What `device` says now.
+    pub(crate) fn of(device: &ID3D12Device) -> CardCaps {
+        CardCaps {
+            barycentrics: barycentrics_supported(device),
+            mesh_tier: mesh_shader_tier(device),
+            shader_model_6_6: shader_model_6_6(device),
+            shader_model: highest_shader_model(device),
+            driver: driver_text_of(device),
+        }
+    }
+
+    /// Whether the card has mesh shaders at shader model 6.6, as [`mesh_shaders_supported`]
+    /// answers it: no tier is no; with a tier, the shader model decides.
+    fn mesh_shaders(&self) -> Option<bool> {
+        match self.mesh_tier {
+            Some(tier) if tier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED.0 => Some(false),
+            Some(_) => self.shader_model_6_6,
+            None => None,
+        }
+    }
+
+    /// Whether the card draws what the game needs: `None` where a query failed and no other said
+    /// no (the run goes on then).
+    pub fn draws(&self) -> Option<bool> {
+        match (self.barycentrics, self.mesh_shaders()) {
+            (Some(b), Some(m)) => Some(b && m),
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            _ => None,
+        }
+    }
+
+    /// The checks that said no, by their names in `clancy adapter`'s line: `barycentrics`,
+    /// `mesh_tier` (no mesh shaders) and `shader_model` (below 6.6, with mesh shaders there).
+    pub fn missing(&self) -> Vec<&'static str> {
+        let mut missing = Vec::new();
+        if self.barycentrics == Some(false) {
+            missing.push("barycentrics");
+        }
+        if self.mesh_tier == Some(D3D12_MESH_SHADER_TIER_NOT_SUPPORTED.0) {
+            missing.push("mesh_tier");
+        } else if self.mesh_tier.is_some() && self.shader_model_6_6 == Some(false) {
+            missing.push("shader_model");
+        }
+        missing
+    }
+
+    /// The answers in words, for the line of a refusal.
+    pub fn said(&self) -> String {
+        let yes_no = |answer: Option<bool>| cap_word(answer);
+        let tier = match self.mesh_tier {
+            Some(tier) if tier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED.0 => "none".to_owned(),
+            Some(tier) => (tier / 10).to_string(),
+            None => "unknown".to_owned(),
+        };
+        format!(
+            "SV_Barycentrics {}, mesh shader tier {tier}, shader model {} (6.6 needed: {}), driver {}",
+            yes_no(self.barycentrics),
+            self.shader_model.as_deref().unwrap_or("unknown"),
+            yes_no(self.shader_model_6_6),
+            self.driver.as_deref().unwrap_or("not given by the system"),
+        )
+    }
+}
+
+/// The version of a driver as DXGI's `CheckInterfaceSupport` gives it, four parts.
+fn driver_version_text(v: u64) -> String {
+    let part = |shift: u32| (v >> shift) & 0xffff;
+    format!("{}.{}.{}.{}", part(48), part(32), part(16), part(0))
+}
+
+/// The version of the user-mode driver of `device`'s adapter, `None` if DXGI does not tell it.
+fn driver_text_of(device: &ID3D12Device) -> Option<String> {
+    // SAFETY: plain factory and adapter queries.
+    let version = unsafe {
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .ok()?
+            .EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid())
+            .ok()?
+            .CheckInterfaceSupport(&IDXGIDevice::IID)
+            .ok()?
+    };
+    Some(driver_version_text(version as u64))
+}
+
+/// Asks the device for one `D3D12_FEATURE_DATA_*` struct; `None` if the
+/// query fails.
+fn feature_data<T: Default>(device: &ID3D12Device, feature: D3D12_FEATURE) -> Option<T> {
+    let mut data = T::default();
+    // SAFETY: a plain query into a struct of its size, `T` being the struct
+    // the caller names for `feature`.
+    unsafe { device.CheckFeatureSupport(feature, (&raw mut data).cast(), size_of::<T>() as u32) }
+        .ok()
+        .map(|()| data)
+}
+
+/// The highest shader model the device and runtime report, as "6.x"; `None`
+/// if no query is answered. An older runtime refuses a model it does not
+/// know, so the ask steps down from the newest one this build names.
+fn highest_shader_model(device: &ID3D12Device) -> Option<String> {
+    (D3D_SHADER_MODEL_6_0.0..=D3D_SHADER_MODEL_6_9.0).rev().find_map(|asked| {
+        let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
+            HighestShaderModel: D3D_SHADER_MODEL(asked),
+        };
+        // SAFETY: a plain query into a struct of its size.
+        unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_SHADER_MODEL,
+                (&raw mut model).cast(),
+                size_of_val(&model) as u32,
+            )
+        }
+        .ok()
+        .map(|()| format!("{}.{}", model.HighestShaderModel.0 >> 4, model.HighestShaderModel.0 & 0xf))
+    })
+}
+
+/// "yes", "no" or "unknown" (the query failed) for one capability.
+fn cap_word(answer: Option<bool>) -> &'static str {
+    match answer {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    }
+}
+
+/// One start-up line with what the device reports of the capabilities a
+/// crash or a wrong picture may turn on: wave lanes, 64-bit integers and
+/// doubles in shaders, 64-bit atomics, the binding tier and the shader model.
+/// Log only: nothing is decided from it.
+fn log_host_capabilities(device: &ID3D12Device) {
+    let options = feature_data::<D3D12_FEATURE_DATA_D3D12_OPTIONS>(device, D3D12_FEATURE_D3D12_OPTIONS);
+    let options1 = feature_data::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>(device, D3D12_FEATURE_D3D12_OPTIONS1);
+    let options9 = feature_data::<D3D12_FEATURE_DATA_D3D12_OPTIONS9>(device, D3D12_FEATURE_D3D12_OPTIONS9);
+    let options11 = feature_data::<D3D12_FEATURE_DATA_D3D12_OPTIONS11>(device, D3D12_FEATURE_D3D12_OPTIONS11);
+    let unknown = || "unknown".to_owned();
+    tracing::info!(
+        wave_lanes_min = options1.as_ref().map_or_else(unknown, |o| o.WaveLaneCountMin.to_string()),
+        wave_lanes_max = options1.as_ref().map_or_else(unknown, |o| o.WaveLaneCountMax.to_string()),
+        int64_shader_ops = cap_word(options1.as_ref().map(|o| o.Int64ShaderOps.as_bool())),
+        double_shader_ops = cap_word(options.as_ref().map(|o| o.DoublePrecisionFloatShaderOps.as_bool())),
+        atomic64_typed = cap_word(options9.as_ref().map(|o| o.AtomicInt64OnTypedResourceSupported.as_bool())),
+        atomic64_heap = cap_word(options11.as_ref().map(|o| o.AtomicInt64OnDescriptorHeapResourceSupported.as_bool())),
+        binding_tier = options.as_ref().map_or_else(unknown, |o| o.ResourceBindingTier.0.to_string()),
+        shader_model = highest_shader_model(device).unwrap_or_else(unknown),
+        "host device: capabilities"
+    );
 }
 
 /// What a host device's non-optional D3D12 shader capabilities
@@ -2647,10 +3072,10 @@ fn require_shader_caps(device: &ID3D12Device) -> Result<(), String> {
         RequiredShaderCaps::Refused {
             missing_barycentrics,
             missing_mesh_shaders,
-        } => Err(shader_caps_refusal(
-            missing_barycentrics,
-            missing_mesh_shaders,
-            on_wine(),
+        } => Err(format!(
+            "{} What the card said: {}.",
+            shader_caps_refusal(missing_barycentrics, missing_mesh_shaders, on_wine()),
+            CardCaps::of(device).said()
         )),
     }
 }
@@ -2667,6 +3092,7 @@ fn refuse_unsupported_gpu(refusal: &str) {
         return;
     }
     say_before_stopping(refusal);
+    clancy_core::logging::close();
     std::process::exit(EXIT_UNSUPPORTED_GPU);
 }
 
@@ -2761,6 +3187,57 @@ fn required_shader_caps_covers_all_probe_combinations() {
             mesh_shaders_unknown: true,
         }
     );
+}
+
+#[cfg(test)]
+#[test]
+fn a_refused_card_says_which_check_failed_and_its_driver() {
+    let caps = |b, tier, sm66, sm: &str| CardCaps {
+        barycentrics: b,
+        mesh_tier: tier,
+        shader_model_6_6: sm66,
+        shader_model: Some(sm.to_owned()),
+        driver: Some("31.0.101.5186".to_owned()),
+    };
+    let all = caps(Some(true), Some(10), Some(true), "6.7");
+    assert_eq!((all.draws(), all.missing()), (Some(true), Vec::<&str>::new()));
+    // Mesh shaders there, the shader model below 6.6 (an old driver's): that one is named.
+    let old = caps(Some(true), Some(10), Some(false), "6.5");
+    assert_eq!((old.draws(), old.missing()), (Some(false), vec!["shader_model"]));
+    assert!(old.said().contains("shader model 6.5 (6.6 needed: no)"), "{}", old.said());
+    assert!(old.said().contains("mesh shader tier 1") && old.said().contains("driver 31.0.101.5186"), "{}", old.said());
+    // No mesh shaders: the shader model is not blamed on top of it.
+    let none = caps(Some(true), Some(0), Some(false), "6.5");
+    assert_eq!((none.draws(), none.missing()), (Some(false), vec!["mesh_tier"]));
+    assert!(none.said().contains("mesh shader tier none"), "{}", none.said());
+    // No barycentrics, alone and with the others.
+    assert_eq!(caps(Some(false), Some(10), Some(true), "6.6").missing(), vec!["barycentrics"]);
+    assert_eq!(caps(Some(false), Some(0), Some(true), "6.6").missing(), vec!["barycentrics", "mesh_tier"]);
+    // A query that failed is no refusal, here as in the run.
+    let unknown = CardCaps { barycentrics: None, ..all.clone() };
+    assert_eq!((unknown.draws(), unknown.missing()), (None, Vec::<&str>::new()));
+    assert!(CardCaps::default().said().contains("driver not given by the system"));
+    // The verdict is the run's (`required_shader_caps`), whatever the answers.
+    for b in [None, Some(true), Some(false)] {
+        for tier in [None, Some(0), Some(10)] {
+            for sm in [None, Some(true), Some(false)] {
+                let c = caps(b, tier, sm, "6.6");
+                let verdict = match required_shader_caps(c.barycentrics, c.mesh_shaders()) {
+                    RequiredShaderCaps::Supported => Some(true),
+                    RequiredShaderCaps::Unknown { .. } => None,
+                    RequiredShaderCaps::Refused { .. } => Some(false),
+                };
+                assert_eq!(c.draws(), verdict, "{c:?}");
+                assert_eq!(c.draws() == Some(false), !c.missing().is_empty(), "{c:?}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_driver_version_is_its_four_parts() {
+    assert_eq!(driver_version_text(0x0020_0000_000f_23b8), "32.0.15.9144");
 }
 
 #[cfg(test)]
@@ -3241,6 +3718,7 @@ fn create() -> windows::core::Result<Host> {
             );
             clancy_shader::emit::set_host_max_wave(effective_wave);
         }
+        log_host_capabilities(&device);
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -3283,7 +3761,7 @@ fn create() -> windows::core::Result<Host> {
             .ok();
         let is_amd = adapter
             .as_ref()
-            .and_then(|a| a.GetDesc1().ok())
+            .and_then(|a| crate::realcard::desc1(a).ok())
             .is_some_and(|d| d.VendorId == 0x1002);
         clancy_shader::emit::set_host_amd(is_amd);
         if is_amd {
@@ -3308,7 +3786,7 @@ fn create() -> windows::core::Result<Host> {
         }
         let nvidia = adapter
             .as_ref()
-            .and_then(|a| a.GetDesc1().ok())
+            .and_then(|a| crate::realcard::desc1(a).ok())
             .is_some_and(|d| d.VendorId == 0x10de);
         clancy_shader::emit::set_host_nvidia(nvidia);
         if nvidia && clancy_shader::emit::host_float_bits() != 0 {
@@ -3322,7 +3800,7 @@ fn create() -> windows::core::Result<Host> {
         }
         // AMD (VendorId 0x1002): the AMD-only translation workarounds (BVH builder
         // atomic UAV fences, `clancy_shader::emit::bvh_fences_enabled`); NVIDIA unaffected.
-        let ids = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| (d.VendorId, d.DeviceId));
+        let ids = adapter.as_ref().and_then(|a| crate::realcard::desc1(a).ok()).map(|d| (d.VendorId, d.DeviceId));
         let is_amd = ids.is_some_and(|(vendor, _)| vendor == 0x1002);
         clancy_shader::emit::set_host_amd(is_amd);
         // The RX 6000 workarounds (AMD RDNA 2 under Windows): by the card's generation, its PCI
@@ -3331,6 +3809,7 @@ fn create() -> windows::core::Result<Host> {
         // `crate::byteviews`). An RX 9000 card with an old driver lacks them too (#80).
         let generation = ids.filter(|_| is_amd).and_then(|(_, device)| crate::amdgen::generation(device));
         crate::amdgen::set_host(generation);
+        crate::arc::set_host(ids, native, &device);
         let byte_offset_views = {
             let mut options = [0i32; 4];
             device
@@ -3431,8 +3910,7 @@ fn create() -> windows::core::Result<Host> {
 fn card_line(name: &str, vendor: u32, device: u32, driver: Option<u64>, own_mb: u64, budget_mb: Option<u64>) -> String {
     let driver = match driver {
         Some(v) => {
-            let part = |shift: u32| (v >> shift) & 0xffff;
-            let mut text = format!("driver {}.{}.{}.{}", part(48), part(32), part(16), part(0));
+            let mut text = format!("driver {}", driver_version_text(v));
             if vendor == 0x10de {
                 let public = Host::nvidia_driver_version_from_umd(v);
                 text.push_str(&format!(" (NVIDIA {}.{:02})", public / 100, public % 100));
@@ -3455,7 +3933,7 @@ fn card_line(name: &str, vendor: u32, device: u32, driver: Option<u64>, own_mb: 
 fn say_card(adapter: Option<&IDXGIAdapter3>) {
     // SAFETY: plain queries of a live adapter that fill our structures.
     let line = adapter.and_then(|adapter| unsafe {
-        let desc = adapter.GetDesc1().ok()?;
+        let desc = crate::realcard::desc1(adapter).ok()?;
         let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
         let name = String::from_utf16_lossy(&desc.Description[..end]);
         let driver = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64);
@@ -3518,9 +3996,11 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
 /// layer can use. Last, whether the card draws what the game's translated pipelines need
 /// (`SV_Barycentrics` and mesh shaders at shader model 6.6; `None` if a query failed): a card
 /// without them (GeForce GTX 10 and older, Radeon RX 5000 and older) cannot run the game. And
-/// whether the layer uses opacity micromaps on it by itself ([`crate::rt_hw::omm_on`]).
+/// whether the layer uses opacity micromaps on it by itself ([`crate::rt_hw::omm_on`]). The
+/// answers of those checks come whole ([`CardCaps`]: which said no, the shader model, the
+/// driver), for the launcher to say what a refused card lacks.
 #[allow(clippy::type_complexity)]
-pub fn host_adapter() -> Option<(String, u64, u32, bool, Option<bool>, bool, Option<bool>, bool)> {
+pub fn host_adapter() -> Option<(String, u64, u32, bool, Option<bool>, bool, CardCaps, bool)> {
     // SAFETY: device creation and plain queries; the device is dropped here.
     let (device, desc) = unsafe { select_host_adapter() }.ok()?;
     let desc = match desc {
@@ -3528,14 +4008,13 @@ pub fn host_adapter() -> Option<(String, u64, u32, bool, Option<bool>, bool, Opt
         None => {
             // The default adapter's description, by its LUID.
             // SAFETY: plain queries.
-            unsafe {
+            let adapter = unsafe {
                 CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
                     .ok()?
                     .EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid())
                     .ok()?
-                    .GetDesc1()
-                    .ok()?
-            }
+            };
+            crate::realcard::desc1(&adapter).ok()?
         }
     };
     let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
@@ -3553,13 +4032,9 @@ pub fn host_adapter() -> Option<(String, u64, u32, bool, Option<bool>, bool, Opt
     // that cannot have one is small without asking Vulkan.
     let lacks = crate::bar::card_lacks_bar(desc.VendorId, desc.DeviceId);
     let bar = if lacks { Some(false) } else { crate::bar::large_bar(desc.VendorId, desc.DeviceId) };
-    let draws = match (barycentrics_supported(&device), mesh_shaders_supported(&device)) {
-        (Some(b), Some(m)) => Some(b && m),
-        (Some(false), _) | (_, Some(false)) => Some(false),
-        _ => None,
-    };
+    let caps = CardCaps::of(&device);
     let omm = crate::rt_hw::omm_on(&device, desc.VendorId, desc.DeviceId);
-    Some((String::from_utf16_lossy(&desc.Description[..end]), desc.DedicatedVideoMemory as u64, desc.VendorId, maps, bar, lacks, draws, omm))
+    Some((String::from_utf16_lossy(&desc.Description[..end]), desc.DedicatedVideoMemory as u64, desc.VendorId, maps, bar, lacks, caps, omm))
 }
 
 /// [`create_host_device`]'s choice: the device and, where the enumeration
@@ -3572,7 +4047,7 @@ unsafe fn select_host_adapter() -> windows::core::Result<(ID3D12Device, Option<D
             factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
         } {
             idx += 1;
-            let desc = unsafe { adapter.GetDesc1() }.ok();
+            let desc = crate::realcard::desc1(&adapter).ok();
             if let Some(ref d) = desc
                 && (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0
             {
@@ -3736,6 +4211,18 @@ pub(crate) struct HostList {
     /// signature, pipeline, target, viewport, scissor and topology
     /// ([`HostList::pass_state_left`]).
     pass_state: std::sync::atomic::AtomicBool,
+    /// A mesh pipeline is bound on this list and the rest pipeline is due
+    /// before anything else is recorded (`crate::arc`, `CLANCY_MESH_REST`).
+    mesh_bound: std::sync::atomic::AtomicBool,
+    /// How many times the rest pipeline took a mesh pipeline's place here.
+    mesh_rests: std::sync::atomic::AtomicU64,
+    /// With `pass_state`: the pass kept the list's descriptor heaps
+    /// (`CLANCY_PLANE_MAIN_HEAP`).
+    pass_heaps_kept: std::sync::atomic::AtomicBool,
+    /// The ring of the view heap the title's draws last bound on the list
+    /// ([`HostList::note_views_bound`]); `None` once anything else may have
+    /// been bound.
+    views_bound: Mutex<Option<std::sync::Arc<PlaneRing>>>,
     /// How often the last use of a texture the list names changed
     /// ([`HostList::uses_key`]), and how often to one that writes it
     /// ([`HostList::texture_writes`]).
@@ -3986,8 +4473,154 @@ float plane(float4 p : SV_Position) : SV_Depth {
 /// Views of twins the pass reads, in a heap of ours used as a ring.
 /// shortcut: a view must last until its list has run; with a pass for
 /// each command that writes a twin of a depth plane (a handful a frame)
-/// the ring is far from coming round.
-const PLANE_VIEWS: u32 = 256;
+/// the ring is far from coming round. With `CLANCY_PLANE_MAIN_HEAP` each
+/// host view heap also has a ring of this many slots ([`PlaneRing`]).
+pub(crate) const PLANE_VIEWS: u32 = 256;
+
+/// `CLANCY_PLANE_MAIN_HEAP` (off; `1` turns it on): the pass that draws a
+/// depth plane's twin into the plane makes its views in a ring of the view
+/// heap the list has bound ([`PlaneRing`]), when it has one with room, and
+/// leaves the list's heaps as they were, instead of binding a heap of its
+/// own, after which the next draw or dispatch bound the title's heaps
+/// again. The same draws read the same views either way. Read once.
+pub(crate) fn plane_main_heap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = clancy_core::switch::on("CLANCY_PLANE_MAIN_HEAP");
+        if on {
+            tracing::info!("depth planes: the pass's views in the bound view heap (CLANCY_PLANE_MAIN_HEAP)");
+        }
+        on
+    })
+}
+
+/// [`PLANE_VIEWS`] slots of a host view heap, past those handed out to
+/// lists (`crate::descriptor::host`), where the pass that draws a depth
+/// plane's twin into the plane makes its views while that heap is bound
+/// ([`HostList::twin_out`]). A slot is taken for a pass ([`PlaneLease`])
+/// and comes back when the list that recorded the pass is reset, after it
+/// has run; a pass that finds too few free slots uses its own heap.
+pub(crate) struct PlaneRing {
+    cpu: usize,
+    gpu: u64,
+    step: u32,
+    slots: Mutex<PlaneSlots>,
+}
+
+/// Which slots of a [`PlaneRing`] are taken, and where the search for free
+/// ones starts.
+struct PlaneSlots {
+    taken: [bool; PLANE_VIEWS as usize],
+    next: usize,
+}
+
+impl PlaneSlots {
+    /// `needed` free slots, from `next` on round the ring, taken; `None`
+    /// (and none taken) if there are fewer free.
+    fn take(&mut self, needed: usize) -> Option<Vec<u16>> {
+        let ring = self.taken.len();
+        if needed == 0 || needed > ring {
+            return None;
+        }
+        let free: Vec<u16> = (0..ring)
+            .map(|k| (self.next + k) % ring)
+            .filter(|&at| !self.taken[at])
+            .take(needed)
+            .map(|at| at as u16)
+            .collect();
+        if free.len() < needed {
+            return None;
+        }
+        for &at in &free {
+            self.taken[usize::from(at)] = true;
+        }
+        self.next = (usize::from(free[needed - 1]) + 1) % ring;
+        Some(free)
+    }
+
+    fn give_back(&mut self, slots: &[u16]) {
+        for &at in slots {
+            self.taken[usize::from(at)] = false;
+        }
+    }
+}
+
+impl PlaneRing {
+    /// The ring whose first slot has the handles `cpu` and `gpu`, slots
+    /// `step` bytes apart.
+    pub(crate) fn new(cpu: usize, gpu: u64, step: u32) -> std::sync::Arc<PlaneRing> {
+        std::sync::Arc::new(PlaneRing {
+            cpu,
+            gpu,
+            step,
+            slots: Mutex::new(PlaneSlots { taken: [false; PLANE_VIEWS as usize], next: 0 }),
+        })
+    }
+
+    /// `needed` of its slots, until the lease is dropped.
+    fn take(self: &std::sync::Arc<Self>, needed: usize) -> Option<PlaneLease> {
+        let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner()).take(needed)?;
+        Some(PlaneLease { ring: self.clone(), slots })
+    }
+
+    /// The handles of slot `at`.
+    fn handles(&self, at: u16) -> (usize, u64) {
+        let offset = u32::from(at) * self.step;
+        (self.cpu + offset as usize, self.gpu + u64::from(offset))
+    }
+}
+
+/// Slots of a [`PlaneRing`] one pass made its views in: given back when
+/// dropped, with the list that recorded the pass ([`HostList::hold`]).
+pub(crate) struct PlaneLease {
+    ring: std::sync::Arc<PlaneRing>,
+    slots: Vec<u16>,
+}
+
+impl Drop for PlaneLease {
+    fn drop(&mut self) {
+        self.ring.slots.lock().unwrap_or_else(|e| e.into_inner()).give_back(&self.slots);
+    }
+}
+
+#[cfg(test)]
+mod plane_ring_tests {
+    use super::*;
+
+    /// Slots are taken round the ring, never one already taken, all or none,
+    /// and a lease gives its slots back when dropped.
+    #[test]
+    fn slots_taken_round_the_ring_and_given_back() {
+        let ring = PlaneRing::new(1000, 5000, 32);
+        assert_eq!(ring.handles(3), (1000 + 96, 5000 + 96));
+        let a = ring.take(200).expect("room for 200");
+        assert_eq!(a.slots.first(), Some(&0));
+        assert_eq!(a.slots.last(), Some(&199));
+        assert!(ring.take(57).is_none(), "56 left, none taken");
+        let b = ring.take(56).expect("the last 56");
+        assert_eq!(b.slots.first(), Some(&200));
+        assert!(ring.take(1).is_none());
+        drop(a);
+        let c = ring.take(10).expect("given back");
+        assert_eq!(c.slots, (0..10).collect::<Vec<u16>>());
+        assert!(ring.take(0).is_none());
+        assert!(ring.take(PLANE_VIEWS as usize + 1).is_none());
+        drop((b, c));
+        assert!(ring.take(PLANE_VIEWS as usize).is_some());
+    }
+}
+
+/// What the pass that draws a depth plane's twin into the plane left set on
+/// a list ([`HostList::pass_state_left`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PassLeft {
+    /// No such pass since the title's state was last set.
+    Nothing,
+    /// Its own state, its own descriptor heap among it.
+    OwnHeap,
+    /// Its own state, the list's descriptor heaps kept.
+    HeapsKept,
+}
 
 /// What the pass draws with: the heap of its views of twins, and per kind
 /// of twin (16-bit steps or floats) and depth format the root signature
@@ -4192,14 +4825,18 @@ impl PlanePass {
 /// heap, graphics root signature, pipeline, depth target, viewport,
 /// scissor and topology and puts none of them back: the list records
 /// nothing of the title's after it, or has the title's state set again
-/// (`HostList::pass_state_left`).
+/// (`HostList::pass_state_left`). With `ring` (the bound view heap's, see
+/// [`PlaneRing`]) and room in it the views go there and the heap is not
+/// set: what it returns, with the slots taken, to be held until the list is
+/// reset. `None`: the pass's own heap was set, or nothing was recorded.
 fn record_plane_pass(
     list: &ID3D12GraphicsCommandList,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
-) {
+    ring: Option<&std::sync::Arc<PlaneRing>>,
+) -> Option<PlaneLease> {
     let (Some(host), Some(pass)) = (host(), plane_pass()) else {
-        return;
+        return None;
     };
     // SAFETY: live resources.
     let (of, twin) = unsafe { (depth.GetDesc(), plane.GetDesc()) };
@@ -4212,29 +4849,31 @@ fn record_plane_pass(
         19 => 20,
         typed => typed,
     });
-    let Some((root, pipeline)) = pass.pipeline(steps, format) else {
-        return;
-    };
+    let (root, pipeline) = pass.pipeline(steps, format)?;
     let slices = u32::from(of.DepthOrArraySize);
     let mips = u32::from(of.MipLevels);
     if slices == 0 || mips == 0 {
-        return;
+        return None;
     }
+    let lease = ring.and_then(|ring| ring.take((slices * mips) as usize));
     // Bind invariant descriptor heap, root signature, PSO and topology once
     // before the (slice, mip) loop instead of re-binding on every subresource.
     // SAFETY: an open list; the pass's heap, root signature and pipeline live
-    // for the process.
+    // for the process; a ring's heap is the one the list has bound.
     unsafe {
-        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        if lease.is_none() {
+            list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        }
         list.SetGraphicsRootSignature(&root);
         list.SetPipelineState(&pipeline);
         list.IASetPrimitiveTopology(
             windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
         );
     }
+    let mut taken = lease.as_ref().map(|lease| lease.slots.iter());
     for slice in 0..slices {
         for mip in 0..mips {
-            let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
+            let in_ring = taken.as_mut().and_then(Iterator::next).zip(lease.as_ref());
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
@@ -4263,12 +4902,15 @@ fn record_plane_pass(
             };
             let target = host.dsv(depth, Some(&target));
             let (width, height) = ((of.Width >> mip).max(1) as u32, (of.Height >> mip).max(1));
-            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE {
-                ptr: pass.cpu + (slot * pass.step) as usize,
+            let (cpu, gpu) = match in_ring {
+                Some((&at, lease)) => lease.ring.handles(at),
+                None => {
+                    let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
+                    (pass.cpu + (slot * pass.step) as usize, pass.gpu + u64::from(slot * pass.step))
+                }
             };
-            let gpu = D3D12_GPU_DESCRIPTOR_HANDLE {
-                ptr: pass.gpu + u64::from(slot * pass.step),
-            };
+            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu };
+            let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu };
             // SAFETY: an open list; a slot of our heap; live resources and
             // objects (the pass's own live as long as the process).
             unsafe {
@@ -4296,6 +4938,7 @@ fn record_plane_pass(
             crate::resource::PLANES[0].fetch_add(1, Ordering::Relaxed);
         }
     }
+    lease
 }
 
 /// Records into `list` the copy of the subresources `sub` (a barrier's
@@ -4402,25 +5045,14 @@ fn record_twin_copy(
 /// without, the program of each of the title's draws and dispatches
 /// ([`HostList::note_program`]), so the report of either names the programs
 /// the card stood in.
+///
+/// Off unless `CLANCY_D3D12_DRED=1`. It was on by default in the 1.9.9 work, and in 1.9.8 for
+/// three days after a run the card ended: a player's RX 6650 XT ran at 18 fps instead of 30 at
+/// every start of those days with it on (not measured apart from the rest), so a removal no
+/// longer turns it on by itself.
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        clancy_core::switch::on("CLANCY_D3D12_DRED")
-            || (DRED_AFTER_CRASH.load(Ordering::Relaxed) && std::env::var_os("CLANCY_D3D12_DRED").is_none())
-    })
-}
-
-/// The launch found the run before ended in a host GPU failure
-/// ([`dred_after_crash`]): device-removed data is on for this run unless
-/// `CLANCY_D3D12_DRED` says otherwise, so that a failure again names the
-/// commands the card stood in.
-static DRED_AFTER_CRASH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Device-removed data for this run, the last one having ended in a host GPU
-/// failure (`clancy run`, before the device is made). `CLANCY_D3D12_DRED=0`
-/// keeps it off.
-pub fn dred_after_crash() {
-    DRED_AFTER_CRASH.store(true, Ordering::Relaxed);
+    *ON.get_or_init(|| clancy_core::switch::on("CLANCY_D3D12_DRED"))
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -4655,6 +5287,21 @@ impl<T> Spare<T> {
         Some(self.kept.remove(at).0)
     }
 
+    /// A kept thing of at least `size` bytes, the smallest such, with its
+    /// size: one kept for a large ask does not go to a small one first.
+    fn take_at_least(&mut self, size: u64) -> Option<(T, u64)> {
+        let at = self
+            .kept
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, s))| *s >= size)
+            .min_by_key(|(_, (_, s))| *s)
+            .map(|(i, _)| i)?;
+        let (thing, kept) = self.kept.remove(at);
+        self.bytes -= kept;
+        Some((thing, kept))
+    }
+
     /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
     /// `most`: then it comes back.
     fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
@@ -4669,6 +5316,55 @@ impl<T> Spare<T> {
 
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+
+/// The size of a list's constants on the card ([`HostList::card_constants_at`]).
+const CARD_CONSTANTS_SIZE: u64 = 1 << 20;
+/// The most bytes of lists' constants on the card kept while no list holds them.
+const CONSTANTS_SPARE_MOST: u64 = 32 << 20;
+/// Lists' constants on the card no list holds. A list kept its own from its first ask to its
+/// end, in the card's memory, however long it stayed unused; it gives it back when it is
+/// cleared ([`HostList::clear`]: every submission of it has run, nothing reads it and it is in
+/// the common state again), and the next list to ask takes one instead of making its own.
+static CONSTANTS_SPARE: Mutex<Spare<ID3D12Resource>> = Mutex::new(Spare::new());
+/// The most bytes of lists' indirect argument buffers kept while no list holds them.
+const INDIRECT_SPARE_MOST: u64 = 64 << 20;
+/// Lists' indirect argument buffers ([`HostList::indirect_scratch`]) no list holds, given back
+/// at a list's clear as [`CONSTANTS_SPARE`]'s are.
+static INDIRECT_SPARE: Mutex<Spare<ID3D12Resource>> = Mutex::new(Spare::new());
+
+/// Keeps `buffer` (`size` bytes) among `spare`'s, or lets it go past `most`, outside the lock.
+fn give_spare(spare: &Mutex<Spare<ID3D12Resource>>, buffer: ID3D12Resource, size: u64, most: u64) {
+    let past = spare.lock().unwrap_or_else(|e| e.into_inner()).give(buffer, size, most);
+    drop(past);
+}
+
+#[cfg(test)]
+mod spare_tests {
+    use super::Spare;
+
+    #[test]
+    fn the_least_kept_thing_large_enough_is_taken() {
+        let mut spare: Spare<u32> = Spare::new();
+        assert!(spare.give(1, 64, 1024).is_none());
+        assert!(spare.give(2, 256, 1024).is_none());
+        assert!(spare.give(3, 128, 1024).is_none());
+        assert_eq!(spare.take_at_least(100), Some((3, 128)));
+        assert_eq!(spare.take_at_least(100), Some((2, 256)));
+        assert_eq!(spare.take_at_least(100), None);
+        assert_eq!(spare.bytes, 64);
+        assert_eq!(spare.take(64), Some(1));
+        assert_eq!(spare.bytes, 0);
+    }
+
+    #[test]
+    fn a_thing_past_the_most_comes_back() {
+        let mut spare: Spare<u32> = Spare::new();
+        assert!(spare.give(1, 10, 10).is_none());
+        assert_eq!(spare.give(2, 1, 10), Some(2));
+        assert_eq!(spare.take(10), Some(1));
+        assert!(spare.give(2, 1, 10).is_none());
+    }
+}
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
@@ -7899,7 +8595,18 @@ fn lander() {
         };
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Land);
         for (at, lists, order) in landed {
-            crate::list::recycle(lists, &order);
+            // A panic here ended this thread, and the game went on with no list given back until
+            // the command memory ran out half a minute later, which the report then named
+            // (#1248). The panic is written to the crash log by the hook already: the run ends
+            // now, after it.
+            let recycled =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::list::recycle(lists, &order)));
+            if recycled.is_err() {
+                fail(format_args!(
+                    "the thread that gives landed command lists back for reuse panicked (the crash log's entry before this \
+                     one says where); with no list reused the command memory would run out, so the run ends here"
+                ));
+            }
             LAND_STATS[1].fetch_max(at.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
     }
@@ -8728,6 +9435,10 @@ impl Host {
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
+                mesh_bound: std::sync::atomic::AtomicBool::new(false),
+                mesh_rests: std::sync::atomic::AtomicU64::new(0),
+                pass_heaps_kept: std::sync::atomic::AtomicBool::new(false),
+                views_bound: Mutex::new(None),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
                 prelude,
@@ -8993,6 +9704,7 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
+                    crate::residency::gate(&self.queues[crate::queues::GRAPHICS]);
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })?;
@@ -9017,6 +9729,24 @@ impl Host {
             retire_release(retired_bytes, retired_up);
         }
         keep_small(number, (lease, list), held);
+    }
+
+    /// Ahead of submission `number`'s lists, under the submission lock: the
+    /// clears of the owned copies' ranges freed since the last
+    /// (`crate::ownedslab::take_clears`), on the copy queue. The ranges are
+    /// placed again once this submission has finished (its queues run
+    /// behind the copies, [`Host::behind_copies`]); until then nothing
+    /// names them. Counted with the buffer objects' copies.
+    fn slab_clears_send(&self, number: u64) {
+        let Some((clears, cleared)) = crate::ownedslab::take_clears() else {
+            return;
+        };
+        let copies: Vec<CopyUp> = clears
+            .into_iter()
+            .map(|(from, to, at, len)| CopyUp { class: CopyClass::Object, to, from, offset: 0, at, len })
+            .collect();
+        self.copy_send(number, &copies);
+        retire((copies, cleared));
     }
 
     fn small_send(&self, number: u64) {
@@ -9071,6 +9801,7 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
+                    crate::residency::gate(&self.queues[crate::queues::GRAPHICS]);
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })?;
@@ -9228,6 +9959,7 @@ impl Host {
                             emit_run(&list, r_idx, &mut local);
                         }
                         list.Close()?;
+                        crate::residency::gate(&self.copy_queue);
                         self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
                     })
@@ -9259,6 +9991,7 @@ impl Host {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     emit_run(&list, r_idx, &mut local);
                     list.Close()?;
+                    crate::residency::gate(&self.copy_queue);
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })
@@ -9524,6 +10257,7 @@ impl Host {
                     crate::cardzones::layer_close(&list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
+                        crate::residency::gate(&self.queues[crate::queues::GRAPHICS]);
                         self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
                     })?;
@@ -9707,6 +10441,7 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
+                    crate::residency::gate(&self.queues[crate::queues::GRAPHICS]);
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })?;
@@ -9800,6 +10535,7 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
+                    crate::residency::gate(&self.queues[crate::queues::GRAPHICS]);
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })?;
@@ -9846,6 +10582,7 @@ impl Host {
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
+                    crate::residency::gate(&self.queues[crate::queues::GRAPHICS]);
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
                 })?;
@@ -10220,6 +10957,7 @@ impl Host {
                     crate::cardzones::layer_close(list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
+                        crate::residency::gate(&self.queues[crate::queues::GRAPHICS]);
                         self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
                     })?;
@@ -10258,6 +10996,7 @@ impl Host {
                     crate::cardzones::layer_close(list);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
+                        crate::residency::gate(&self.queues[crate::queues::GRAPHICS]);
                         self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
                     })?;
@@ -10516,6 +11255,7 @@ impl Host {
                 }
                 list.Close()?;
                 let graphics = &self.queues[crate::queues::GRAPHICS];
+                crate::residency::gate(graphics);
                 graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
                 graphics.Signal(fence, sent)?;
                 self.card_sent(crate::queues::GRAPHICS);
@@ -10665,6 +11405,7 @@ impl Host {
                     self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire),
                     crate::queues::WHY_SEND,
                 );
+                crate::residency::gate(graphics);
                 graphics.ExecuteCommandLists(&lists);
                 graphics.Signal(&fence, sent)?;
                 {
@@ -10900,8 +11641,7 @@ impl Host {
                 })
                 .collect();
             if !flights.is_empty() {
-                // SAFETY: a plain query.
-                if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                if removed_reason(&self.device).is_err() {
                     // A removed device's fences read as reached (vkd3d-proton
                     // with its fault report and breadcrumbs off), so these are
                     // every flight the line held, the ones the card finished
@@ -11103,6 +11843,7 @@ impl Host {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
                     list.Close()?;
+                    crate::residency::gate(&self.queues[crate::queues::GRAPHICS]);
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                     self.card_sent(crate::queues::GRAPHICS);
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
@@ -11308,6 +12049,7 @@ impl Host {
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
+            crate::residency::gate(&self.queues[queue]);
             unsafe { self.queues[queue].ExecuteCommandLists(lists) };
         }
         #[cfg(feature = "diagnostics")]
@@ -11343,6 +12085,7 @@ impl Host {
         for &end in ends {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
+            crate::residency::gate(&self.queues[queue]);
             unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
@@ -11786,6 +12529,7 @@ impl Host {
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // SAFETY: a closed list, our queue and the caller's fence.
         unsafe {
+            crate::residency::gate(&self.queues[crate::queues::GRAPHICS]);
             self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
             self.queues[crate::queues::GRAPHICS].Signal(fence, value)?;
         }
@@ -12246,6 +12990,11 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         crate::bufobj::check::sweep();
+        // The ranges of owned copies freed since (`CLANCY_SLAB_REUSE`):
+        // cleared on the copy queue, placed again once this has finished.
+        if crate::ownedslab::clears_waiting() {
+            self.slab_clears_send(this_submission);
+        }
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
@@ -12484,7 +13233,7 @@ impl Host {
                                     tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
                                 }
                                 WaitSlice::Failed(code) => {
-                                    if host_if_initialized().is_some_and(|h| h.device.GetDeviceRemovedReason().is_err()) {
+                                    if host_if_initialized().is_some_and(|h| removed_reason(&h.device).is_err()) {
                                         fail(format_args!("host GPU device removed while a host submission waited for the card"));
                                     }
                                     fail(format_args!(
@@ -12560,8 +13309,7 @@ impl Host {
                 .collect();
             tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "host submission: slow, over 250 ms");
         }
-        // SAFETY: a plain query.
-        if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+        if removed_reason(&self.device).is_err() {
             // Flights sent ahead were settled before this submission was
             // sent: the card stood in one of these lists.
             for (n, run) in runs.iter().enumerate() {
@@ -12966,6 +13714,7 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        self.leave_mesh();
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -13087,16 +13836,24 @@ impl HostList {
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
+        self.mesh_bound.store(false, Ordering::Relaxed);
+        self.pass_heaps_kept.store(false, Ordering::Relaxed);
+        self.views_unbound();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.rt_read.store(false, Ordering::Relaxed);
         self.rt_write.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
-        if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            // Every submission of the list has run: the buffer is free, and
-            // in the common state again.
-            (c.1, c.2) = (0, false);
+        // Every submission of the list has run: its constants on the card and its indirect
+        // arguments are free, in the common state again, and go to the next list that asks.
+        let constants = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some((buffer, ..)) = constants {
+            give_spare(&CONSTANTS_SPARE, buffer, CARD_CONSTANTS_SIZE, CONSTANTS_SPARE_MOST);
+        }
+        let indirect = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some((buffer, cap)) = indirect {
+            give_spare(&INDIRECT_SPARE, buffer, cap, INDIRECT_SPARE_MOST);
         }
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pix_depth.store(0, Ordering::Relaxed);
@@ -13435,23 +14192,86 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
         let Some(plane) = &twin.plane else { return };
+        self.leave_mesh();
+        let ring = if plane_main_heap() { self.bound_ring() } else { None };
+        let mut lease = None;
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
-            record_plane_pass(&self.list, &depth.texture, &plane.texture);
+            lease = record_plane_pass(&self.list, &depth.texture, &plane.texture, ring.as_ref());
             self.own_use(plane, UNORDERED_ACCESS);
             crate::barriers::record_textures(&self.list, &[back]);
         });
+        let kept = lease.is_some();
+        if let Some(lease) = lease {
+            self.hold(Box::new(lease));
+        } else {
+            self.views_unbound();
+        }
+        self.pass_heaps_kept.store(kept, Ordering::Relaxed);
         self.pass_state.store(true, Ordering::Relaxed);
+    }
+
+    /// A mesh pipeline was just bound on this list (`crate::arc`): with
+    /// `CLANCY_MESH_REST` on, the rest pipeline takes its place before
+    /// anything else is recorded ([`HostList::leave_mesh`]). Nothing on a
+    /// host where it is off.
+    pub(crate) fn mesh_bound(&self) {
+        if crate::arc::mesh_rest() != crate::arc::MeshRest::Off {
+            crate::arc::note_mesh_bind();
+            self.mesh_bound.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Where a mesh pipeline is bound ([`HostList::mesh_bound`]), the rest
+    /// pipeline in its place, before a command other than that pipeline's
+    /// own mesh draws is recorded. One relaxed load where none is bound.
+    pub(crate) fn leave_mesh(&self) {
+        if !self.mesh_bound.load(Ordering::Relaxed) || !self.mesh_bound.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        if crate::arc::record_rest(&self.list) {
+            self.mesh_rests.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// How many times the rest pipeline took a mesh pipeline's place on
+    /// this list: a draw state that sees it change binds its pipeline (and
+    /// with `draw`, root signature and topology) again.
+    pub(crate) fn rests(&self) -> u64 {
+        self.mesh_rests.load(Ordering::Relaxed)
     }
 
     /// Before a draw or dispatch sets anything on the list: whether the
     /// list holds the state of the pass that draws a depth plane's twin
     /// into the plane ([`HostList::twin_out`]), which the caller replaces
-    /// with the title's.
-    pub(crate) fn pass_state_left(&self) -> bool {
-        self.pass_state.load(Ordering::Relaxed) && self.pass_state.swap(false, Ordering::Relaxed)
+    /// with the title's, and whether the pass kept the list's heaps.
+    pub(crate) fn pass_state_left(&self) -> PassLeft {
+        if !(self.pass_state.load(Ordering::Relaxed) && self.pass_state.swap(false, Ordering::Relaxed)) {
+            PassLeft::Nothing
+        } else if self.pass_heaps_kept.swap(false, Ordering::Relaxed) {
+            PassLeft::HeapsKept
+        } else {
+            PassLeft::OwnHeap
+        }
+    }
+
+    /// The title's draws bound view heaps on the list, `ring` the first's
+    /// ring of the depth planes' pass if it has one
+    /// (`CLANCY_PLANE_MAIN_HEAP`).
+    pub(crate) fn note_views_bound(&self, ring: Option<std::sync::Arc<PlaneRing>>) {
+        *self.views_bound.lock().unwrap_or_else(|e| e.into_inner()) = ring;
+    }
+
+    /// Other heaps than the title's may be bound on the list: the depth
+    /// planes' pass binds its own until the title's are bound again.
+    pub(crate) fn views_unbound(&self) {
+        self.note_views_bound(None);
+    }
+
+    fn bound_ring(&self) -> Option<std::sync::Arc<PlaneRing>> {
+        self.views_bound.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// At submission: the list that runs just before this one with the
@@ -13784,7 +14604,7 @@ impl HostList {
         address: u64,
         len: u64,
     ) -> Option<(ID3D12Resource, u64)> {
-        const SIZE: u64 = 1 << 20;
+        const SIZE: u64 = CARD_CONSTANTS_SIZE;
         let host = host()?;
         let offset = shadow.offset_in(address)?;
         if len == 0 || shadow.left(address) < len {
@@ -13793,8 +14613,16 @@ impl HostList {
         let room = len.next_multiple_of(256);
         let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
         if c.is_none() {
-            let buffer = host.uav_buffer(Pool::Bind, SIZE)?;
-            name(&buffer, || "list constants on the card".into());
+            // Another list's, given back at its clear ([`CONSTANTS_SPARE`]), else one made.
+            let kept = CONSTANTS_SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(SIZE);
+            let buffer = match kept {
+                Some(buffer) => buffer,
+                None => {
+                    let buffer = host.uav_buffer(Pool::Bind, SIZE)?;
+                    name(&buffer, || "list constants on the card".into());
+                    buffer
+                }
+            };
             *c = Some((buffer, 0, false));
         }
         let (buffer, used, readable) = c.as_mut()?;
@@ -14294,19 +15122,27 @@ impl HostList {
             .saturating_mul(2)
             .max(needed)
             .next_multiple_of(64 << 10);
-        // A piece of a heap of ours (`crate::heaps`): a clamp writes a place
-        // of it before the execution it is for fetches there.
-        let host = host()?;
-        let buffer = crate::heaps::buffer(
-            &host.device,
-            crate::heaps::Kind::Card,
-            Pool::Bind,
-            alloc,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        )
-        .or_else(|| host.uav_buffer(Pool::Bind, alloc))?;
-        name(&buffer, || format!("indirect arguments {alloc:#x}"));
+        // Another list's large enough, given back at its clear ([`INDIRECT_SPARE`]), else one
+        // made: a piece of a heap of ours (`crate::heaps`), where a clamp writes a place before
+        // the execution it is for fetches there.
+        let kept = INDIRECT_SPARE.lock().unwrap_or_else(|e| e.into_inner()).take_at_least(needed);
+        let (buffer, alloc) = match kept {
+            Some(kept) => kept,
+            None => {
+                let host = host()?;
+                let buffer = crate::heaps::buffer(
+                    &host.device,
+                    crate::heaps::Kind::Card,
+                    Pool::Bind,
+                    alloc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                )
+                .or_else(|| host.uav_buffer(Pool::Bind, alloc))?;
+                name(&buffer, || format!("indirect arguments {alloc:#x}"));
+                (buffer, alloc)
+            }
+        };
         let old = slot.replace((buffer.clone(), alloc));
         drop(slot);
         if let Some((old_buf, _)) = old {
@@ -15297,7 +16133,7 @@ fn wait_long(event: HANDLE, what: &str) {
         match wait_card_bounded(
             60,
             |_| WaitSlice::from_win32(unsafe { WaitForSingleObject(event, 1_000) }),
-            || host_if_initialized().is_some_and(|h| unsafe { h.device.GetDeviceRemovedReason() }.is_err()),
+            || host_if_initialized().is_some_and(|h| removed_reason(&h.device).is_err()),
         ) {
             CardWaitOutcome::Signaled => return,
             CardWaitOutcome::DeviceRemoved => {
@@ -15389,10 +16225,7 @@ fn wait_card(event: HANDLE, what: &'static str) {
                 }
                 res
             },
-            || {
-                // SAFETY: a plain query.
-                host_if_initialized().is_some_and(|h| unsafe { h.device.GetDeviceRemovedReason() }.is_err())
-            },
+            || host_if_initialized().is_some_and(|h| removed_reason(&h.device).is_err()),
         );
         match outcome {
             CardWaitOutcome::Signaled => {
@@ -16207,6 +17040,9 @@ impl Meter {
             );
         }
         late_line(frames);
+        if let Some(line) = crate::arc::line(frames) {
+            tracing::info!("{line}");
+        }
         #[cfg(feature = "diagnostics")]
         crate::queues::line(frames);
         #[cfg(feature = "diagnostics")]
@@ -16237,6 +17073,7 @@ impl Meter {
         crate::overlay::perf::second(busy, copy_mb);
         crate::hostmem::second();
         crate::sessionwatch::second(elapsed.as_secs_f64(), fps, gpu, draws);
+        crate::placedrt::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
         presents_ahead_line();
@@ -18078,7 +18915,7 @@ impl Host {
         let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
         let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
         if last[0] != 0 && last[0].abs_diff(own.Budget) >= (256u64 << 20) {
-            tracing::debug!(
+            tracing::info!(
                 "card memory: the system changed its budget from {} MB to {} MB (frame {}); at the last look {} MB of \
                  the card's and {} MB of the PC's shared memory were in use",
                 last[0] >> 20,
@@ -18128,12 +18965,22 @@ impl Host {
     pub(crate) fn is_amd(&self) -> bool {
         self.adapter
             .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .and_then(|a| crate::realcard::desc1(a).ok())
             .is_some_and(|d| d.VendorId == 0x1002)
     }
 
     /// Whether the host GPU adapter is an NVIDIA GPU (`VendorId == 0x10de`).
     pub(crate) fn is_nvidia(&self) -> bool {
+        self.adapter
+            .as_ref()
+            .and_then(|a| crate::realcard::desc1(a).ok())
+            .is_some_and(|d| d.VendorId == 0x10de)
+    }
+
+    /// Whether DXGI describes the host adapter as an NVIDIA GPU, whatever the card is
+    /// ([`Self::is_nvidia`] goes by the card, `crate::realcard`). For NVIDIA's interfaces a
+    /// program that disguises the card answers for (Reflex), as before the card's own id was read.
+    pub(crate) fn reports_nvidia(&self) -> bool {
         self.adapter
             .as_ref()
             .and_then(|a| unsafe { a.GetDesc1() }.ok())
@@ -18144,7 +18991,7 @@ impl Host {
     pub(crate) fn is_discrete_nvidia(&self) -> bool {
         self.adapter
             .as_ref()
-            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .and_then(|a| crate::realcard::desc1(a).ok())
             .is_some_and(|d| d.VendorId == 0x10de && d.DedicatedVideoMemory > 0)
     }
 
@@ -18159,8 +19006,8 @@ impl Host {
             let Some(adapter) = self.adapter.as_ref() else {
                 return false;
             };
-            // SAFETY: plain DXGI descriptor query on live adapter.
-            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            // By the card's own vendor id (`crate::realcard`): a disguised card keeps its name.
+            let Ok(desc) = crate::realcard::desc1(adapter) else {
                 return false;
             };
             if desc.VendorId != 0x10de {
@@ -18192,8 +19039,8 @@ impl Host {
                 return None;
             }
             let adapter = self.adapter.as_ref()?;
-            // SAFETY: plain DXGI descriptor query on live adapter.
-            let desc = unsafe { adapter.GetDesc1() }.ok()?;
+            // By the card's own vendor id (`crate::realcard`).
+            let desc = crate::realcard::desc1(adapter).ok()?;
             if desc.VendorId != 0x10de {
                 return None;
             }
@@ -18328,6 +19175,7 @@ impl Host {
                 data.cast(),
             )),
             Err(e) => {
+                note_out_of_memory(&e, "a shared buffer");
                 tracing::warn!(error = %e, size, "host buffers: no shared buffer");
                 None
             }
@@ -18473,6 +19321,7 @@ impl Host {
                 data.cast(),
             )),
             Err(e) => {
+                note_out_of_memory(&e, "a buffer in the card's memory that the CPU maps");
                 tracing::warn!(error = %e, size, "host buffers: no buffer in the card's memory that the CPU maps");
                 None
             }
@@ -19216,6 +20065,9 @@ extern "system" fn window_proc(
 ) -> LRESULT {
     if message == WM_NCDESTROY {
         window_destroyed(hwnd.0);
+    }
+    if crate::reflex::handle_window_message(message) {
+        return LRESULT(0);
     }
     if handle_presenter_window_proc(hwnd.0, message, wparam.0, lparam.0) {
         // A handled WM_SETCURSOR must return TRUE to stop child-window fallback.
@@ -20694,6 +21546,10 @@ pub(crate) mod pix_test_support {
             dirty: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),
             pass_state: std::sync::atomic::AtomicBool::new(false),
+            mesh_bound: std::sync::atomic::AtomicBool::new(false),
+            mesh_rests: std::sync::atomic::AtomicU64::new(0),
+            pass_heaps_kept: std::sync::atomic::AtomicBool::new(false),
+            views_bound: Mutex::new(None),
             uses_changed: std::sync::atomic::AtomicU64::new(0),
             texture_writes: std::sync::atomic::AtomicU64::new(0),
             prelude: OnceLock::new(),
@@ -20757,7 +21613,8 @@ pub(crate) mod pix_test_support {
             *log.ops.lock().unwrap(),
             vec![
                 MockListPixOp::BeginEvent("Frame".to_owned()),
-                MockListPixOp::SetMarker("Checkpoint".to_owned()),
+                // With device-removed data on (the default) the marker says it is the title's.
+                MockListPixOp::SetMarker(if dred_on() { "pix: Checkpoint" } else { "Checkpoint" }.to_owned()),
                 MockListPixOp::BeginEvent("GBuffer".to_owned()),
                 MockListPixOp::BeginEvent("Opaque".to_owned()),
                 MockListPixOp::EndEvent,
@@ -20885,6 +21742,31 @@ mod retired_lock_order_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
+    /// The hold of heaps holds the heaps' kinds and nothing else; the whole
+    /// hold holds every kind; with neither, nothing waits for live lists.
+    #[test]
+    fn the_hold_of_heaps_holds_only_its_kinds() {
+        use super::{Retiring, waits_for_lists};
+        let heaps = [
+            Retiring::PlacedTexture,
+            Retiring::PlacedHeap,
+            Retiring::CopyHeap,
+            Retiring::RtStructure,
+            Retiring::RtPrebuilt,
+        ];
+        for kind in heaps {
+            assert!(kind.held_by_heaps_hold(), "{kind:?}");
+            assert!(waits_for_lists(kind, false, true), "{kind:?}");
+            assert!(waits_for_lists(kind, true, false), "{kind:?}");
+            assert!(!waits_for_lists(kind, false, false), "{kind:?}");
+        }
+        assert!(!Retiring::Other.held_by_heaps_hold());
+        assert!(!waits_for_lists(Retiring::Other, false, true));
+        assert!(waits_for_lists(Retiring::Other, true, false));
+        assert!(waits_for_lists(Retiring::Other, true, true));
+        assert!(!waits_for_lists(Retiring::Other, false, false));
+    }
+
     /// The memory line (`retired_waiting`, on the frame thread) and `bury`
     /// (on the submitting and the landing threads) both take `RETIRED` and
     /// `RETIRED_LISTS`: with one taken inside the other in opposite orders,
@@ -20908,7 +21790,7 @@ mod retired_lock_order_tests {
                 RETIRED_LISTS
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .push_back((0, Retired(Box::new(0u8))));
+                    .push_back((0, 0, Retired(Box::new(0u8))));
                 bury(u64::MAX);
             }
             stop.store(true, Ordering::Relaxed);
@@ -20918,5 +21800,49 @@ mod retired_lock_order_tests {
             rx.recv_timeout(Duration::from_secs(30))
                 .expect("retired_waiting and bury hung each other (RETIRED / RETIRED_LISTS lock order)");
         }
+    }
+
+    /// Each retired object, distinct, is dropped by `bury` exactly once, whichever queue
+    /// it waits in (`RETIRED_LISTS`, `RETIRED`, `RETIRED_RELEASE`, or `retire` itself).
+    #[test]
+    fn bury_drops_each_retired_object_exactly_once() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+        struct Counted(Arc<AtomicUsize>);
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        const N: usize = 4096;
+        let counts: Vec<Arc<AtomicUsize>> = (0..N).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+        for (i, c) in counts.iter().enumerate() {
+            let object = Counted(c.clone());
+            match i % 4 {
+                0 => RETIRED_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push_back((0, 0, Retired(Box::new(object)))),
+                1 => RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push((i as u64, Retired(Box::new(object)))),
+                2 => RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).push((i as u64, 0, Box::new(object))),
+                _ => retire(object),
+            }
+            if i % 512 == 511 {
+                bury(u64::MAX);
+            }
+        }
+        for _ in 0..3 {
+            bury(u64::MAX);
+        }
+        // Another test's thread may be dropping a batch it took: wait for it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while counts.iter().any(|c| c.load(Ordering::SeqCst) == 0) && std::time::Instant::now() < deadline {
+            bury(u64::MAX);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let never: Vec<usize> = (0..N).filter(|&i| counts[i].load(Ordering::SeqCst) == 0).collect();
+        let twice: Vec<usize> = (0..N).filter(|&i| counts[i].load(Ordering::SeqCst) > 1).collect();
+        assert!(never.is_empty(), "{} retired objects never dropped, first {:?}", never.len(), &never[..never.len().min(8)]);
+        assert!(twice.is_empty(), "{} retired objects dropped more than once, first {:?}", twice.len(), &twice[..twice.len().min(8)]);
+        // A later bury drops nothing again.
+        bury(u64::MAX);
+        assert!(counts.iter().all(|c| c.load(Ordering::SeqCst) == 1));
     }
 }

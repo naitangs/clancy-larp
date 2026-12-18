@@ -35,13 +35,20 @@
 //! In diagnostics builds the water's samplers and the query step judge the
 //! buffers they read (`clancy_gpu::copyback` `check`); in a release build
 //! no reader is detoured.
+//!
+//! The phone camera's photo readers (the image export and the two JPEGs)
+//! make their own plain layout of the item's level, rows `width * bytes`
+//! apart with no padding, and read the item's block through it; a block's
+//! rows are a copy's, 256-byte aligned. Their three calls of the layout's
+//! initializer go through [`linear_layout_init`], which gives the layout
+//! the block's row and slice pitch where they differ (CLANCY_PHOTO_LAYOUT).
 
 use std::sync::OnceLock;
 #[cfg(feature = "diagnostics")]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use clancy_game::hooks::{CopyBack, Function};
+use clancy_game::hooks::{CallSite, CopyBack, Function};
 use clancy_hle::copyback::buffers::{self, Case};
 
 /// The table of the build and where the image is.
@@ -72,8 +79,10 @@ unsafe fn put<T>(at: usize, value: T) {
 
 /// The layer could not give a texture or an item what the title reads:
 /// said in the log and the crash log (`abort` runs no handler that writes
-/// it), then the process stops.
+/// it), then the process stops. A host device that was removed ends the
+/// run as a host GPU failure instead (`buffers::before_stopping`).
 fn stop(what: &str, why: &str) -> ! {
+    buffers::before_stopping(&format!("copies back: {what}: {why}"));
     let text = format!("copies back: {what}: {why}; stopping");
     tracing::error!("{text}");
     clancy_loader::log_crash(&format!("clancy: {text}"));
@@ -369,6 +378,118 @@ extern "system" fn free_copy_dest(item: u64) -> u64 {
     0
 }
 
+// ----- The photo readers' layouts -----
+
+/// Whether the three photo readers' calls of the layout initializer all go
+/// through [`linear_layout_init`]. Set only once all three are in place: a
+/// group left half placed keeps calling the title's initializer and changes
+/// nothing.
+static PHOTO_LAYOUTS: AtomicBool = AtomicBool::new(false);
+
+/// CLANCY_PHOTO_LAYOUT: on unless set to an off word. Read once, logged.
+fn photo_layout_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("CLANCY_PHOTO_LAYOUT").is_none() || clancy_core::switch::on("CLANCY_PHOTO_LAYOUT");
+        tracing::info!(on, "copies back: the phone photo readers read an item's block at its row pitch (CLANCY_PHOTO_LAYOUT)");
+        on
+    })
+}
+
+/// Places the photo readers' three calls, all or none: each is compared
+/// (`matches`) before the first is written (`install`); `enabled` is set
+/// once all three are placed. A call that is not the code the table names,
+/// or one that cannot be placed, is said and leaves the readers as they are.
+fn install_photo_layouts<E: std::fmt::Display>(
+    sites: &[CallSite; 3],
+    matches: impl Fn(&CallSite) -> bool,
+    mut install: impl FnMut(&CallSite) -> Result<(), E>,
+    enabled: &AtomicBool,
+) {
+    if let Some(site) = sites.iter().find(|site| !matches(site)) {
+        tracing::warn!(
+            "copies back: a phone photo reader's call of the layout initializer at title+{:#x} is not the code the \
+             table names; the photo readers are left as they are",
+            site.rva
+        );
+        return;
+    }
+    for site in sites {
+        if let Err(e) = install(site) {
+            tracing::warn!(
+                "copies back: a phone photo reader's call at title+{:#x} not changed: {e}; the photo readers are left \
+                 as they are",
+                site.rva
+            );
+            return;
+        }
+    }
+    enabled.store(true, Ordering::Release);
+    tracing::debug!("hook: the phone photo readers' calls of tex_linear_layout_init_q call the layer (copies back)");
+}
+
+/// In place of the photo readers' calls of `tex_linear_layout_init_q(layout,
+/// desc)` 0x141F7A220: the title's initializer, then [`init_photo_layout`].
+extern "system" fn linear_layout_init(layout: u64, desc: u64) -> u64 {
+    let t = at();
+    // SAFETY: the title's function of two arguments, called as its three
+    // compared callers call it: their layout on the stack and the
+    // description of their live readback item.
+    unsafe {
+        let original: extern "system" fn(u64, u64) -> u64 = std::mem::transmute(t.f(t.c.calls.linear_layout_init));
+        init_photo_layout(layout, desc, |a, b| original(a, b), &PHOTO_LAYOUTS, buffers::item_pitch_and_rows)
+    }
+}
+
+/// The layout made by `original`, then, when the item (`desc` = item + 8)
+/// reads a block of the layer's ([`buffers::item_pitch_and_rows`]) whose rows
+/// are further apart than the layout's, the layout's two pairs of row and
+/// slice pitch (+0x08 and +0x18) are the block's. Nothing else in the layout
+/// or the item changes.
+///
+/// # Safety
+/// `original` takes these arguments. `layout` is a plain layout and `desc`
+/// the description of a live readback item (its source at desc + 0x10, its
+/// copy destination at desc + 0x48), as at the photo readers' calls, whose
+/// caller holds the item through its last read.
+unsafe fn init_photo_layout(
+    layout: u64,
+    desc: u64,
+    original: impl FnOnce(u64, u64) -> u64,
+    enabled: &AtomicBool,
+    lookup: impl FnOnce(usize) -> Option<(u32, u32)>,
+) -> u64 {
+    let result = original(layout, desc);
+    let (layout, desc) = (layout as usize, desc as usize);
+    if !enabled.load(Ordering::Acquire)
+        || layout == 0
+        || desc <= 8
+        || layout.checked_add(0x24).is_none()
+        || desc.checked_add(0x50).is_none()
+    {
+        return result;
+    }
+    // SAFETY: by the caller: the item's fields, the layout's.
+    unsafe {
+        // A block of the layer's is both the item's source (+0x18) and its
+        // copy destination (+0x50, cleared when it is freed).
+        let block = get::<usize>(desc + 0x10);
+        if block == 0 || block != get::<usize>(desc + 0x48) {
+            return result;
+        }
+        if let Some((pitch, rows)) = lookup(block)
+            && let Some((row, slice)) =
+                buffers::linear_layout_pitches(get(layout + 0x18), get(layout + 0x20), pitch, rows)
+        {
+            for at in [0x08, 0x18] {
+                put::<u32>(layout + at, row);
+                put::<u32>(layout + at + 4, slice);
+            }
+        }
+    }
+    result
+}
+
 /// Whether an item of a card-written texture was said.
 static ITEM_SAID: AtomicBool = AtomicBool::new(false);
 
@@ -589,5 +710,115 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
             }
         }
     }
+    if photo_layout_on() {
+        install_photo_layouts(
+            &c.linear_layout_inits,
+            // SAFETY: the image is mapped at `base`; each call's five bytes are read.
+            |site| unsafe { get::<[u8; 5]>(base + site.rva) } == site.bytes,
+            // SAFETY: a direct call of this exact image, compared above; the
+            // hook has the called function's signature; no title code runs yet.
+            |site| unsafe { clancy_loader::call_site(base + site.rva, &site.bytes, linear_layout_init as *const () as usize) },
+            &PHOTO_LAYOUTS,
+        );
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn photo_calls_are_placed_all_or_none() {
+        let sites = [0, 1, 2].map(|rva| CallSite { rva, bytes: [0xE8, 0, 0, 0, 0] });
+        // One call not the code the table names: none is written.
+        for differs in 0..3 {
+            let enabled = AtomicBool::new(false);
+            install_photo_layouts::<&str>(&sites, |site| site.rva != differs, |_| unreachable!(), &enabled);
+            assert!(!enabled.load(Ordering::Relaxed));
+        }
+        // One call that cannot be placed (3: none): the ones after it are
+        // not tried, and the readers' change is on only with all three.
+        for fails in 0..=3 {
+            let enabled = AtomicBool::new(false);
+            let mut tried = Vec::new();
+            install_photo_layouts(
+                &sites,
+                |_| true,
+                |site| {
+                    assert!(!enabled.load(Ordering::Relaxed));
+                    tried.push(site.rva);
+                    if site.rva == fails { Err("failed") } else { Ok(()) }
+                },
+                &enabled,
+            );
+            assert_eq!(tried, [0, 1, 2][..(fails + 1).min(3)]);
+            assert_eq!(enabled.load(Ordering::Acquire), fails == 3);
+        }
+    }
+
+    #[test]
+    fn a_photo_layout_changes_only_its_two_pitch_pairs() {
+        // (on, the item's copy destination, the block's pitch and rows, changed)
+        for (on, destination, block, changed) in [
+            (false, 17, Some((3584, 536)), false),
+            (true, 0, Some((3584, 536)), false),
+            (true, 19, Some((3584, 536)), false),
+            (true, 17, None, false),
+            (true, 17, Some((3456, 536)), false),
+            (true, 17, Some((3584, 536)), true),
+        ] {
+            // The item: its source (+0x18) 17, its copy destination (+0x50).
+            let mut item = [0usize; 11];
+            item[3] = 17;
+            item[10] = destination;
+            let before = item;
+            let desc = item.as_ptr() as u64 + 8;
+            let mut fields = [0xA5A5_A5A5u32; 12];
+            let layout = fields.as_mut_ptr() as u64;
+            let mut expected = fields;
+            // What the title's initializer writes: 864 texels of 4 bytes, 536 rows.
+            expected[6] = 3456;
+            expected[8] = 536;
+            if changed {
+                expected[2..4].copy_from_slice(&[3584, 1_921_024]);
+                expected[6..8].copy_from_slice(&[3584, 1_921_024]);
+            }
+            let mut calls = 0;
+            // SAFETY: the item and the layout cover every offset read and written.
+            let value = unsafe {
+                init_photo_layout(
+                    layout,
+                    desc,
+                    |a, b| {
+                        calls += 1;
+                        assert_eq!((a, b), (layout, desc));
+                        put(a as usize + 0x18, 3456u32);
+                        put(a as usize + 0x20, 536u32);
+                        0xFEDC_BA98_7654_3210
+                    },
+                    &AtomicBool::new(on),
+                    |at| {
+                        assert!(on && destination == 17);
+                        assert_eq!(at, 17);
+                        block
+                    },
+                )
+            };
+            assert_eq!(calls, 1);
+            assert_eq!(value, 0xFEDC_BA98_7654_3210);
+            assert_eq!(fields, expected);
+            assert_eq!(item, before);
+        }
+    }
+
+    #[test]
+    fn a_photo_layout_of_no_or_overflowing_arguments_is_only_the_title_s() {
+        for (a, b) in [(0, 16), (16, 0), (16, 8), (u64::MAX, 16), (16, u64::MAX)] {
+            // SAFETY: the stand-in initializer reads nothing; no address is read.
+            let value =
+                unsafe { init_photo_layout(a, b, |x, y| x ^ y, &AtomicBool::new(true), |_| unreachable!()) };
+            assert_eq!(value, a ^ b);
+        }
+    }
 }

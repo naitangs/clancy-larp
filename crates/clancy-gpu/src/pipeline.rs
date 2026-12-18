@@ -493,9 +493,7 @@ fn translate_unguarded(container: &[u8], quad_masked: bool) -> Result<Translated
 /// [`Translated`] of `host` and the console programs of its container.
 fn native_half(host: clancy_shader::emit::HostShader, programs: Vec<clancy_shader::NativeProgram>) -> Translated {
     use clancy_shader::HwStage;
-    let stores = programs.is_empty() || programs.iter().any(stores);
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let stores_images = programs.is_empty() || programs.iter().any(stores_images);
+    let (stores, stores_by_address, stores_images) = writes(programs.iter().map(|p| &p.code[..]));
     let kills = programs.iter().any(|p| {
         matches!(p.io, clancy_shader::native::StageIo::Ps { db_shader_control, .. } if db_shader_control & (1 << 6) != 0)
     });
@@ -541,67 +539,67 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
-/// Whether a console program can store to buffer memory: it has a buffer,
-/// typed-buffer, scalar-memory, flat or global store or atomic, or code
-/// that is not all known (an instruction of those kinds outside our table,
-/// an indirect jump, code that does not decode). Stores to textures
-/// (image instructions) and to the program's own scratch memory do not
-/// count: neither reaches a buffer's host copy. After upstream #413,
-/// which leaves scalar-memory stores out and counts image stores.
-fn stores(program: &clancy_shader::NativeProgram) -> bool {
+/// What a container's programs can write, from one decode of each:
+/// (buffer stores, stores through a raw address, image stores).
+///
+/// A buffer store is a buffer, typed-buffer, scalar-memory, flat or global
+/// store or atomic, or code that is not all known (an instruction of those
+/// kinds outside our table, an indirect jump). Stores to the program's own
+/// scratch memory do not count: they reach no buffer's host copy. Image
+/// stores are counted apart, as they reach no buffer. The raw-address ones are the scalar-memory, flat and global
+/// stores among them, and the unknown code (title memory by address,
+/// `memory.rs`): a program that reads by address and stores only through
+/// its views writes no copy of title memory by address. An image store or
+/// atomic (unordered access to a texture) counts as the third only; with
+/// the first these are all of a program's unordered-access writes. No
+/// programs, or code that does not decode, may write anything.
+fn writes<'a>(programs: impl Iterator<Item = &'a [u8]>) -> (bool, bool, bool) {
     use clancy_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Mubuf
-            | Encoding::Mtbuf
-            | Encoding::Smem
-            | Encoding::Flat
-            | Encoding::Global => name.is_none_or(|n| {
-                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-            }),
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
-        }
-    })
-}
-
-/// Whether a console program can store to a texture through unordered
-/// access: an image store or atomic, or code that does not decode. With
-/// [`stores`] these are all of a program's unordered-access writes.
-fn stores_images(program: &clancy_shader::NativeProgram) -> bool {
-    use clancy_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        matches!(i.encoding, Encoding::Mimg) && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
-    })
-}
-
-/// Whether a console program can store through a raw address (title
-/// memory by address, `memory.rs`): a flat, global or scalar-memory store
-/// or atomic, or code that is not all known. A program that reads by
-/// address and stores only through its views writes no copy of title
-/// memory by address.
-fn stores_by_address(program: &clancy_shader::NativeProgram) -> bool {
-    use clancy_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Smem | Encoding::Flat | Encoding::Global => {
-                name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
+    let store = |n: &str| n.contains("store") || n.contains("atomic");
+    let (mut any, mut buffers, mut by_address, mut images) = (false, false, false, false);
+    for code in programs {
+        any = true;
+        let Ok(code) = decode(code) else {
+            return (true, true, true);
+        };
+        for i in &code {
+            let name = i.name();
+            match i.encoding {
+                Encoding::Mubuf | Encoding::Mtbuf | Encoding::Smem | Encoding::Flat | Encoding::Global => {
+                    if name.is_none_or(|n| store(n) && !n.contains("scratch")) {
+                        buffers = true;
+                        by_address |= matches!(i.encoding, Encoding::Smem | Encoding::Flat | Encoding::Global);
+                    }
+                }
+                Encoding::Sop1 if name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")) => {
+                    buffers = true;
+                    by_address = true;
+                }
+                Encoding::Mimg => images |= name.is_none_or(store),
+                _ => {}
             }
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
         }
-    })
+    }
+    if any { (buffers, by_address, images) } else { (true, true, true) }
+}
+
+#[cfg(test)]
+#[test]
+fn writes_are_told_apart_and_unknown_code_writes_everything() {
+    let of = |words: &[u32]| {
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        writes(std::iter::once(bytes.as_slice()))
+    };
+    let end = 0xbf81_0000; // s_endpgm
+    let buffer = 0xe000_0000 | (0x1c << 18); // buffer_store_dword
+    let image = 0xf000_0000 | (8 << 18); // image_store
+    let global = 0xdc00_0000 | (0x1c << 18) | (2 << 14); // global_store_dword
+    assert_eq!(of(&[end]), (false, false, false));
+    assert_eq!(of(&[buffer, 0, end]), (true, false, false));
+    assert_eq!(of(&[global, 0, end]), (true, true, false));
+    assert_eq!(of(&[image, 0, end]), (false, false, true));
+    assert_eq!(of(&[buffer]), (true, true, true));
+    assert_eq!(writes(std::iter::empty()), (true, true, true));
 }
 
 #[repr(C)]
@@ -675,6 +673,12 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 /// frames (`make::use_counts`).
 pub(crate) fn use_counts(frames: u64) -> [u64; 2] {
     make::use_counts(frames)
+}
+
+/// Host pipelines kept for the rest of the run (`make::kept`); not
+/// [`kept`], the shaders kept.
+pub(crate) fn pipelines_kept() -> u64 {
+    make::kept()
 }
 
 /// Host pipelines queued and not made yet.
@@ -1059,6 +1063,12 @@ pub(crate) fn removal_note() -> String {
     blobs::removal_note()
 }
 
+/// The host device was found removed: the pipelines the workers were creating at that moment
+/// go on the list of those left out from the next runs on (`make::removed_while_making`).
+pub(crate) fn removed_while_making() {
+    make::removed_while_making();
+}
+
 /// `dump` prints every thread's stack (`clancy_loader::dump_stacks`); the
 /// stall observer calls it once a run, at its second report of a stall
 /// (`crate::stall`).
@@ -1067,7 +1077,7 @@ pub fn stacks_at_stall(dump: fn()) {
 }
 
 pub use make::configure_graphics_pipeline_residency;
-pub(crate) use make::{CardWaitFeed, SystemCommit, card_wait_feeds, total_ram_gib};
+pub(crate) use make::{CardWaitFeed, SystemCommit, card_stall_feeds_until, card_wait_feeds, total_ram_gib};
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title
 /// creates, in `dir` (a folder of the cache) across runs.

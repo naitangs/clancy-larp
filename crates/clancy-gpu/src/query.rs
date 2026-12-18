@@ -407,6 +407,7 @@ fn chunk() -> Option<Chunk> {
             .and_then(|()| back.as_ref().ok_or_else(windows::core::Error::empty)?.Map(0, None, Some(&mut data)))
     };
     if let Err(e) = made {
+        crate::host::note_out_of_memory(&e, "the occlusion queries' host query heap");
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::warn!(error = %e, "occlusion queries: no host query heap, the title's queries answer a million samples"));
         return None;

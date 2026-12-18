@@ -57,6 +57,8 @@ pub const REFLEX_OPTIONS: StructType = guid(0xf03a_f81a, 0x6d0b, 0x4902, [0xa6, 
 pub const REFLEX_REPORT: StructType = guid(0x0d56_9b37, 0xa1c8, 0x4453, [0xbe, 0x4d, 0x40, 0xf4, 0xde, 0x57, 0x95, 0x2b]);
 pub const REFLEX_REPORT2: StructType = guid(0x68bb_0632, 0x5e1c, 0x402b, [0x89, 0x9d, 0xb4, 0x9f, 0x63, 0x3c, 0x56, 0xc2]);
 pub const REFLEX_STATE: StructType = guid(0xf0bb_5985, 0xdaf9, 0x4728, [0xb2, 0xfd, 0xae, 0x80, 0xa2, 0xbd, 0x79, 0x89]);
+pub const PCL_OPTIONS: StructType = guid(0xcfa3_2f9b, 0x023c, 0x420e, [0x90, 0x56, 0x68, 0x32, 0xb7, 0x4f, 0x89, 0xb4]);
+pub const PCL_STATE: StructType = guid(0xcfa3_2f9b, 0x023c, 0x420e, [0x90, 0x56, 0x68, 0x32, 0xb7, 0x4f, 0x89, 0xb5]);
 
 /// `sl::kSDKVersion` of the headers mirrored here (2.14.16).
 pub const SDK_VERSION: u64 = (2 << 48) | (14 << 32) | (16 << 16) | 0xfedc;
@@ -144,6 +146,7 @@ pub const RENDER_SUBMIT_START: u32 = 2;
 pub const RENDER_SUBMIT_END: u32 = 3;
 pub const PRESENT_START: u32 = 4;
 pub const PRESENT_END: u32 = 5;
+pub const PC_LATENCY_PING: u32 = 8;
 
 /// `sl::Preferences` (version 1).
 #[repr(C)]
@@ -547,6 +550,24 @@ pub struct ReflexOptions {
     pub id_thread: u32,
 }
 
+/// `sl::PCLOptions` (`sl_pcl.h`, version 1).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PclOptions {
+    pub base: BaseStructure,
+    pub virtual_key: i16,
+    pub _pad: u16,
+    pub id_thread: u32,
+}
+
+/// `sl::PCLState` (`sl_pcl.h`, version 1).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PclState {
+    pub base: BaseStructure,
+    pub stats_window_message: u32,
+}
+
 pub const REFLEX_FRAME_REPORT_COUNT: usize = 64;
 
 /// `sl::ReflexReport` (version 1).
@@ -674,6 +695,8 @@ pub type SlReflexSetOptions = unsafe extern "C" fn(*const ReflexOptions) -> i32;
 pub type SlReflexSleep = unsafe extern "C" fn(*const FrameToken) -> i32;
 pub type SlReflexGetState = unsafe extern "C" fn(*mut ReflexState) -> i32;
 pub type SlPclSetMarker = unsafe extern "C" fn(u32, *const FrameToken) -> i32;
+pub type SlPclSetOptions = unsafe extern "C" fn(*const PclOptions) -> i32;
+pub type SlPclGetState = unsafe extern "C" fn(*mut PclState) -> i32;
 
 // `sl::Result` codes inspected explicitly (`result_name` lists all 40).
 pub const RESULT_OK: i32 = 0;
@@ -782,6 +805,11 @@ mod tests {
         assert_eq!(offset_of!(ReflexState, flash_indicator_driver_controlled), 9768);
         assert_eq!(offset_of!(ReflexState, frame_report2), 9776);
         assert_eq!(size_of::<ReflexState>(), 12848);
+        assert_eq!(offset_of!(PclOptions, virtual_key), 32);
+        assert_eq!(offset_of!(PclOptions, id_thread), 36);
+        assert_eq!(size_of::<PclOptions>(), 40);
+        assert_eq!(offset_of!(PclState, stats_window_message), 32);
+        assert_eq!(size_of::<PclState>(), 40);
         assert_eq!(size_of::<Resource>(), 112);
         assert_eq!(size_of::<ResourceTag>(), 64);
     }

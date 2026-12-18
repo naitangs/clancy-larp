@@ -5,8 +5,10 @@
 use std::path::{Path, PathBuf};
 
 pub const REPO_URL: &str = "https://github.com/ka1qux/clancy-larp";
-/// Where a player can support the project (a PIX donation page, LivePix).
+/// Where a player in Brazil can support the project: a PIX donation page on LivePix.
 pub const DONATE_URL: &str = "https://livepix.gg/ka1qux";
+/// Where a player in any other country can support the project: the Ko-fi page (card or PayPal).
+pub const KOFI_URL: &str = "https://ko-fi.com/ka1qux";
 /// Clancy's Discord server (1.9): a permanent invite.
 pub const DISCORD_URL: &str = "https://discord.gg/CTUvmvEMRu";
 /// The same donation as a PIX "copy and paste" code (a random key; any amount), for a bank app.
@@ -400,7 +402,22 @@ pub fn open(target: &str) {
 
 /// An Explorer window with `file` selected.
 pub fn show_in_folder(file: &Path) {
-    let _ = std::process::Command::new("explorer.exe").arg(format!("/select,{}", file.display())).spawn();
+    use std::os::windows::process::CommandExt;
+    // Explorer reads its command line on its own: `/select,` must lead and only the path be
+    // quoted. Given as one argument, the whole of it was quoted where the path had a space,
+    // and Explorer opened Documents instead (#1076).
+    let _ = std::process::Command::new("explorer.exe").raw_arg(select_arg(file)).spawn();
+}
+
+/// Explorer's argument to show `file` selected.
+fn select_arg(file: &Path) -> String {
+    format!("/select,\"{}\"", file.display())
+}
+
+#[cfg(test)]
+#[test]
+fn explorer_is_given_the_path_quoted_after_select() {
+    assert_eq!(select_arg(Path::new(r"C:\Games\My Clancy\logs\x.zip")), r#"/select,"C:\Games\My Clancy\logs\x.zip""#);
 }
 
 /// The buttons of a message box.

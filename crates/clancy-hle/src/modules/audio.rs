@@ -674,6 +674,7 @@ fn resume_carry(context: ContextWords, channels: usize, rate: u32) -> Option<xma
     let key = carry_mark(bytes, channels)?;
     bytes[..4].fill(0);
     let carry = lock(&CARRIES).kept.remove(&key)?;
+    xma_simd();
     let mut decoder = xma::Decoder::new(channels, rate);
     decoder.resume(&carry).then_some(decoder)
 }
@@ -1165,7 +1166,10 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
-    let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, context.rate()));
+    let decoder = voice.decoder.get_or_insert_with(|| {
+        xma_simd();
+        xma::Decoder::new(channels, context.rate())
+    });
     voice.scratch.clear();
     voice.trace.frames += 1;
     if let Err(e) = decoder.decode(&voice.frame_buf, frame.bits, &mut voice.scratch) {
@@ -1586,6 +1590,25 @@ mod xma_worker_tests {
             assert_eq!(covered, (0..17).collect::<Vec<_>>());
         }
     }
+}
+
+/// `CLANCY_XMA_SIMD` (off unless on): the XMA decoders' inverse transform
+/// four points at a time with AVX2, where the processor has it. It gives the
+/// plain transform's bits (`clancy_formats::xma::use_simd`). Read once, before
+/// the first decoder is made.
+fn xma_simd() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let asked = clancy_core::switch::on("CLANCY_XMA_SIMD");
+        if !asked {
+            return;
+        }
+        if xma::use_simd(true) {
+            tracing::info!("audio: the XMA decoders' inverse transform with AVX2 (CLANCY_XMA_SIMD; the same samples)");
+        } else {
+            tracing::info!("audio: CLANCY_XMA_SIMD asks for AVX2, which this processor does not have; the plain transform");
+        }
+    });
 }
 
 /// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.

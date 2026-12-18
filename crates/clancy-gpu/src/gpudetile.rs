@@ -790,6 +790,7 @@ mod tests {
                 list.ResourceBarrier(&[t(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 list.CopyBufferRegion(&back, 0, &out, 0, total);
                 list.Close().unwrap();
+                crate::residency::gate(&queue);
                 queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
                 queue.Signal(&fence, n as u64 + 1).unwrap();
                 while fence.GetCompletedValue() < n as u64 + 1 {

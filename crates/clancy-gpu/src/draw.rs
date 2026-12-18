@@ -430,6 +430,10 @@ pub(crate) struct State {
     views: Views,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
+    /// The host list's count of rest pipelines bound in a mesh pipeline's
+    /// place (`HostList::rests`) when this state last bound: a change says
+    /// the pipeline must be bound again.
+    host_rests: u64,
     /// Graphics, compute.
     host_roots: [usize; 2],
     /// The root arguments the host list has under those root signatures.
@@ -2925,6 +2929,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             views,
             host_pipeline,
+            host_rests,
             host_roots,
             sent: _,
             host_heaps,
@@ -2987,6 +2992,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         views.reuse();
         *host_pipeline = 0;
+        *host_rests = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0; 2], 0); 2];
@@ -3069,6 +3075,26 @@ impl State {
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
         if self.cache_topology(topology) {
             emit_topology(list, topology);
+        }
+    }
+
+    /// The rest pipeline took a mesh pipeline's place on `list` since this
+    /// state last bound (`crate::arc`, `CLANCY_MESH_REST`): its pipeline is
+    /// bound again, and with `draw` (which sets a root signature and a
+    /// topology of its own) the graphics root signature and the topology
+    /// too. Nothing where the rest is off: the list counts none.
+    fn rested(&mut self, list: &HostList) {
+        let rests = list.rests();
+        if self.host_rests == rests {
+            return;
+        }
+        self.host_rests = rests;
+        self.host_pipeline = 0;
+        if crate::arc::mesh_rest() == crate::arc::MeshRest::Draw {
+            self.host_roots[0] = 0;
+            if self.topology_set {
+                emit_topology(list, self.topology);
+            }
         }
     }
 
@@ -3507,10 +3533,11 @@ impl State {
 
     /// Like [`State::host_compute_lost`], and the host descriptor heaps were also replaced
     /// (for instance by [`crate::rt_omm_bake::record_prepared_on_host`]).
-    pub(crate) fn host_heaps_and_compute_lost(&mut self) {
+    pub(crate) fn host_heaps_and_compute_lost(&mut self, list: &HostList) {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         self.host_heaps = [0, 0];
+        list.views_unbound();
     }
 
     /// `list` is a new host list that continues the title's list (it was
@@ -3540,9 +3567,19 @@ impl State {
     }
 
     fn set_again(&mut self, list: &HostList) {
+        self.set_again_with(list, false);
+    }
+
+    /// [`State::set_again`]; with `heaps_kept` the list still has the heaps
+    /// the title's draws last bound (the depth planes' pass made its views
+    /// in them, `CLANCY_PLANE_MAIN_HEAP`), which are not bound again.
+    fn set_again_with(&mut self, list: &HostList, heaps_kept: bool) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
-        self.host_heaps = [0; 2];
+        if !heaps_kept {
+            self.host_heaps = [0; 2];
+            list.views_unbound();
+        }
         self.input_vertex = None;
         self.input_index = None;
         if self.targets_set {
@@ -3942,8 +3979,10 @@ impl State {
             .then(|| crate::descriptor::host::memo_scope(std::ptr::from_ref(list) as usize));
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
-        if list.pass_state_left() {
-            self.set_again(list);
+        match list.pass_state_left() {
+            crate::host::PassLeft::Nothing => {}
+            crate::host::PassLeft::OwnHeap => self.set_again(list),
+            crate::host::PassLeft::HeapsKept => self.set_again_with(list, true),
         }
         if compute || crate::cardzones::draws_by_pipeline() {
             crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
@@ -3954,16 +3993,26 @@ impl State {
         CAST_USE.with_borrow_mut(CastUse::clear);
         #[cfg(feature = "diagnostics")]
         self.watch_picks(p, compute);
+        // With `CLANCY_MESH_REST` (`crate::arc`): a mesh pipeline is not left bound when the
+        // heaps change or a pipeline that is no mesh pipeline comes; nothing where it is off.
+        if !p.mesh || self.host_heaps != self.heaps {
+            list.leave_mesh();
+        }
+        self.rested(list);
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if self.host_heaps != self.heaps {
             let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
             let mut n = 0usize;
+            let mut ring = None;
             for &h in &self.heaps {
                 if h != 0
                     && let Some(host_heap) = crate::descriptor::heap(h as This).host()
                 {
                     list.keep(&host_heap.heap);
+                    if ring.is_none() && n < heaps.len() {
+                        ring = host_heap.plane_ring();
+                    }
                     if n < heaps.len() {
                         heaps[n] = Some(host_heap.heap.clone());
                         n += 1;
@@ -3972,6 +4021,7 @@ impl State {
             }
             // SAFETY: an open list and shader-visible heaps.
             unsafe { l.SetDescriptorHeaps(&heaps[..n]) };
+            list.note_views_bound(ring);
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
@@ -3992,6 +4042,9 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
+            if p.mesh {
+                list.mesh_bound();
+            }
             list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
             list.keep(&p.pso);
@@ -4012,14 +4065,21 @@ impl State {
                 crate::rt::walks_bound(&stage.shader.hash);
             }
             // Structures it picks from the view heap: kept for the list, or the dispatch is
-            // dropped before the host side is ready.
-            if stage.heap_structures && !crate::rt::heap_structures(list, &stage.shader.hash) {
+            // dropped before the host side is ready (and in the hold).
+            if stage.heap_structures
+                && let Err(why) = crate::rt::heap_structures(list, &stage.shader.hash)
+            {
+                self.drop_clear(list, stage, compute, why);
                 return false;
             }
             // A program that reads title memory by address and traces no host structure walks
             // the console's structures, which nothing builds (dropped where such a walk may
             // not end).
-            if plan.memory && !plan.structures && !crate::rt::walks_unbuilt(&stage.shader.hash) {
+            if plan.memory
+                && !plan.structures
+                && let Err(why) = crate::rt::walks_unbuilt(&stage.shader.hash)
+            {
+                self.drop_clear(list, stage, compute, why);
                 return false;
             }
             STORES.set(t.stores);
@@ -4122,8 +4182,12 @@ impl State {
                         let k = u32::from(slot - clancy_shader::emit::sites::SLOT_RTAS);
                         let title = plan.structure_user[k as usize]
                             .and_then(|(slot, dword)| self.structure_view_address(compute, slot, dword));
-                        let Some((gpu, array)) = crate::rt::structure(list, title, &stage.shader.hash, k) else {
-                            return false;
+                        let (gpu, array) = match crate::rt::structure(list, title, &stage.shader.hash, k) {
+                            Ok(found) => found,
+                            Err(why) => {
+                                self.drop_clear(list, stage, compute, why);
+                                return false;
+                            }
                         };
                         // (its instance array, from the same look-up, for `u<SLOT_INSTANCES + k>`)
                         arrays[k as usize] = Some(array);
@@ -4265,7 +4329,113 @@ impl State {
         if CAST_USE.with_borrow(|c| c.both) {
             crate::formatviews::both_ways(&p.name);
         }
+        // A dispatch that traces rays runs: a dispatch of its program dropped later in this
+        // frame leaves its outputs as it wrote them (`CLANCY_RT_DROP_CLEAR`).
+        if compute && crate::rt::drop_clear_on() {
+            for stage in &p.stages {
+                if stage.heap_structures || stage.plan.structures || stage.plan.memory {
+                    crate::rt::drop_clear_ran(&stage.shader.hash);
+                }
+            }
+        }
         true
+    }
+
+    /// `CLANCY_RT_DROP_CLEAR`: a ray-tracing dispatch of `stage` dropped for `why` has, on
+    /// `list` in its place, the texture views it would write cleared to what it writes where
+    /// its rays find nothing (`crate::rt::drop_clear_bits`): the unordered views of the tables
+    /// its program declares (its used resources, `Plan`), at the entries the bound tables hold
+    /// now. Its buffer views (title memory through host copies) are left as they were, and so
+    /// is a dispatch of a program that ran earlier in the frame (`crate::rt::drop_clear_due`).
+    /// Each view is made at a single slot of the bound view heap and at a slot the shaders do
+    /// not see, as `ClearUnorderedAccessViewUint` asks, between two global barriers of
+    /// everything: the title's barriers around the dispatch name a compute shader's sync, not
+    /// a clear's. The texture is in the layout the title gave it for the dispatch, which writes
+    /// it there.
+    fn drop_clear(&mut self, list: &HostList, stage: &crate::pipeline::host::Stage, compute: bool, why: crate::rt::Dropped) {
+        use crate::descriptor::host::DropOutput;
+        if !compute || !why.clears() {
+            return;
+        }
+        let hash = stage.shader.hash.as_str();
+        if !crate::rt::drop_clear_due(hash) {
+            return;
+        }
+        let t = stage.translated();
+        let mut outputs: Vec<(u64, u32)> = Vec::new();
+        for table_plan in &stage.plan.tables {
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(table_plan.slot)) else {
+                continue;
+            };
+            for u in table_plan.used.iter().filter(|u| u.kind == ResourceType::Uav) {
+                let k = u.table_offset_dwords / 8;
+                if !outputs.contains(&(table, k)) {
+                    outputs.push((table, k));
+                }
+            }
+        }
+        let heap = match self.heaps[0] {
+            0 => None,
+            h => Some(crate::descriptor::heap(h as This)),
+        };
+        let Some((heap, host)) = heap.and_then(|heap| Some((heap, heap.host()?))) else {
+            crate::rt::drop_cleared(hash, 0, 0, outputs.len() as u32);
+            return;
+        };
+        let heap_key = std::ptr::from_ref(heap) as usize;
+        let (mut views, mut buffers, mut unmade) = (0u32, 0u32, 0u32);
+        let mut fenced = false;
+        for (table, k) in outputs {
+            // An entry the title left without a view: the dispatch would write nothing there.
+            let Some(view) = crate::descriptor::view(table + u64::from(k) * 32) else {
+                continue;
+            };
+            let (texture, desc, format) = match crate::descriptor::host::drop_output(&view) {
+                DropOutput::Texture(texture, desc, format) => (texture, desc, format),
+                DropOutput::Buffer => {
+                    buffers += 1;
+                    continue;
+                }
+                DropOutput::Unmade => {
+                    unmade += 1;
+                    continue;
+                }
+            };
+            // A program that stores to no texture leaves its texture views as they are.
+            if !t.stores_images {
+                continue;
+            }
+            let Some(cpu) = crate::descriptor::host::drop_clear_slot() else {
+                unmade += 1;
+                continue;
+            };
+            let Some(index) = self.single(heap_key, host) else {
+                unmade += 1;
+                continue;
+            };
+            if !crate::descriptor::host::write_drop_output(&texture, desc.as_ref(), host.cpu(index))
+                || !crate::descriptor::host::write_drop_output(&texture, desc.as_ref(), cpu)
+            {
+                unmade += 1;
+                continue;
+            }
+            if !fenced {
+                crate::barriers::full(list);
+                fenced = true;
+            }
+            // As the dispatch's bind does: the list uses the texture as written.
+            let _ = readable(list, ResourceType::Uav, &view, None);
+            list.keep(&texture);
+            let bits = crate::rt::drop_clear_bits(hash, k, format);
+            // SAFETY: an open list; the bound view heap holds the slot `index`, and the slot
+            // of `cpu` the same view of the texture, which the list keeps.
+            unsafe { list.list.ClearUnorderedAccessViewUint(host.gpu_handle(index), cpu, &texture, &[bits; 4], &[]) };
+            views += 1;
+        }
+        if fenced {
+            crate::barriers::full(list);
+        }
+        crate::rt::drop_cleared(hash, views, buffers, unmade);
     }
 
     /// Binds a root UAV: a raw unordered access view of the title buffer's
@@ -4279,6 +4449,11 @@ impl State {
     fn root_uav(&mut self, list: &HostList, address: Option<u64>, param: u32, compute: bool, writes: bool) -> bool {
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         let find = |a: u64| {
+            // A buffer object of the uploaded class the shader writes leaves
+            // it before the lookup (`crate::bufobj::shader_writable`).
+            if writes {
+                crate::bufobj::shader_writable(a as usize, 1);
+            }
             let s = crate::descriptor::host::find_in_list(a, 1)?;
             let flags = s.host_shape().1;
             if flags.0 & UNORDERED == 0 {
@@ -4885,24 +5060,41 @@ impl State {
         if fenced {
             crate::rt::gather_fence(list);
         }
+        let over = [x, y, z].iter().any(|&n| n > crate::indirect::PART);
         match group_base(p) {
-            Some((param, dword)) if x > crate::indirect::PART => {
-                // More than the host runs in one dimension: in parts.
+            Some((param, dword)) if over => {
+                // More than the host runs in a dimension (D3D12's 65,535):
+                // in parts, each told the number of its first group in x.
+                // A program with a group base reads no group number but x's
+                // (the translator gives it one only then, and the
+                // replacements that take one read x's alone), so parts in y
+                // and z run the same groups as the whole.
                 // SAFETY: an open list with everything set; the parameter
                 // and dword are the pipeline's.
                 unsafe {
-                    let mut base = 0;
-                    while base < x {
+                    for (base, [px, py, pz]) in direct_parts([x, y, z]) {
                         list.list.SetComputeRoot32BitConstant(param, base, dword);
-                        list.list.Dispatch((x - base).min(crate::indirect::PART), y, z);
-                        base += crate::indirect::PART;
+                        list.list.Dispatch(px, py, pz);
                     }
                     list.list.SetComputeRoot32BitConstant(param, 0, dword);
                 }
                 self.sent.forget(true, param);
             }
-            // SAFETY: an open list with everything set.
-            _ => unsafe { list.list.Dispatch(x, y, z) },
+            _ => {
+                if over {
+                    // Parts would number their groups from 0 again: a
+                    // program without a group base reads more group numbers
+                    // than x's, or takes no base. Sent as asked, said once.
+                    once!(
+                        groups = format_args!("{x}x{y}x{z}"),
+                        pipeline = %p.name,
+                        "dispatch: more than 65,535 groups in a dimension (D3D12's limit) for a program that cannot \
+                         run in parts (no group base), sent as asked"
+                    );
+                }
+                // SAFETY: an open list with everything set.
+                unsafe { list.list.Dispatch(x, y, z) }
+            }
         }
         if fenced {
             crate::rt::gather_fence(list);
@@ -4912,6 +5104,7 @@ impl State {
         {
             crate::barriers::wait(list, crate::barriers::Wait::BlackwellDofAfter);
         }
+        order_compute_output(list, p);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -6675,7 +6868,12 @@ impl State {
             let view = self.single(heap_key, host)?;
             // SAFETY: a live buffer.
             let width = unsafe { buffer.GetDesc() }.Width;
-            host.raw_at(view, &buffer, 0, width);
+            if !host.raw_at(view, &buffer, 0, width) {
+                // Refused: a null view, not kept for the chunk's later
+                // lists, which would read no table through it.
+                once!("draw: dropped, the view of a stage's table lists in scratch memory was refused");
+                return None;
+            }
             self.list_views.insert((heap_key, chunk), view);
         }
         Some((chunk, offset, to.cast()))
@@ -7795,6 +7993,9 @@ impl State {
         if fenced {
             crate::rt::gather_fence(list);
         }
+        if kind == DISPATCH {
+            order_compute_output(list, p);
+        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -7808,6 +8009,32 @@ impl State {
         }
         true
     }
+}
+
+/// The parts a direct dispatch of `groups` thread groups runs in, each at
+/// most [`crate::indirect::PART`] (D3D12's 65,535) in every dimension: the
+/// number of the part's first group in x, and its groups. Together they run
+/// every group once; x's parts are the innermost, in order.
+fn direct_parts(groups: [u32; 3]) -> impl Iterator<Item = (u32, [u32; 3])> {
+    const PART: u32 = crate::indirect::PART;
+    let cut = |n: u32| (0..n).step_by(PART as usize).map(move |at| (at, (n - at).min(PART)));
+    let [x, y, z] = groups;
+    cut(z).flat_map(move |(_, pz)| {
+        cut(y).flat_map(move |(_, py)| cut(x).map(move |(base, px)| (base, [px, py, pz])))
+    })
+}
+
+/// After a dispatch, direct or indirect, of `pipeline`: the wait of the
+/// layer's own its program's writes need before later work reads them
+/// (`crate::barriers::after_compute`), if any.
+fn order_compute_output(list: &HostList, pipeline: &HostPipeline) {
+    let hash = pipeline.stages.first().map(|s| s.shader.hash.as_str());
+    let Some(wait) = hash.and_then(crate::barriers::after_compute) else {
+        return;
+    };
+    crate::barriers::wait(list, wait);
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| tracing::info!("distant windows: a global barrier after their culling dispatch"));
 }
 
 /// The thread groups that hold `threads` threads in each dimension of a
@@ -8931,6 +9158,36 @@ mod tests {
         assert!(!needs_blackwell_dof_barrier_for(true, true, BLACKWELL_DOF_RESOLVE_HASH));
         assert!(!needs_blackwell_dof_barrier_for(false, false, BLACKWELL_DOF_RESOLVE_HASH));
         assert!(!needs_blackwell_dof_barrier_for(true, false, "0000000000000000"));
+    }
+
+    #[test]
+    fn direct_dispatches_run_in_parts_within_the_group_limit() {
+        const MAX: u32 = 65_535;
+        assert_eq!(crate::indirect::PART, MAX, "the limit is D3D12's");
+        let parts = |g: [u32; 3]| direct_parts(g).collect::<Vec<_>>();
+        // Within the limit: one part, as asked.
+        assert_eq!(parts([MAX, MAX, MAX]), [(0, [MAX, MAX, MAX])]);
+        assert_eq!(parts([1, 1, 1]), [(0, [1, 1, 1])]);
+        // x past it: the parts in order, each told its first group, as before.
+        assert_eq!(parts([131_072, 2, 3]), [(0, [MAX, 2, 3]), (MAX, [MAX, 2, 3]), (2 * MAX, [2, 2, 3])]);
+        // y and z past it: parts of the same x groups, numbered from 0.
+        assert_eq!(parts([4, MAX + 1, 1]), [(0, [4, MAX, 1]), (0, [4, 1, 1])]);
+        assert_eq!(parts([4, 1, 2 * MAX + 5]), [(0, [4, 1, MAX]), (0, [4, 1, MAX]), (0, [4, 1, 5])]);
+        // Nothing to run: no part.
+        assert!(parts([0, 7, 7]).is_empty());
+        // Every group once, every part within the limit, every x base the
+        // sum of the x groups before it in its row.
+        for g in [[200_000, 70_000, 3], [MAX + 1, MAX + 1, MAX + 1], [u32::MAX, 1, 1], [3, 1, 140_000]] {
+            let mut all = 0u128;
+            let mut next_x = 0;
+            for (base, p) in direct_parts(g) {
+                assert!(p.iter().all(|&n| (1..=MAX).contains(&n)), "{g:?}: {p:?}");
+                assert_eq!(base, next_x, "{g:?}");
+                next_x = if base + p[0] == g[0] { 0 } else { base + p[0] };
+                all += p.iter().map(|&n| u128::from(n)).product::<u128>();
+            }
+            assert_eq!(all, g.iter().map(|&n| u128::from(n)).product::<u128>(), "{g:?}");
+        }
     }
 }
 

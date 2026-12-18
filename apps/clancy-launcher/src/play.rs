@@ -157,6 +157,57 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
     menu_choices_on(s, layer, crate::system::has_nvidia())
 }
 
+/// The upscaler and the frame generation a game started from the choices `s` runs with, in the
+/// words of the crash report ([`crate::services::Stack`]): what the layer is asked for after the
+/// fallbacks (DLSS with no DLSS here is FSR; Intel's frame generation not got is off), with the
+/// versions `log` (the last run's `play.log`) says, or the one the choice names.
+pub fn stack_of(s: &Settings, layer: Option<&Layer>, nvidia: bool, log: &str) -> crate::services::Stack {
+    let (file, _) = menu_choices_on(s, layer, nvidia);
+    let get = |key: &str| file.iter().find(|(k, _)| *k == key).map(|(_, v)| v.as_str());
+    let seen = crate::services::log_versions(log);
+    let with = |name: &str, version: Option<String>, rest: Option<&str>| {
+        [Some(name.to_owned()), version, rest.map(str::to_owned)].into_iter().flatten().collect::<Vec<_>>().join(" ")
+    };
+    let upscaler = match get("upscaler") {
+        Some("dlss") => {
+            let older = s.get("dlss_version");
+            let version = if older != "newest" && dlss_older_dir(layer, older).is_some() { older } else { crate::deps::DLSS_VERSION };
+            with("DLSS", Some(version.to_owned()), get("upscaler_mode"))
+        }
+        Some("fsr") => {
+            let named = (s.get("fsr_version") == "3.1").then(|| "3.1".to_owned());
+            with("FSR", seen.fsr.clone().or(named), get("upscaler_mode"))
+        }
+        _ => "off (the game's own)".to_owned(),
+    };
+    let frame_generation = if let Some(factor) = xess_factor(s.get("frame_generation"))
+        && has_xess(layer)
+    {
+        let name = format!("XeSS {factor}x");
+        match seen.xess_frame_generation {
+            Some(v) => format!("{name} ({v})"),
+            None => name,
+        }
+    } else {
+        match (get("frame_generator"), get("frame_generation")) {
+            (Some(generator), Some(factor)) if factor != "off" => {
+                let name = match generator {
+                    "dlss" => "DLSS",
+                    "fsr" => "FSR",
+                    "mvfg" => "MVFG",
+                    other => other,
+                };
+                match (generator, &seen.fsr_frame_generation) {
+                    ("fsr", Some(v)) => format!("{name} {factor} ({v})"),
+                    _ => format!("{name} {factor}"),
+                }
+            }
+            _ => "off".to_owned(),
+        }
+    };
+    crate::services::Stack { upscaler, frame_generation }
+}
+
 /// [`menu_choices`] on a PC with an NVIDIA card or without one.
 fn menu_choices_on(s: &Settings, layer: Option<&Layer>, nvidia: bool) -> (Values, Values) {
     let mut file: Values = Vec::new();
@@ -1331,6 +1382,46 @@ mod tests {
         let get = |k: &str| e.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("CLANCY_XESS_FG"), Some("3"));
         assert_eq!(get("CLANCY_XESS_PATH"), Some(xess.display().to_string().as_str()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_report_names_the_upscaler_and_the_frame_generation_a_game_ran_with() {
+        let d = scratch("stack");
+        let layer = layer_in(&d, true, true);
+        let mut s = Settings::default();
+        // FSR, no frame generation; the version the log of the last run says.
+        s.set("upscaler", "fsr quality");
+        let log = "FSR: the title's upscaler context made flags=0x29 headers=\"4.1.1\" runs=\"4.1.2\"\n";
+        let stack = stack_of(&s, Some(&layer), false, log);
+        assert_eq!((stack.upscaler.as_str(), stack.frame_generation.as_str()), ("FSR 4.1.2 quality", "off"));
+        // Without the log, FSR's version is what the choice says, or none.
+        assert_eq!(stack_of(&s, Some(&layer), false, "").upscaler, "FSR quality");
+        s.set("fsr_version", "3.1");
+        assert_eq!(stack_of(&s, Some(&layer), false, "").upscaler, "FSR 3.1 quality");
+        // Intel's frame generation: asked for and got, with its version; not got, off.
+        s.set("frame_generation", "xess 2x");
+        assert_eq!(stack_of(&s, Some(&layer), false, "").frame_generation, "off");
+        let xess = layer.bin.join("xess");
+        std::fs::create_dir_all(&xess).unwrap();
+        std::fs::write(xess.join("libxess_fg.dll"), b"x").unwrap();
+        std::fs::write(xess.join("libxell.dll"), b"x").unwrap();
+        let log = "XeSS frame generation: its swap chain presents version=\"1.3.1\" asked=2 most=2 multiplier=2\n";
+        assert_eq!(stack_of(&s, Some(&layer), false, log).frame_generation, "XeSS 2x (1.3.1)");
+        assert_eq!(stack_of(&s, Some(&layer), false, "").frame_generation, "XeSS 2x");
+        // DLSS and its frame generation on an NVIDIA card; with no DLSS to answer, FSR (and its generator).
+        s.set("upscaler", "dlss balanced");
+        s.set("frame_generation", "mvfg 3x");
+        let stack = stack_of(&s, Some(&layer), true, "");
+        assert_eq!((stack.upscaler.as_str(), stack.frame_generation.as_str()), (format!("DLSS {} balanced", crate::deps::DLSS_VERSION).as_str(), "MVFG 3x"));
+        assert_eq!(stack_of(&s, Some(&layer), false, "").upscaler, "FSR 3.1 balanced");
+        s.set("frame_generation", "fsr 2x");
+        let log = "FSR frame generation: context made picture=1920x1080 version=3.1.6 card_memory_mb=95\n";
+        assert_eq!(stack_of(&s, Some(&layer), false, log).frame_generation, "FSR 2x (3.1.6)");
+        // The game's own upscaler: off, and no frame generation with it.
+        s.set("upscaler", "game taa");
+        let stack = stack_of(&s, Some(&layer), false, log);
+        assert_eq!((stack.upscaler.as_str(), stack.frame_generation.as_str()), ("off (the game's own)", "off"));
         let _ = std::fs::remove_dir_all(&d);
     }
 

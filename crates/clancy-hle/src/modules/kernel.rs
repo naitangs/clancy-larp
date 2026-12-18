@@ -286,7 +286,7 @@ pub fn report_host_aborts() {
             .collect();
         let thread = std::thread::current();
         clancy_loader::log_crash(&format!(
-            "host abort (the process exits with code 3) on thread {:?} ({}): {}",
+            "clancy: host abort (the process exits with code 3) on thread {:?} ({}): {}",
             thread.id(),
             thread.name().unwrap_or("unnamed"),
             stack.join(" < ")
@@ -325,6 +325,7 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
         crate::playtime::checkpoint();
         super::gameinput::shutdown();
+        clancy_core::logging::close();
     }
     host::terminate_process(process, code)
 }

@@ -1309,7 +1309,40 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
                               half replaced", f.rva),
         }
     }
+    if clancy_hle::pager::stream_pool_12g() {
+        let f = p.mip_job_alloc;
+        // SAFETY: the table is for this exact image, mapped at `base`; the
+        // detour compares the entry first, and no title code runs yet.
+        match unsafe {
+            clancy_loader::detour(base + f.rva, f.entry, f.rip_relative, mip_job_alloc as *const () as usize, &MIP_JOB_ALLOC)
+        } {
+            Ok(()) => {
+                clancy_hle::pager::set_free_clamp(true);
+                tracing::info!("hook: the mip job's allocation at title+{:#x} detoured to clamp its free pages", f.rva);
+            }
+            Err(e) => tracing::warn!(
+                "hook: the mip job's allocation at title+{:#x} not detoured ({e}); the streamed pool is not raised",
+                f.rva
+            ),
+        }
+    }
     Ok(())
+}
+
+/// The title's mip job allocation as it was ([`mip_job_alloc`]).
+static MIP_JOB_ALLOC: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of the title's mip job allocation, `fn(free_bytes)`: the same
+/// call, the free bytes clamped once the pool is raised past the title's
+/// budget (`clancy_gpu::pager::clamp_free_bytes`), else as they are. The
+/// other argument registers are passed on as they came.
+extern "system" fn mip_job_alloc(free_bytes: u64, rdx: u64, r8: u64, r9: u64) -> usize {
+    let free_bytes =
+        if clancy_hle::pager::raised() { clancy_hle::pager::clamp_free_bytes(free_bytes as i64) } else { free_bytes };
+    // SAFETY: the address the detour stored, of the function's moved start.
+    let original: extern "system" fn(u64, u64, u64, u64) -> usize =
+        unsafe { std::mem::transmute(MIP_JOB_ALLOC.load(Ordering::Acquire)) };
+    original(free_bytes, rdx, r8, r9)
 }
 
 /// The title's function that calls a render phase, as it was; the offset
@@ -2665,6 +2698,31 @@ pub fn title_guards(blake3_hex: &str, base: usize) {
         Err(e) => tracing::warn!("hook: the early constants upload at title+{:#x} not placed: {e}", f.rva),
     }
     tracing::info!("title guards: {}", if placed.is_empty() { "none placed".to_owned() } else { placed.join(", ") });
+}
+
+/// With `CLANCY_HAIR_TILE_SHADOWS` on (off by default), writes bit 28 into every strand-hair
+/// draw's flags in the image at `base` (`clancy_game::hooks::Hooks::hair_tile_shadows`), if it is
+/// a build we have it for and the block's bytes are the table's: the sun's tiled shadows then send
+/// the hair's tiles to the hair programs whatever `rt_local_shadows` is, and hair lit from behind
+/// at Low no longer glows. The three boot bytes the title composes the bit from stay as they are,
+/// so the local lights' ray-traced shadows they also turn on are untouched; the box list the bit
+/// adds to is bounded by the title (a box is dropped when it is full). Call before the title runs.
+pub fn hair_tile_shadows(blake3_hex: &str, base: usize) {
+    if !clancy_core::switch::on("CLANCY_HAIR_TILE_SHADOWS") {
+        return;
+    }
+    let Some(p) = clancy_game::hooks::hooks(blake3_hex).and_then(|h| h.hair_tile_shadows.as_ref()) else {
+        tracing::warn!("hook: none for this build (hair tile shadows): CLANCY_HAIR_TILE_SHADOWS does nothing");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title code
+    // runs yet; `patch` compares the whole block first. The block is entered only at its first
+    // byte, the bytes written are whole instructions over whole instructions ending in a jump
+    // to where the block ends, and the rest of it is written back as it was.
+    match unsafe { clancy_loader::patch(base + p.rva, p.old, p.new) } {
+        Ok(()) => tracing::info!("hook: hair goes to the hair tile shadows whatever rt_local_shadows is (CLANCY_HAIR_TILE_SHADOWS)"),
+        Err(e) => tracing::warn!("hook: hair tile shadows at title+{:#x} not patched: {e}", p.rva),
+    }
 }
 
 /// The originals of the title's four density getters (`clancy_game::hooks::Population`).

@@ -112,6 +112,55 @@ fn heap_size() -> u64 {
     SIZE.get().copied().unwrap_or(HEAP_DEFAULT)
 }
 
+/// The card's heaps of placed buffers with [`small_heaps`]: still the
+/// largest piece ([`MOST`]).
+const SMALL_HEAPS_CARD: u64 = 32 << 20;
+/// The heaps of reserved buffers' tiles ([`Kind::CardTiles`]) with
+/// [`small_heaps`]: four of streamed geometry's chunks of 4 MiB, or many of
+/// ray tracing's of 1 MiB and 64 KiB. Each chunk lives as long as what it
+/// backs; in smaller heaps fewer of them hold a heap.
+const SMALL_HEAPS_TILES: u64 = 16 << 20;
+// Checked when the crate builds: the largest piece fits, whole steps.
+const _: () = assert!(SMALL_HEAPS_CARD >= MOST && SMALL_HEAPS_CARD.is_multiple_of(STEP));
+const _: () = assert!(SMALL_HEAPS_TILES.is_multiple_of(STEP));
+
+/// `CLANCY_SMALL_HEAPS=1` on a card under [`SMALL_CARD`] (`crate::cardmem::small_card`, a
+/// `--card-budget` under it counts): the card's heaps made from then on are smaller
+/// ([`sized_for`]), and while the card's use is past its budget a quiet empty card heap goes
+/// after one sweep, not [`QUIET_SWEEPS`] ([`sweeps_to_go`]). Off by default, and until the card
+/// is known; settled once it is.
+fn small_heaps() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    if !*ASKED.get_or_init(|| clancy_core::switch::on("CLANCY_SMALL_HEAPS")) {
+        return false;
+    }
+    let Some(small) = crate::cardmem::small_card() else { return false };
+    *ON.get_or_init(|| {
+        tracing::info!(on = small, small_card = small, "placed buffers: smaller card heaps on a small card (CLANCY_SMALL_HEAPS)");
+        small
+    })
+}
+
+/// The size of a heap of `kind` made with the heaps' size `size`
+/// ([`heap_size`]) and [`small_heaps`] `small`: never larger than `size`; the
+/// kinds in the PC's memory keep it (upload memory's refills are sized by it).
+fn sized_for(kind: Kind, size: u64, small: bool) -> u64 {
+    match kind {
+        Kind::Card if small => SMALL_HEAPS_CARD.min(size),
+        Kind::CardTiles if small => SMALL_HEAPS_TILES.min(size),
+        _ => size,
+    }
+}
+
+/// The size of a heap of `kind` made now for a piece of `len` bytes.
+fn new_heap_size(kind: Kind, len: u64) -> u64 {
+    sized_for(kind, heap_size(), small_heaps()).max(len)
+}
+
 /// The largest buffer cut from a heap (larger ones are committed, as before).
 const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
@@ -162,6 +211,8 @@ impl Kind {
 
 struct Heap {
     heap: ID3D12Heap,
+    /// Its bytes ([`new_heap_size`]).
+    size: u64,
     /// Free pieces: offset to length, none touching another.
     free: BTreeMap<u64, u64>,
     /// Their bytes.
@@ -176,7 +227,7 @@ struct Heap {
 
 impl Heap {
     fn empty(&self) -> bool {
-        self.free_bytes == heap_size()
+        self.free_bytes == self.size
     }
 }
 
@@ -311,15 +362,16 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             crate::ahead::Turn::Again => {}
         }
     };
-    let heap = make_heap(device, kind, attempt)?;
+    let size = new_heap_size(kind, len);
+    let heap = make_heap(device, kind, attempt, size)?;
     if gated {
         crate::ahead::made(crate::ahead::What::Heap, false);
     }
     let mut free = BTreeMap::new();
-    if heap_size() > len {
-        free.insert(len, heap_size() - len);
+    if size > len {
+        free.insert(len, size - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: heap_size() - len, quiet_sweeps: 0, ahead: false };
+    let made = Heap { heap: heap.clone(), size, free, free_bytes: size - len, quiet_sweeps: 0, ahead: false };
     let number = install(kind, made, attempt);
     drop(turn);
     Some((heap, number, 0))
@@ -355,7 +407,7 @@ fn cut(pool: &mut Pool, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     h.free_bytes -= len;
     h.quiet_sweeps = 0;
     if std::mem::take(&mut h.ahead) {
-        crate::ahead::spent(heap_size());
+        crate::ahead::spent(h.size);
     }
     Some((h.heap.clone(), i, at))
 }
@@ -381,20 +433,21 @@ fn wants_ahead(pool: &Pool) -> bool {
         .heaps
         .iter()
         .flatten()
-        .fold((0, 0, false), |(all, free, spare), h| (all + heap_size(), free + h.free_bytes, spare || h.empty()));
+        .fold((0, 0, false), |(all, free, spare), h| (all + h.size, free + h.free_bytes, spare || h.empty()));
     crate::ahead::may_make(crate::ahead::past(all - free, all), spare, heap_size())
 }
 
-/// A heap of `kind` made on the host, for creation attempt `attempt`, with no
-/// lock held: counted, named, its residency set. `None` where the host made
-/// none (said, and the kind's creation paused or stopped, [`HeapCreation`]).
-fn make_heap(device: &ID3D12Device, kind: Kind, attempt: u64) -> Option<ID3D12Heap> {
+/// A heap of `kind` of `size` bytes made on the host, for creation attempt
+/// `attempt`, with no lock held: counted, named, its residency set. `None`
+/// where the host made none (said, and the kind's creation paused or
+/// stopped, [`HeapCreation`]).
+fn make_heap(device: &ID3D12Device, kind: Kind, attempt: u64, size: u64) -> Option<ID3D12Heap> {
     // (Also a retry after out of memory's rest: none on a removed device.)
     if crate::host::lost() {
         return None;
     }
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: heap_size(),
+        SizeInBytes: size,
         Properties: match kind {
             Kind::Card | Kind::CardTiles => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -436,8 +489,8 @@ fn make_heap(device: &ID3D12Device, kind: Kind, attempt: u64) -> Option<ID3D12He
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", heap_size());
-    crate::hostmem::heap_of_pieces(kind.place(), heap_size());
+    crate::made::at("heap of placed buffers", size);
+    crate::hostmem::heap_of_pieces(kind.place(), size);
     crate::residency::set_heap(
         device,
         &heap,
@@ -487,11 +540,11 @@ fn upload_heap_ahead() {
         let Some(attempt) = pool.creation.begin(Instant::now) else { return };
         attempt
     };
-    let Some(heap) = make_heap(&host.device, Kind::Upload, attempt) else { return };
-    let size = heap_size();
+    let size = new_heap_size(Kind::Upload, 0);
+    let Some(heap) = make_heap(&host.device, Kind::Upload, attempt, size) else { return };
     crate::ahead::held(size);
     crate::ahead::made(crate::ahead::What::Heap, true);
-    let made = Heap { heap, free: BTreeMap::from([(0, size)]), free_bytes: size, quiet_sweeps: 0, ahead: true };
+    let made = Heap { heap, size, free: BTreeMap::from([(0, size)]), free_bytes: size, quiet_sweeps: 0, ahead: true };
     install(Kind::Upload, made, attempt);
     drop(ticket);
 }
@@ -542,9 +595,9 @@ fn release(kind: usize, released: Option<Heap>) {
         } else {
             crate::hostmem::Place::Pc
         };
-        crate::hostmem::heap_of_pieces_gone(place, heap_size());
+        crate::hostmem::heap_of_pieces_gone(place, h.size);
         if h.ahead {
-            crate::ahead::spent(heap_size());
+            crate::ahead::spent(h.size);
             AHEAD_UNUSED_GONE.store(crate::host::now_ms().max(1), Ordering::Relaxed);
         }
         COUNT[3].fetch_add(1, Ordering::Relaxed);
@@ -556,6 +609,13 @@ fn release(kind: usize, released: Option<Heap>) {
 /// [`let_go_quiet_spares`] may let it go: buffers made and dropped every frame
 /// keep taking pieces of it and set the count back.
 const QUIET_SWEEPS: u8 = 5;
+
+/// The quiet sweeps after which a spare of a kind `on_card` may go, with
+/// [`small_heaps`] `small` and the card's use past its budget (`over`): one
+/// for a card heap with both, [`QUIET_SWEEPS`] otherwise.
+fn sweeps_to_go(on_card: bool, small: bool, over: bool) -> u8 {
+    if on_card && small && over { 1 } else { QUIET_SWEEPS }
+}
 
 /// A heap's count of quiet sweeps after one more sweep that found it `empty`
 /// or not.
@@ -585,11 +645,15 @@ pub(crate) fn let_go_quiet_spares() {
     if !quiet_spares_go() {
         return;
     }
-    let tight = crate::cardmem::figures().is_some_and(|f| f.used >= f.target());
+    let figures = crate::cardmem::figures();
+    let tight = figures.is_some_and(|f| f.used >= f.target());
+    let over = figures.is_some_and(|f| f.budget != 0 && f.used > f.budget);
+    let small = small_heaps();
     let low_ram = crate::lowram::on();
     for kind in [Kind::Card, Kind::CardTiles, Kind::Upload, Kind::ReadBack, Kind::Shared] {
         let Some(goes) = spare_may_go(kind, tight, low_ram) else { continue };
         let on_card = kind.place() == crate::hostmem::Place::Card;
+        let needed = sweeps_to_go(on_card, small, over);
         let kind = kind as usize;
         let gone = {
             let mut pools = pools();
@@ -597,7 +661,7 @@ pub(crate) fn let_go_quiet_spares() {
             for (i, slot) in pools[kind].heaps.iter_mut().enumerate() {
                 if let Some(h) = slot {
                     h.quiet_sweeps = after_sweep(h.quiet_sweeps, h.empty());
-                    if pick.is_none() && h.quiet_sweeps >= QUIET_SWEEPS {
+                    if pick.is_none() && h.quiet_sweeps >= needed {
                         pick = Some(i);
                     }
                 }
@@ -618,6 +682,25 @@ pub(crate) fn let_go_quiet_spares() {
         }
         release(kind, gone);
     }
+}
+
+/// Lets go at once of every card heap with nothing placed in it, whatever its
+/// quiet count (`crate::cardmem::trim_spill`: the card's use stood past the
+/// system's budget). Returns how many went. The next buffers make a heap
+/// again.
+pub(crate) fn let_go_empty_card_spares() -> usize {
+    let mut gone = 0;
+    for kind in [Kind::Card as usize, Kind::CardTiles as usize] {
+        let taken: Vec<Heap> = {
+            let mut pools = pools();
+            pools[kind].heaps.iter_mut().filter(|h| h.as_ref().is_some_and(Heap::empty)).filter_map(Option::take).collect()
+        };
+        for h in taken {
+            gone += 1;
+            release(kind, Some(h));
+        }
+    }
+    gone
 }
 
 /// Whether the quiet spare of `kind` may go at a sweep: a card kind's while
@@ -854,7 +937,7 @@ pub(crate) fn counts() -> [u64; 5] {
 
 #[cfg(test)]
 mod size_tests {
-    use super::{HEAP_DEFAULT, SMALL_CARD_HEAP, heap_size_for};
+    use super::{HEAP_DEFAULT, Kind, MOST, SMALL_CARD_HEAP, heap_size_for, sized_for};
 
     #[test]
     fn small_cards_get_smaller_buffer_heaps_that_still_hold_the_largest_buffer() {
@@ -865,11 +948,42 @@ mod size_tests {
         assert_eq!(heap_size_for(8 << 30, Some(256)), 256 << 20);
         assert_eq!(heap_size_for(16 << 30, Some(33)), HEAP_DEFAULT);
     }
+
+    #[test]
+    fn small_heaps_shrink_only_the_card_kinds() {
+        let all = [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::CardTiles];
+        // Off (or not a small card): every kind as before.
+        for kind in all {
+            for size in [SMALL_CARD_HEAP, HEAP_DEFAULT] {
+                assert_eq!(sized_for(kind, size, false), size);
+            }
+        }
+        assert_eq!(sized_for(Kind::Card, SMALL_CARD_HEAP, true), 32 << 20);
+        assert_eq!(sized_for(Kind::CardTiles, SMALL_CARD_HEAP, true), 16 << 20);
+        for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
+            assert_eq!(sized_for(kind, SMALL_CARD_HEAP, true), SMALL_CARD_HEAP);
+        }
+        // Never larger than the heaps' size asked for (`CLANCY_HEAP_MB=32`).
+        assert_eq!(sized_for(Kind::Card, 32 << 20, true), 32 << 20);
+        assert_eq!(sized_for(Kind::CardTiles, 32 << 20, true), 16 << 20);
+        // Still the largest piece a buffer is cut from.
+        assert!(sized_for(Kind::Card, SMALL_CARD_HEAP, true) >= MOST);
+    }
 }
 
 #[cfg(test)]
 mod spare_tests {
-    use super::{Kind, QUIET_SWEEPS, after_sweep, spare_may_go};
+    use super::{Kind, QUIET_SWEEPS, after_sweep, spare_may_go, sweeps_to_go};
+
+    #[test]
+    fn with_small_heaps_a_card_spare_goes_after_one_sweep_past_the_budget() {
+        assert_eq!(sweeps_to_go(true, true, true), 1);
+        // At the target but within the budget, without the switch, or in the PC's memory: as before.
+        assert_eq!(sweeps_to_go(true, true, false), QUIET_SWEEPS);
+        assert_eq!(sweeps_to_go(true, false, true), QUIET_SWEEPS);
+        assert_eq!(sweeps_to_go(false, true, true), QUIET_SWEEPS);
+        assert_eq!(after_sweep(0, true), 1);
+    }
 
     #[test]
     fn a_heap_counts_quiet_only_while_it_stays_empty() {

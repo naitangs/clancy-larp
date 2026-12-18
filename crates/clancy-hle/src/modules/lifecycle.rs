@@ -325,6 +325,9 @@ extern "system" fn window_proc(
     if message == wm::WM_SETFOCUS {
         detach_ime(hwnd);
     }
+    if clancy_gpu::reflex::handle_window_message(message) {
+        return 0;
+    }
     if clancy_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
     }
@@ -425,6 +428,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         clancy_tracy::thread_name("clancy: end deadline");
         std::thread::sleep(SUSPEND_DEADLINE + END_DEADLINE);
         tracing::warn!(seconds = (SUSPEND_DEADLINE + END_DEADLINE).as_secs(), "title: still running after the end began; the process is ended now");
+        clancy_core::logging::close();
         // SAFETY: ends this process.
         unsafe { TerminateProcess(GetCurrentProcess(), 0) };
     });
@@ -523,6 +527,7 @@ fn end() {
         let step = *step.lock().unwrap_or_else(|e| e.into_inner());
         tracing::warn!(step, seconds = CLEANUP_DEADLINE.as_secs(), "title: the end's cleanup did not finish; the process is ended without it");
     }
+    clancy_core::logging::close();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }

@@ -308,6 +308,19 @@ extern "system" fn compute_root_view(context: usize, address: u64, size: u64) ->
     }
 }
 
+/// The index count of a structure's geometry: from the packed index object
+/// `packed` where there is one (its dword at +0xA, the low 23 bits in
+/// triangles), else from the index buffer `ib` (its dword at +8), else 0.
+/// With neither, nothing is read: `ib + 8` of a geometry with no index
+/// buffer is address 8. `read` reads a title dword.
+fn index_count(packed: usize, ib: usize, read: impl FnOnce(usize) -> u32) -> u32 {
+    match (packed, ib) {
+        (0, 0) => 0,
+        (0, ib) => read(ib + 8),
+        (packed, _) => (read(packed + 0xA) & 0x7F_FFFF).wrapping_mul(3),
+    }
+}
+
 /// In place of `xmem_bvh_title_geometry_from_drawable_q(out, geometry,
 /// opaque, own_format)`: the 48-byte geometry `out` from the drawable's
 /// `geometry` (+8 the vertex buffer, whose +0x40 is its format; +0x10 the
@@ -320,7 +333,7 @@ extern "system" fn bvh_geometry(out: usize, geometry: usize, opaque: u64, own_fo
         let packed = get::<usize>(geometry + 0x40);
         let vb = get::<usize>(geometry + 8);
         let ib = get::<usize>(geometry + 0x10);
-        let indices = if packed != 0 { (get::<u32>(packed + 0xA) & 0x7F_FFFF).wrapping_mul(3) } else { get::<u32>(ib + 8) };
+        let indices = index_count(packed, ib, |at| get::<u32>(at));
         let format = get::<usize>(vb + 0x40);
         let flags = ((opaque as u8).wrapping_add(opaque as u8) | (get::<u8>(out) & 0xF8)).wrapping_add(1);
         put::<u8>(out, flags);
@@ -560,7 +573,20 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::buffer_extent;
+    use super::{buffer_extent, index_count};
+
+    #[test]
+    fn a_geometry_with_no_index_buffer_counts_no_index_and_reads_nothing() {
+        assert_eq!(index_count(0, 0, |at| panic!("read at {at:#x}")), 0);
+        let read = |at| match at {
+            0x500A => 0xFF80_0004, // 4 triangles, the high bits left out
+            0x7008 => 36,
+            _ => panic!("read at {at:#x}"),
+        };
+        assert_eq!(index_count(0, 0x7000, read), 36);
+        assert_eq!(index_count(0x5000, 0, read), 12);
+        assert_eq!(index_count(0x5000, 0x7000, read), 12);
+    }
 
     #[test]
     fn rejects_buffer_extent_overflow_before_initial_data_is_copied() {

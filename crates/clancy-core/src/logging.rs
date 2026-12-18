@@ -39,6 +39,15 @@
 //! - A count that shows a wrong premise when it is not 0 says `expected 0`.
 //! - A long report continues on lines indented two spaces; no line much
 //!   past 200 characters.
+//!
+//! # Writer
+//!
+//! A thread that logs writes its line to stderr itself. With
+//! `CLANCY_ASYNC_LOG=1` it formats the line and leaves it to a thread of the
+//! log's own, which writes the lines in order, many at a time
+//! ([`queue`]): [`flush`] waits for the lines given so far, and [`close`]
+//! also has every later line written by its own thread, for the end of the
+//! process.
 
 use std::io::Write;
 
@@ -62,20 +71,80 @@ const DEFAULT: &str = if cfg!(feature = "diagnostics") {
     "info"
 };
 
+mod queue;
+
+/// The log's own writer thread, with `CLANCY_ASYNC_LOG` ([`queue`]).
+static QUEUE: std::sync::OnceLock<std::sync::Arc<queue::Queue>> = std::sync::OnceLock::new();
+
+/// How long [`flush`] and [`close`] wait for the lines given so far.
+const FLUSH_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
 pub fn init() {
     let filter = filter(
         std::env::var("CLANCY_LOG").ok(),
         std::env::var("RUST_LOG").ok(),
     );
-    let _ = tracing_subscriber::registry()
+    if crate::switch::on("CLANCY_ASYNC_LOG")
+        && let Some(queue) = queue::Queue::start(std::sync::Arc::new(to_stderr))
+    {
+        let queue = std::sync::Arc::new(queue);
+        if install(filter, queue::Lines(queue.clone())) {
+            let _ = QUEUE.set(queue);
+            tracing::info!("log: lines written by a thread of the log's own (CLANCY_ASYNC_LOG)");
+        }
+        return;
+    }
+    install(filter, std::io::stderr);
+}
+
+/// The subscriber, its lines going to `writer`; whether it was installed.
+fn install<W>(filter: EnvFilter, writer: W) -> bool
+where
+    W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+{
+    tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
         .with(
             tracing_subscriber::fmt::layer()
                 .with_target(true)
-                .with_writer(std::io::stderr),
+                .with_writer(writer),
         )
-        .try_init();
+        .try_init()
+        .is_ok()
+}
+
+/// The writer thread's output: stderr, a write error ignored as the
+/// formatter's own writer ignores it.
+fn to_stderr(bytes: &[u8]) {
+    let _ = std::io::stderr().write_all(bytes);
+}
+
+/// With `CLANCY_ASYNC_LOG`, waits (up to half a second) until every line
+/// logged so far is written; nothing without it. Takes no lock and makes no
+/// allocation: a crash handler may call it. For a crash report, a panic,
+/// and anything that ends the process without returning from `main`.
+pub fn flush() {
+    if let Some(queue) = QUEUE.get() {
+        queue.flush(FLUSH_WAIT);
+    }
+}
+
+/// [`flush`], then every line logged later written by its own thread, as
+/// without `CLANCY_ASYNC_LOG`: for the end of the process, before other
+/// threads are ended (a thread ended in the queue's lock would leave it
+/// taken).
+pub fn close() {
+    if let Some(queue) = QUEUE.get() {
+        queue.close(FLUSH_WAIT);
+    }
+}
+
+/// The id of the log's writer thread (`CLANCY_ASYNC_LOG`), for whoever ends
+/// the process' other threads: ended in a write, it would leave stderr's
+/// lock taken.
+pub fn writer_thread() -> Option<u32> {
+    QUEUE.get()?.writer_thread()
 }
 
 /// The filter `CLANCY_LOG`'s value asks for, else `RUST_LOG`'s, else

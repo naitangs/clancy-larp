@@ -33,6 +33,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::Duration;
 
 use clancy_formats::bcpack::{self, Tables};
+use clancy_formats::bcpack_fast;
 use clancy_gpu::mips::Destination;
 
 mod destinations;
@@ -682,8 +683,8 @@ fn total_ram_gib() -> Option<u64> {
 /// 6 at <=24 GiB, 12 at <=32 GiB, 16 at <=64 GiB, 24 above, 8 if unknown;
 /// `GlobalMemoryStatusEx` rounds `ullTotalPhys >> 30` down, so 16/24/32/64 GiB
 /// hosts typically report 15/23/31/63 GiB) prevents thread/allocator pressure
-/// on high-core-count, 16–32 GiB PCs while workers run at
-/// `THREAD_PRIORITY_BELOW_NORMAL`. Explicit `CLANCY_DSTORAGE_WORKERS` /
+/// on high-core-count, 16–32 GiB PCs while workers run (by default,
+/// [`worker_priority`]) at `THREAD_PRIORITY_BELOW_NORMAL`. Explicit `CLANCY_DSTORAGE_WORKERS` /
 /// `DARNER_DSTORAGE_WORKERS` stays uncapped by RAM (`clamp(1, 64)`).
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     match ram_gib {
@@ -707,7 +708,7 @@ const SMALL_WORKERS: usize = 4;
 /// ([`SMALL_WORKERS`]) does not take the workers under this (nor under
 /// [`memory_cap`]'s): the small cap is there to leave the title's threads the
 /// processor, not to hold back reads on a PC with the memory for more of
-/// them at a time (the workers run below normal priority).
+/// them at a time (the workers run below normal priority by default).
 const ROOMY_SMALL_WORKERS: usize = 6;
 
 /// Installed memory from which a small processor keeps
@@ -762,6 +763,8 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
+        // Read and said once, before the workers take it.
+        worker_priority();
         let parallelism = clancy_core::processors::usable();
         let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
         let workers = std::env::var("CLANCY_DSTORAGE_WORKERS")
@@ -817,15 +820,61 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+/// The workers' thread priority (`CLANCY_DSTORAGE_PRIORITY`). Never above
+/// normal: the title's threads keep theirs over the reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerPriority {
+    /// Below normal, the default: the reads take the time the title's
+    /// threads leave.
+    Below,
+    /// Normal, as the title's own threads: on a processor of few cores a
+    /// read the title waits for (a line of dialogue, a message on screen)
+    /// is not held behind them.
+    Normal,
+}
+
+/// [`WorkerPriority`] by `CLANCY_DSTORAGE_PRIORITY`, read once and logged.
+fn worker_priority() -> WorkerPriority {
+    static PRIORITY: OnceLock<WorkerPriority> = OnceLock::new();
+    *PRIORITY.get_or_init(|| {
+        let small = clancy_core::processors::small();
+        let priority = worker_priority_for(std::env::var_os("CLANCY_DSTORAGE_PRIORITY").as_deref(), small);
+        tracing::info!(?priority, small, "dstorage: workers' thread priority (CLANCY_DSTORAGE_PRIORITY)");
+        priority
+    })
+}
+
+/// [`worker_priority`] for `value`: `normal` (or `0`, Windows' number for
+/// it), `below` (or `-1`); unset, empty or another word (warned of): normal on
+/// a small processor (`small`, 12 logical processors or fewer), where reads
+/// below normal waited behind the title's threads (a player's six-core PC:
+/// 120 to 165 ms a request; the A/B on six cores showed no frame-rate cost),
+/// below normal on a larger one, as before.
+fn worker_priority_for(value: Option<&std::ffi::OsStr>, small: bool) -> WorkerPriority {
+    const WORDS: [&str; 4] = ["normal", "0", "below", "-1"];
+    match clancy_core::switch::word_in("CLANCY_DSTORAGE_PRIORITY", value, &WORDS) {
+        Some(w) if WORDS[..2].contains(&w) => WorkerPriority::Normal,
+        Some(_) => WorkerPriority::Below,
+        None if small => WorkerPriority::Normal,
+        None => WorkerPriority::Below,
+    }
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-        );
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+        let priority = match worker_priority() {
+            WorkerPriority::Below => THREAD_PRIORITY_BELOW_NORMAL,
+            WorkerPriority::Normal => THREAD_PRIORITY_NORMAL,
+        };
+        // SAFETY: the pseudo-handle is valid for the current thread.
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), priority);
+        }
     }
     let mut lanes = scheduler.lock();
     loop {
@@ -1524,15 +1573,17 @@ fn execute_once(request: &Request, into: Option<&Destination>) -> Result<Served,
         let bytes = if options & MEMORY_SOURCE == 0 {
             Some(read_file_bytes(request).map_err(|hr| fail(hr, "reading the plain source"))?)
         } else { None };
-        return stats::timed(Phase::Write, || {
+        let written = stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 if let Some(data) = &bytes { out.copy_from_slice(data); }
                 else { read_into(request, out)?; }
                 Ok(size)
             })
-        })
-        .map(|()| Served::Plain)
-        .map_err(|hr| fail(hr, "copying"));
+        });
+        if let Some(bytes) = bytes {
+            kept::give(bytes);
+        }
+        return written.map(|()| Served::Plain).map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // The store: a BCPack request from a file it holds is written from
@@ -1568,6 +1619,9 @@ fn execute_once(request: &Request, into: Option<&Destination>) -> Result<Served,
             Ok(n)
         })
     })?;
+    if let Cow::Owned(source) = source {
+        kept::give(source);
+    }
     if let (Some(wanted), Some(kept)) = (wanted, kept) {
         wanted.put(kept);
     }
@@ -1598,9 +1652,12 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
+        let mut packed = kept::take(request.intermediate_size as usize);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
         packed.truncate(n);
+        if let Cow::Owned(source) = source {
+            kept::give(source);
+        }
         return Ok(Cow::Owned(packed));
     }
     Ok(source)
@@ -1610,7 +1667,10 @@ fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRES
 /// `tables`, else zlib. Returns the bytes it produced.
 fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     match tables {
-        Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
+        Some(tables) => stats::timed(Phase::Unpack, || match fast_bcpack() {
+            Some(fast) => fast.decode(bc, source, out, tables),
+            None => bcpack::decode(bc, source, out, tables),
+        })
             .map(|()| out.len())
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
         None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
@@ -1645,6 +1705,20 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
             Err(E_NOTIMPL)
         }
     }
+}
+
+/// `CLANCY_FAST_BCPACK=1`: BCPack by the faster decoder
+/// (`clancy_formats::bcpack_fast`), into the same bytes; a stream it refuses
+/// goes to clancy's own. Off by default; `None` without it.
+fn fast_bcpack() -> Option<&'static bcpack_fast::Fast> {
+    static FAST: OnceLock<Option<bcpack_fast::Fast>> = OnceLock::new();
+    FAST.get_or_init(|| {
+        let on = clancy_core::switch::on("CLANCY_FAST_BCPACK");
+        let fast = on.then(bcpack_fast::Fast::builtin).flatten();
+        tracing::info!(on, taken = fast.is_some(), "dstorage: BCPack by the faster decoder (CLANCY_FAST_BCPACK)");
+        fast
+    })
+    .as_ref()
 }
 
 /// The tables clancy ships with.
@@ -1721,9 +1795,106 @@ fn read_file_once(request: &Request) -> Result<Vec<u8>, HRESULT> {
     {
         return Err(END_OF_FILE);
     }
-    let mut bytes = vec![0; size];
+    let mut bytes = kept::take(size);
     read_into(request, &mut bytes)?;
     Ok(bytes)
+}
+
+/// Each worker's byte buffers for a request's source and its inflated bytes, kept from one
+/// request to the next: a new zeroed `Vec` a request cost its allocation and the system's
+/// zeroing of fresh pages, seconds of a weak processor's time over minutes of driving
+/// downtown. A buffer taken holds an earlier request's bytes, or zeros past them;
+/// every caller writes it whole (a read fills it or fails, and of an inflate only what it wrote
+/// is used). Buffers over [`kept::MOST`] are not kept, and at most [`kept::KEPT`] a thread.
+mod kept {
+    use std::cell::RefCell;
+
+    pub(super) const MOST: usize = 16 << 20;
+    pub(super) const KEPT: usize = 2;
+
+    thread_local! {
+        static BUFFERS: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// A buffer of `len` bytes: the least kept one large enough, else a new one.
+    pub(super) fn take(len: usize) -> Vec<u8> {
+        let found = if len <= MOST {
+            BUFFERS.with_borrow_mut(|kept| {
+                let at = kept
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| b.capacity() >= len)
+                    .min_by_key(|(_, b)| b.capacity())
+                    .map(|(i, _)| i)?;
+                Some(kept.swap_remove(at))
+            })
+        } else {
+            None
+        };
+        match found {
+            Some(mut buffer) => {
+                // Shorter keeps its bytes; longer is zeroed past what it had.
+                buffer.resize(len, 0);
+                buffer
+            }
+            None => vec![0; len],
+        }
+    }
+
+    /// `buffer` is done with: kept for the thread's next [`take`] where there is room.
+    pub(super) fn give(buffer: Vec<u8>) {
+        if buffer.capacity() == 0 || buffer.capacity() > MOST {
+            return;
+        }
+        BUFFERS.with_borrow_mut(|kept| {
+            if kept.len() < KEPT {
+                kept.push(buffer);
+            } else if let Some(least) = kept.iter_mut().min_by_key(|b| b.capacity())
+                && least.capacity() < buffer.capacity()
+            {
+                *least = buffer;
+            }
+        });
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{KEPT, MOST, give, take};
+
+        #[test]
+        fn a_buffer_is_kept_for_the_threads_next_request() {
+            std::thread::spawn(|| {
+                let mut a = take(4096);
+                assert_eq!(a.len(), 4096);
+                a.fill(7);
+                let at = a.as_ptr();
+                give(a);
+                // Smaller: the same memory, an earlier request's bytes.
+                let b = take(1000);
+                assert_eq!((b.len(), b.as_ptr()), (1000, at));
+                assert!(b.iter().all(|&x| x == 7));
+                give(b);
+                // Larger than its length now, within its capacity: zeros past what it had.
+                let c = take(4096);
+                assert_eq!(c.as_ptr(), at);
+                assert!(c[..1000].iter().all(|&x| x == 7) && c[1000..].iter().all(|&x| x == 0));
+                give(c);
+                // Larger than any kept: a new one, zeroed.
+                let d = take(8192);
+                assert!(d.iter().all(|&x| x == 0));
+                // Over the most: never kept.
+                give(vec![0; MOST + 1]);
+                for _ in 0..KEPT + 2 {
+                    give(vec![0; 64]);
+                }
+                assert_eq!(super::BUFFERS.with_borrow(Vec::len), KEPT);
+                // The larger kept rather than a smaller one.
+                assert!(super::BUFFERS.with_borrow(|k| k.iter().any(|b| b.capacity() >= 4096)));
+            })
+            .join()
+            .unwrap();
+        }
+    }
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
@@ -1908,6 +2079,25 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    #[test]
+    fn the_workers_priority_is_normal_on_a_small_processor_unless_asked_otherwise() {
+        use std::ffi::OsStr;
+        for small in [false, true] {
+            let default = if small { WorkerPriority::Normal } else { WorkerPriority::Below };
+            assert_eq!(worker_priority_for(None, small), default, "small {small}");
+            for normal in ["normal", "NORMAL", " Normal ", "0"] {
+                assert_eq!(worker_priority_for(Some(OsStr::new(normal)), small), WorkerPriority::Normal, "{normal:?}");
+            }
+            for below in ["below", "Below", "-1"] {
+                assert_eq!(worker_priority_for(Some(OsStr::new(below)), small), WorkerPriority::Below, "{below:?}");
+            }
+            // Empty, or another word (above normal is no choice, warned of): the default.
+            for other in ["", "1", "above", "high", "below normal"] {
+                assert_eq!(worker_priority_for(Some(OsStr::new(other)), small), default, "{other:?}");
+            }
+        }
+    }
 
     #[test]
     fn invalid_source_errors_include_a_repair_hint() {

@@ -10,8 +10,6 @@
 //! first for all three ([`hdr_wanted`], [`nits_wanted`]); the variable is
 //! read here only with nothing asked (a value the settings do not take,
 //! the old `DARNER_*` names).
-//!
-//! Ported from Darner (`host/hdr.rs`, GPL-3.0-or-later).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
@@ -97,24 +95,47 @@ fn env_max_nits(value: Option<&str>) -> Option<f32> {
 }
 
 /// Whether HDR10 output is on: what the settings ask (0 nothing, 1 off,
-/// 2 on), else the variable.
-fn hdr_wanted(asked: u8, env_on: bool) -> bool {
+/// 2 on), else the variable (`None` unset), else `auto` ([`auto_hdr`]).
+fn hdr_wanted(asked: u8, env: Option<bool>, auto: bool) -> bool {
     match asked {
         1 => false,
         2 => true,
-        _ => env_on,
+        _ => env.unwrap_or(auto),
     }
 }
 
 /// Whether HDR10 output was opted in, by `CLANCY_HDR=1` or the settings'
-/// `hdr` row.
+/// `hdr` row, or, with neither saying, by `CLANCY_AUTO_HDR` ([`auto_hdr`]).
+/// On still needs Windows HDR on the display ([`display_info`]).
 pub fn hdr_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    let env_on = *ON.get_or_init(|| {
-        std::env::var("CLANCY_HDR").is_ok_and(|v| asked_on(&v))
-            || std::env::var("DARNER_HDR").is_ok_and(|v| asked_on(&v))
+    static ENV: OnceLock<Option<bool>> = OnceLock::new();
+    let env = *ENV.get_or_init(|| {
+        let values = [std::env::var("CLANCY_HDR").ok(), std::env::var("DARNER_HDR").ok()];
+        env_hdr(values.iter().map(Option::as_deref))
     });
-    hdr_wanted(HDR_ASKED.load(Ordering::Relaxed), env_on)
+    hdr_wanted(HDR_ASKED.load(Ordering::Relaxed), env, auto_hdr())
+}
+
+/// What the HDR variables (`CLANCY_HDR`, the old `DARNER_HDR`) say: none
+/// when neither is set (or set blank, as the menu's start options take it),
+/// else whether one asks for HDR10 ([`asked_on`]).
+fn env_hdr<'a>(values: impl Iterator<Item = Option<&'a str>>) -> Option<bool> {
+    values.flatten().filter(|v| !v.trim().is_empty()).fold(None, |on, v| Some(on.unwrap_or(false) || asked_on(v)))
+}
+
+/// `CLANCY_AUTO_HDR` (`1`, `on` or `true`, any case; read once): HDR10 when
+/// Windows has the display in HDR mode, wherever neither the settings' `hdr`
+/// row nor `CLANCY_HDR` says on or off. Off by default; a display Windows
+/// has in SDR stays SDR ([`display_info`]).
+fn auto_hdr() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| auto_hdr_asked(std::env::var("CLANCY_AUTO_HDR").ok().as_deref()))
+}
+
+/// A `CLANCY_AUTO_HDR` value: on for `1`, `on` or `true` (the spaces around
+/// it left out), off for anything else or none.
+fn auto_hdr_asked(value: Option<&str>) -> bool {
+    value.is_some_and(|v| ["1", "on", "true"].iter().any(|on| v.trim().eq_ignore_ascii_case(on)))
 }
 
 /// Whether a `CLANCY_HDR` value asks for HDR10: `1`, the spaces around it
@@ -209,7 +230,13 @@ pub fn display_info() -> Option<[f32; 3]> {
         };
         tracing::info!(
             device = %output_name(&d),
-            asked_by = if HDR_ASKED.load(Ordering::Relaxed) == 2 { "the settings (the hdr row, or CLANCY_HDR through it)" } else { "the variable" },
+            asked_by = match HDR_ASKED.load(Ordering::Relaxed) {
+                2 => "the settings (the hdr row, or CLANCY_HDR through it)",
+                _ if env_hdr([std::env::var("CLANCY_HDR").ok(), std::env::var("DARNER_HDR").ok()].iter().map(Option::as_deref)).is_none() => {
+                    "CLANCY_AUTO_HDR (Windows HDR decides)"
+                }
+                _ => "the variable",
+            },
             color_space = d.ColorSpace.0,
             min_nits = d.MinLuminance,
             max_nits = d.MaxLuminance,
@@ -271,17 +298,47 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
 #[cfg(test)]
 mod tests {
     use super::{
-        HDR_ASKED, MAX_NITS_RANGE, PAPER_WHITE_RANGE, ask_hdr, asked_bits, asked_nits, asked_on, env_max_nits, env_paper_white,
-        hdr_wanted, nits_wanted,
+        HDR_ASKED, MAX_NITS_RANGE, PAPER_WHITE_RANGE, ask_hdr, asked_bits, asked_nits, asked_on, auto_hdr_asked, env_hdr,
+        env_max_nits, env_paper_white, hdr_wanted, nits_wanted,
     };
     use std::sync::atomic::Ordering;
 
     #[test]
     fn the_settings_row_has_the_last_word_on_hdr_and_nothing_asked_leaves_the_variable() {
-        assert!(!hdr_wanted(0, false), "off by default");
-        assert!(hdr_wanted(0, true));
-        assert!(!hdr_wanted(1, true));
-        assert!(hdr_wanted(2, false));
+        for auto in [false, true] {
+            assert!(!hdr_wanted(0, Some(false), auto));
+            assert!(hdr_wanted(0, Some(true), auto));
+            assert!(!hdr_wanted(1, Some(true), auto));
+            assert!(!hdr_wanted(1, None, auto));
+            assert!(hdr_wanted(2, Some(false), auto));
+            assert!(hdr_wanted(2, None, auto));
+        }
+        assert!(!hdr_wanted(0, None, false), "off by default");
+    }
+
+    #[test]
+    fn auto_hdr_is_asked_only_where_nothing_else_says_on_or_off() {
+        // Nothing asked and no variable: CLANCY_AUTO_HDR decides (Windows HDR then decides on
+        // the display, `display_info`).
+        assert!(hdr_wanted(0, None, true));
+        // An explicit off, by the row or the variable, stays off.
+        assert!(!hdr_wanted(1, None, true));
+        assert!(!hdr_wanted(0, Some(false), true));
+        for on in ["1", "on", " ON ", "true", "True\r\n"] {
+            assert!(auto_hdr_asked(Some(on)), "{on:?}");
+        }
+        for off in [None, Some(""), Some("0"), Some("off"), Some("auto"), Some("2")] {
+            assert!(!auto_hdr_asked(off), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn the_hdr_variables_say_nothing_unset_and_on_where_one_asks() {
+        assert_eq!(env_hdr([None, None].into_iter()), None);
+        assert_eq!(env_hdr([Some("0"), None].into_iter()), Some(false));
+        assert_eq!(env_hdr([None, Some("1")].into_iter()), Some(true));
+        assert_eq!(env_hdr([Some("0"), Some("1")].into_iter()), Some(true));
+        assert_eq!(env_hdr([Some(" "), None].into_iter()), None, "blank is unset");
     }
 
     #[test]
@@ -298,7 +355,7 @@ mod tests {
                 Some(true) => 2,
             };
             let nits = nits_wanted(asked.map(|on| if on { 1.0 } else { 0.0 }), Some(if env { 1.0 } else { 0.0 }));
-            assert_eq!(hdr_wanted(code, env), nits == Some(1.0), "asked {asked:?}, variable {env}");
+            assert_eq!(hdr_wanted(code, Some(env), false), nits == Some(1.0), "asked {asked:?}, variable {env}");
         }
     }
 

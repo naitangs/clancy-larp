@@ -1201,8 +1201,7 @@ unsafe fn record_pool_empty(pool: usize) -> bool {
 /// When the 48-byte record pool is empty, the title's allocator returns 0
 /// and the function writes the new record at address 0 (larp#6419). Then
 /// the set keeps its record for now: its rebuild word stays negative, so a
-/// later call rebuilds it once a record is freed. After Darner 22636b302
-/// (Doubao; LinkoArts e0d4488, Jaxe PR #88), GPL-3.0-or-later.
+/// later call rebuilds it once a record is freed.
 extern "system" fn record_rebuilt(set: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize) -> u64 = unsafe { original(RECORD_REBUILD) };

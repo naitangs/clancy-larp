@@ -143,7 +143,7 @@ impl App {
             rows.push(("st_gpu", Dot::Warn, self.t("gpu_spoofed").to_owned(), fmt(self.t("m_gpu_spoofed"), &[said, &hw.gpu]), None));
         }
         if let Some(hw) = self.hw.as_ref().filter(|h| h.unsupported) {
-            rows.push(("st_gpu", Dot::Bad, self.t("gpu_unsupported").to_owned(), fmt(self.t("m_gpu_unsupported"), &[&hw.gpu]), None));
+            rows.push(("st_gpu", Dot::Bad, self.t("gpu_unsupported").to_owned(), fmt(self.t(hw.unsupported_key()), &[&hw.gpu, &hw.refusal_detail()]), None));
         }
         if play::has_agility(l) {
             rows.push(("st_agility", Dot::Good, found.clone(), l.map(|l| l.bin.join("D3D12").join("D3D12Core.dll").display().to_string()).unwrap_or_default(), None));

@@ -637,7 +637,7 @@ fn ours(target: Target, value: Option<f64>) {
         // Native size as Series S too (1.9): it ran at 1080p and 1440p, on 8 and 16 GB; the
         // launcher goes back to quality after a stop at boot there (+0x2219650).
         Target::UpscalerScale => clancy_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
-        Target::Sharpening => clancy_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        Target::Sharpening => clancy_gpu::sharpen::ask(value.unwrap_or(0.2)),
         Target::Exposure => clancy_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::Borderless => clancy_gpu::ask_borderless(value.map(|v| v >= 0.5)),
         Target::HdrOutput => clancy_gpu::hdr::ask_hdr(value.map(|v| v >= 0.5)),
@@ -650,7 +650,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::NvapiCvv => clancy_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::WeatherFix => crate::weather::set(value.map(|v| v >= 0.5)),
-        Target::Vignette => crate::screenfx::set(crate::screenfx::Effect::Vignette, value == Some(0.0)),
+        // Left out unless asked for: off by default.
+        Target::Vignette => crate::screenfx::set(crate::screenfx::Effect::Vignette, value != Some(1.0)),
         Target::FilmGrain => crate::screenfx::set(crate::screenfx::Effect::FilmGrain, value == Some(0.0)),
         Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
         Target::DepthOfField => crate::screenfx::set(crate::screenfx::Effect::DepthOfField, value == Some(0.0)),

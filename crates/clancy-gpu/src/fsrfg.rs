@@ -47,7 +47,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT};
 use windows::core::Interface;
 
 use crate::ffx::{self, Header, OK, Resource};
@@ -67,6 +67,7 @@ const HEADERS_VERSION: u32 = (4 << 22) | 2;
 
 /// `FfxApiBackbufferTransferFunction`.
 const TRANSFER_SRGB: u32 = 0;
+const TRANSFER_PQ: u32 = 1;
 const TRANSFER_SCRGB: u32 = 2;
 
 /// `ffxCreateContextDescFrameGeneration`.
@@ -209,12 +210,13 @@ const _: () = {
 /// The context's creation flags for these inputs and pictures; a context
 /// is made again when they change.
 pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_output: bool, picture: DXGI_FORMAT) -> u32 {
+    let (transfer, _) = color_space(picture, crate::hdr::hdr_active());
     let mut flags = 0;
     for (on, flag) in [
         (depth_inverted, DEPTH_INVERTED),
         (vectors_jittered, MOTION_VECTORS_JITTERED),
         (vectors_at_output, MOTION_VECTORS_AT_OUTPUT),
-        (hdr(picture), HIGH_DYNAMIC_RANGE),
+        (transfer != TRANSFER_SRGB, HIGH_DYNAMIC_RANGE),
     ] {
         if on {
             flags |= flag;
@@ -223,11 +225,30 @@ pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_out
     flags
 }
 
-/// The swap chain's colour space is left at DXGI's default, which for a
-/// half-float picture is linear scRGB: the one picture format of ours that
-/// is high dynamic range.
-fn hdr(picture: DXGI_FORMAT) -> bool {
-    picture == DXGI_FORMAT_R16G16B16A16_FLOAT
+/// The picture's transfer function for FSR and its luminance range in nits.
+/// A ten-bit picture is PQ (HDR10, 0 to 10,000 nits) only while the swap
+/// chain presents in HDR10 ([`crate::hdr::hdr_active`]), else sRGB. A
+/// half-float picture is left at DXGI's default colour space, linear scRGB,
+/// whose 1.0 is 80 nits: a range of 0 to 80 leaves its values as they are
+/// in the runtime's linear colour.
+fn color_space(picture: DXGI_FORMAT, hdr_active: bool) -> (u32, [f32; 2]) {
+    if picture == DXGI_FORMAT_R10G10B10A2_UNORM && hdr_active {
+        (TRANSFER_PQ, [0.0, 10_000.0])
+    } else if picture == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        (TRANSFER_SCRGB, [0.0, 80.0])
+    } else {
+        (TRANSFER_SRGB, [0.0, 0.0])
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_ten_bit_picture_is_pq_only_while_the_swap_chain_is_hdr10() {
+    let ten_bit = DXGI_FORMAT_R10G10B10A2_UNORM;
+    assert_eq!(color_space(ten_bit, false), (TRANSFER_SRGB, [0.0, 0.0]));
+    assert_eq!(color_space(ten_bit, true), (TRANSFER_PQ, [0.0, 10_000.0]));
+    assert_eq!(color_space(DXGI_FORMAT_R16G16B16A16_FLOAT, false), (TRANSFER_SCRGB, [0.0, 80.0]));
+    assert_eq!(color_space(DXGI_FORMAT_R16G16B16A16_FLOAT, true), (TRANSFER_SCRGB, [0.0, 80.0]));
 }
 
 /// `ffxCreateContextDescFrameGenerationSwapChainWrapDX12`.
@@ -756,7 +777,7 @@ impl Context {
         }
         let mut outputs = [Resource::NONE; 4];
         outputs[0] = ffx::resource(f.output, ffx::STATE_UNORDERED_ACCESS);
-        let hdr = hdr(f.format);
+        let (transfer, luminance) = color_space(f.format, crate::hdr::hdr_active());
         let generate = Generate {
             header: Header::new(ffx::DISPATCH_FRAMEGENERATION),
             list: list.as_raw(),
@@ -764,10 +785,8 @@ impl Context {
             outputs,
             count: 1,
             reset: f.reset,
-            // scRGB's 1.0 is 80 nits: a range of 0 to 80 leaves its values
-            // as they are in the runtime's linear colour.
-            transfer: if hdr { TRANSFER_SCRGB } else { TRANSFER_SRGB },
-            luminance: if hdr { [0.0, 80.0] } else { [0.0, 0.0] },
+            transfer,
+            luminance,
             rect,
             frame,
         };

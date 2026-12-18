@@ -305,6 +305,23 @@ pub fn texture_buffer(resource: usize, case: Case) -> Result<usize, &'static str
     made
 }
 
+/// What a caller that cannot go on without a buffer or block of this
+/// module's (`what`, the line it would stop with) asks before it stops the
+/// process. A removed host device refuses every texture made after it, so a
+/// card that stopped answering could reach the title first as no host copy
+/// for a texture its CPU reads (a water target at the first cutscene) and
+/// end the run with that line: no removal reason, no device-removed data,
+/// no DRED for the next run. When the device was removed, the run ends
+/// here as a host GPU failure instead (`crate::host::fail`), with all of
+/// those. Otherwise this returns and the caller stops as before.
+pub fn before_stopping(what: &str) {
+    if let Some(host) = crate::host::host()
+        && crate::host::removed_reason(&host.device).is_err()
+    {
+        crate::host::fail(format_args!("{what}, after the host GPU device was removed"));
+    }
+}
+
 fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     let this = resource as crate::object::This;
     if !crate::resource::is_resource(this) {
@@ -622,6 +639,29 @@ pub fn item_free(block: usize) -> bool {
     true
 }
 
+/// The row pitch and rows of a live item's `block` ([`item_block`]):
+/// where its copy put the rows. `None` for any other address.
+pub fn item_pitch_and_rows(block: usize) -> Option<(u32, u32)> {
+    if block == 0 {
+        return None;
+    }
+    kept().items.get(&block).map(|b| (b.footprint.Footprint.RowPitch, b.rows))
+}
+
+/// The row and slice pitch a title's plain layout of an item's level
+/// (`orig_pitch`, rows `orig_rows`: `width * bytes per element`, no
+/// padding) must have to read the item's block, whose rows are
+/// `block_pitch` apart (a copy's rows are 256-byte aligned). `None` when the
+/// layout already reads the block as it is, or when they do not describe
+/// the same rows.
+pub fn linear_layout_pitches(orig_pitch: u32, orig_rows: u32, block_pitch: u32, block_rows: u32) -> Option<(u32, u32)> {
+    if block_pitch > orig_pitch && block_rows == orig_rows && block_rows > 0 {
+        Some((block_pitch, block_pitch.checked_mul(block_rows)?))
+    } else {
+        None
+    }
+}
+
 // ----- The check (diagnostics) -----
 
 /// The title reads the buffer at `address` (a reader's pointer: a
@@ -768,4 +808,30 @@ pub(super) fn report(frames: f64) {
         ever[READ_LATE + 1],
         ever[READ_LATE + 4],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only a block whose rows are further apart than the layout's, with as
+    /// many rows, changes the layout; the slice pitch never overflows.
+    #[test]
+    fn a_layout_takes_the_block_pitch_only_for_padded_rows() {
+        // 864 texels of 4 bytes: 3456 bytes a row, a copy's rows 3584 apart.
+        assert_eq!(linear_layout_pitches(3456, 536, 3584, 536), Some((3584, 1_921_024)));
+        // 960 texels of 4 bytes: 3840, already a multiple of 256.
+        assert_eq!(linear_layout_pitches(3840, 536, 3840, 536), None);
+        assert_eq!(linear_layout_pitches(3840, 536, 3584, 536), None);
+        assert_eq!(linear_layout_pitches(3456, 536, 3584, 134), None);
+        assert_eq!(linear_layout_pitches(3456, 0, 3584, 0), None);
+        assert_eq!(linear_layout_pitches(1, 2, 1 << 31, 2), None);
+        assert_eq!(linear_layout_pitches(1, 1, u32::MAX, 1), Some((u32::MAX, u32::MAX)));
+    }
+
+    #[test]
+    fn no_pitch_for_an_address_that_is_no_item_block() {
+        assert_eq!(item_pitch_and_rows(0), None);
+        assert_eq!(item_pitch_and_rows(usize::MAX), None);
+    }
 }

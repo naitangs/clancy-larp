@@ -90,6 +90,7 @@ pub(crate) struct Ty(u32);
 enum TypeDef {
     Void,
     Int(u32),
+    Half,
     Float,
     Double,
     /// Pointee and address space.
@@ -123,6 +124,7 @@ struct Global {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Const {
     Int(i64),
+    Half(u16),
     Float(u32),
     Undef,
     Aggregate(Vec<u32>),
@@ -169,6 +171,8 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpTrunc = 7,
+    FpExt = 8,
     Bitcast = 11,
 }
 
@@ -344,6 +348,9 @@ impl Module {
         }
         self.ty(TypeDef::Int(bits))
     }
+    pub fn half(&mut self) -> Ty {
+        self.ty(TypeDef::Half)
+    }
     pub fn float(&mut self) -> Ty {
         if let Some(t) = self.ty_f32 {
             return t;
@@ -398,6 +405,10 @@ impl Module {
     pub fn bool(&mut self, v: bool) -> V {
         let t = self.int(1);
         self.int_const(t, -i64::from(v))
+    }
+    pub fn f16(&mut self, bits: u16) -> V {
+        let t = self.half();
+        self.constant(t, Const::Half(bits))
     }
     pub fn f32(&mut self, bits: u32) -> V {
         let t = self.float();
@@ -736,6 +747,132 @@ impl Module {
         for b in returning {
             self.blocks[b].term = Some(Term::Br(ret));
         }
+    }
+
+    /// Rewrites or drops signature-indexed DXIL calls after pruning elements or
+    /// trimming trailing columns: each slice maps an old element index to
+    /// `None` (dropped) or `Some((new_id, kept_cols))` (with `shift == 0`).
+    pub(super) fn link_signature_ops(
+        &mut self,
+        vertices: &[Option<(u32, u8)>],
+        prims: &[Option<(u32, u8)>],
+        inputs: &[Option<(u32, u8)>],
+    ) -> Result<(), crate::ShaderError> {
+        enum Kind {
+            Vertex,
+            Prim,
+            Input,
+        }
+        enum Action {
+            Rewrite(u32),
+            Drop,
+        }
+        let mut actions = Vec::new();
+        for block in &self.blocks {
+            for &id in &block.body {
+                let Op::Call(f, args) = &self.insts[id as usize].op else {
+                    continue;
+                };
+                let name = self.funcs[*f as usize].name.as_str();
+                debug_assert!(
+                    !name.starts_with("dx.op.eval"),
+                    "unexpected interpolation eval op in mesh_link: {name}"
+                );
+                let kind = if name.starts_with("dx.op.storeVertexOutput.") {
+                    Kind::Vertex
+                } else if name.starts_with("dx.op.storePrimitiveOutput.") {
+                    Kind::Prim
+                } else if name.starts_with("dx.op.loadInput.")
+                    || name.starts_with("dx.op.attributeAtVertex.")
+                {
+                    Kind::Input
+                } else {
+                    continue;
+                };
+                let Some(old_id) = args
+                    .get(1)
+                    .and_then(|&v| self.int_value(v))
+                    .and_then(|v| usize::try_from(v).ok())
+                else {
+                    return Err(crate::ShaderError::Unsupported {
+                        offset: 0,
+                        what: "non-constant signature id in mesh_link",
+                    });
+                };
+                let Some(col_u8) = args
+                    .get(3)
+                    .and_then(|&v| self.int_value(v))
+                    .and_then(|v| u8::try_from(v).ok())
+                else {
+                    return Err(crate::ShaderError::Unsupported {
+                        offset: 0,
+                        what: "non-constant signature column in mesh_link",
+                    });
+                };
+                let map = match kind {
+                    Kind::Vertex => vertices,
+                    Kind::Prim => prims,
+                    Kind::Input => inputs,
+                };
+                let Some(&entry) = map.get(old_id) else {
+                    return Err(crate::ShaderError::Unsupported {
+                        offset: 0,
+                        what: "out-of-range signature id in mesh_link",
+                    });
+                };
+                match entry {
+                    Some((new_id, cols)) if col_u8 < cols => {
+                        if new_id as usize != old_id {
+                            actions.push((id, Action::Rewrite(new_id)));
+                        }
+                    }
+                    _ => actions.push((id, Action::Drop)),
+                }
+            }
+        }
+        if actions.is_empty() {
+            return Ok(());
+        }
+        let mut dropped = vec![false; self.insts.len()];
+        let mut replacements: FxHashMap<u32, V> = FxHashMap::default();
+        for &(id, ref act) in &actions {
+            match *act {
+                Action::Rewrite(new_id) => {
+                    let id_val = self.i32(new_id);
+                    if let Op::Call(_, args) = &mut self.insts[id as usize].op {
+                        args[1] = id_val;
+                    }
+                }
+                Action::Drop => {
+                    dropped[id as usize] = true;
+                    let ty = self.insts[id as usize].ty;
+                    if !self.is_void(ty) {
+                        replacements.insert(id, self.undef(ty));
+                    }
+                }
+            }
+        }
+        for b in &mut self.blocks {
+            b.body.retain(|&id| !dropped[id as usize]);
+        }
+        if !replacements.is_empty() {
+            let sub = |v: &mut V| {
+                if let V::Inst(id) = *v
+                    && let Some(&rep) = replacements.get(&id)
+                {
+                    *v = rep;
+                }
+            };
+            for inst in &mut self.insts {
+                map_operands(&mut inst.op, sub);
+            }
+            for b in &mut self.blocks {
+                if let Some(Term::CondBr(c, _, _)) = &mut b.term {
+                    sub(c);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn md_str(&mut self, s: &str) -> Md {
@@ -1234,6 +1371,7 @@ impl Module {
         for t in &self.types {
             match t {
                 TypeDef::Void => w.record(2, &[]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Float => w.record(3, &[]),
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
@@ -1327,6 +1465,7 @@ impl Module {
             match c {
                 Const::Undef => w.record(3, &[]),
                 Const::Int(v) => w.record(4, &[signed(*v)]),
+                Const::Half(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Float(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Aggregate(ids) => {
                     r.clear();
@@ -2106,6 +2245,47 @@ mod pixel_discard_tests {
         assert!(matches!(module.blocks[normal].term, Some(Term::Br(_))));
         assert_eq!(reachable_returns(&module).len(), 3);
         assert!(!module.write().is_empty());
+    }
+
+    #[test]
+    fn link_signature_ops_rejects_non_constant_id_or_col() {
+        let (mut module, _) = module_with_discard();
+        let entry = module.new_block();
+        let void = module.void();
+        let i32_t = module.int(32);
+        let i8_t = module.int(8);
+        let f32_t = module.float();
+        let store_ty = module.func_ty(void, vec![i32_t, i32_t, i32_t, i8_t, f32_t, i32_t]);
+        let store = module.function("dx.op.storeVertexOutput.f32", store_ty, None, false);
+
+        let op_store = module.i32(171);
+        let zero = module.i32(0);
+        let one = module.i32(1);
+        let dynamic_id = module.bin(entry, Bin::Add, zero, one);
+        let c0 = module.i8(0);
+        let val = module.f32(0);
+        module.call(entry, store, vec![op_store, dynamic_id, zero, c0, val, zero]);
+        module.terminate(entry, Term::Ret);
+        assert!(module.link_signature_ops(&[Some((0, 4))], &[], &[]).is_err());
+
+        // Non-constant column is also rejected.
+        let (mut m2, _) = module_with_discard();
+        let b2 = m2.new_block();
+        let v_t = m2.void();
+        let i32_t2 = m2.int(32);
+        let i8_t2 = m2.int(8);
+        let f32_t2 = m2.float();
+        let s_ty = m2.func_ty(v_t, vec![i32_t2, i32_t2, i32_t2, i8_t2, f32_t2, i32_t2]);
+        let s2 = m2.function("dx.op.storeVertexOutput.f32", s_ty, None, false);
+        let op2 = m2.i32(171);
+        let c0_32 = m2.i32(0);
+        let c1_32 = m2.i32(1);
+        let sum = m2.bin(b2, Bin::Add, c0_32, c1_32);
+        let dyn_col = m2.cast(b2, Cast::Trunc, sum, i8_t2);
+        let val2 = m2.f32(0);
+        m2.call(b2, s2, vec![op2, c0_32, c0_32, dyn_col, val2, c0_32]);
+        m2.terminate(b2, Term::Ret);
+        assert!(m2.link_signature_ops(&[Some((0, 4))], &[], &[]).is_err());
     }
 }
 

@@ -235,7 +235,139 @@ fn look() -> (Option<Figures>, u64) {
     if pressure_figures(l.figures, clancy_shader::emit::host_is_amd_now()).is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
+    if spill_guard_on() && host.uma() == Some(false) {
+        spill_look(host.adapter_memory(), l.figures);
+    }
+    let looked = (l.figures, l.heaps);
+    drop(l);
+    // Heaps given back with the look let go of: the other callers of this frame need not wait.
+    if crate::texheap::keep_empty_on() {
+        let block = crate::texheap::block();
+        let most = spare_bytes(looked.0, crate::texheap::empty_bytes(), block);
+        // Little Windows commit headroom left: the floor (`crate::lowram::Commit`).
+        crate::texheap::keep_empty(crate::lowram::empty_heaps_under(most, spare_floor(block), crate::lowram::commit()));
+    }
+    looked
+}
+
+/// The most bytes of empty heaps the placed textures' pools keep together
+/// (`CLANCY_TEXHEAP_KEEP_EMPTY`), however much room the card has.
+const SPARE_MOST: u64 = 1 << 30;
+
+/// The fewest bytes of empty heaps the placed textures' pools keep together
+/// ([`spare_bytes`]), heaps of `block` bytes: two heaps, the ones emptied
+/// last, for a late read of their textures. Also the ceiling under Windows
+/// commit pressure (`crate::lowram::Commit`).
+fn spare_floor(block: u64) -> u64 {
+    2 * block
+}
+
+/// How many bytes of empty heaps the placed textures' pools keep together
+/// (`crate::texheap::keep_empty`), by the card's room: half of what the use
+/// other than the `kept` empty heaps leaves under the target, between two
+/// heaps of `block` bytes and [`SPARE_MOST`]; with no figures, the two heaps.
+/// The kept heaps are left out of the use so that keeping them does not
+/// shrink their own allowance; held to half the room, they leave the other
+/// half to the textures to come.
+fn spare_bytes(figures: Option<Figures>, kept: u64, block: u64) -> u64 {
+    let least = spare_floor(block);
+    let room = figures.map_or(0, |f| f.target().saturating_sub(f.used.saturating_sub(kept)));
+    (room / 2).clamp(least, SPARE_MOST.max(least))
+}
+
+/// `CLANCY_SPILL_GUARD` (off; `1` turns it on): on a card of 7 to 17 GiB, a
+/// use past the system's budget for [`SPILL_LOOKS`] looks in a row is said
+/// once, and the layer's empty spare card heaps are let go at the host's
+/// next sweep (`crate::heaps::let_go_empty_card_spares`) instead of after
+/// their quiet sweeps; again at most once every [`SPILL_COOLDOWN`] looks
+/// while it lasts. Past the budget Windows moves the card's memory to the
+/// PC's, a slow frame each time. Read once.
+fn spill_guard_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| clancy_core::switch::on("CLANCY_SPILL_GUARD"))
+}
+
+/// The cards the spill guard watches, by dedicated memory.
+const SPILL_CARDS: std::ops::RangeInclusive<u64> = (7 << 30)..=(17 << 30);
+/// Looks in a row past the budget before the guard acts.
+const SPILL_LOOKS: u32 = 12;
+/// Looks between two trims while the use stays past the budget.
+const SPILL_COOLDOWN: u32 = 30;
+
+/// What the spill guard does at a look ([`SpillGuard::observe`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct SpillAction {
+    warn: bool,
+    trim: bool,
+}
+
+/// Looks in a row past the budget, looks left before another trim, and
+/// whether it was said.
+#[derive(Debug, Default)]
+struct SpillGuard {
+    over: u32,
+    cooldown: u32,
+    said: bool,
+}
+
+impl SpillGuard {
+    const fn new() -> SpillGuard {
+        SpillGuard { over: 0, cooldown: 0, said: false }
+    }
+
+    /// One look of a card of `dedicated` bytes that gave `figures`.
+    fn observe(&mut self, dedicated: u64, figures: Option<Figures>) -> SpillAction {
+        if !SPILL_CARDS.contains(&dedicated) {
+            self.over = 0;
+            return SpillAction::default();
+        }
+        let over = figures.is_some_and(|f| f.system > 0 && f.used > f.system);
+        if !over {
+            self.over = 0;
+            self.cooldown = self.cooldown.saturating_sub(1);
+            return SpillAction::default();
+        }
+        self.over = self.over.saturating_add(1);
+        if self.over < SPILL_LOOKS {
+            return SpillAction::default();
+        }
+        let warn = !std::mem::replace(&mut self.said, true);
+        let trim = self.cooldown == 0;
+        self.cooldown = if trim { SPILL_COOLDOWN } else { self.cooldown - 1 };
+        SpillAction { warn, trim }
+    }
+}
+
+static SPILL_GUARD: Mutex<SpillGuard> = Mutex::new(SpillGuard::new());
+/// A trim the guard asked for, done at the host's next sweep ([`trim_spill`]).
+static SPILL_TRIM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The spill guard's look ([`spill_guard_on`]), under the look's lock: it
+/// only notes a trim, done outside every lock of the heaps ([`trim_spill`]).
+fn spill_look(dedicated: u64, figures: Option<Figures>) {
+    let action = SPILL_GUARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).observe(dedicated, figures);
+    if action.warn
+        && let Some(f) = figures
+    {
+        tracing::warn!(
+            used_mb = f.used >> 20,
+            budget_mb = f.system >> 20,
+            dedicated_mb = dedicated >> 20,
+            "card memory: the use has stood past the system's budget for {SPILL_LOOKS} looks; Windows moves card \
+             memory to the PC's (slow frames): the empty spare heaps are let go (CLANCY_SPILL_GUARD; said once)"
+        );
+    }
+    if action.trim {
+        SPILL_TRIM.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// From the host's sweep: the trim the spill guard asked for, if any.
+pub(crate) fn trim_spill() {
+    if SPILL_TRIM.load(Relaxed) && SPILL_TRIM.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        let gone = crate::heaps::let_go_empty_card_spares();
+        tracing::info!(gone, "card memory: past the budget, empty spare card heaps let go (CLANCY_SPILL_GUARD)");
+    }
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -381,8 +513,9 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
 ///
 /// Stepped once a frame: up one level after [`RAISE_FRAMES`] frames in a row
 /// with refusals at the pool's budget or the card's use past its target;
-/// down one after a calm of [`LOWER_FRAMES`] frames (no refusals, the pool
-/// under [`POOL_FULL_MILLI`] of what it could hold, the card under its target), the calm
+/// down one after a calm of [`LOWER_FRAMES`] frames (no refusals, the card
+/// under its target; the title keeps its pool full as a cache, so a full pool
+/// that takes what it asks is calm: [`full_pool_calm`]), the calm
 /// asked for doubling each time a lowering is undone soon after
 /// ([`BOUNCE_FRAMES`]), up to [`MOST_BOUNCES`] doublings. A card with room
 /// stays at level 0: nothing changes there.
@@ -406,6 +539,9 @@ pub(crate) struct Sample {
     /// The pool's use in thousandths of what it could hold: its budget, or
     /// what the elastic one may rise to.
     pub(crate) pool_milli: u64,
+    /// Whether a pool at [`POOL_FULL_MILLI`] holds the level, as before
+    /// [`full_pool_calm`] (`CLANCY_STREAM_FULL_POOL_CALM=0`).
+    pub(crate) full_holds: bool,
     /// The level the card's own use raises the pressure to ([`card_most`]):
     /// 0 while it is under the layer's target.
     pub(crate) card_most: u32,
@@ -471,8 +607,11 @@ impl Pressure {
             return None;
         }
         self.hot = 0;
-        if s.pool_milli >= POOL_FULL_MILLI || (s.card_most > 0 && self.level <= s.card_most) {
-            // Full but taking what it asks: hold.
+        // A full pool that takes what it asks is calm: the title keeps it full
+        // as a cache, so holding for it kept the far textures thinned for the
+        // rest of the run after one peak. Held only by the old rule.
+        let full_holds = s.full_holds && s.pool_milli >= POOL_FULL_MILLI;
+        if full_holds || (s.card_most > 0 && self.level <= s.card_most) {
             self.calm = 0;
             return None;
         }
@@ -584,6 +723,22 @@ fn pressure_on() -> bool {
     small_card_switch("CLANCY_STREAM_PRESSURE", &ON)
 }
 
+/// Whether a full streamed pool with no refusals and the card under its
+/// target counts as calm, so the streaming pressure comes back down after
+/// [`LOWER_FRAMES`] (`CLANCY_STREAM_FULL_POOL_CALM`, on unless `0`). Off, a
+/// pool at [`POOL_FULL_MILLI`] of what it could hold holds the level, as
+/// before: one peak then left the far textures thinned for the rest of the
+/// run, the title keeping its pool full. Read once.
+fn full_pool_calm() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let name = "CLANCY_STREAM_FULL_POOL_CALM";
+        let on = std::env::var_os(name).is_none() || clancy_core::switch::on(name);
+        tracing::info!(on, "streaming pressure: a full pool that takes what it asks counts as calm ({name})");
+        on
+    })
+}
+
 /// Steps the pressure once for the title's frame `frame`; called as the
 /// frame begins (`crate::frame`). A second call for the same frame does
 /// nothing.
@@ -612,7 +767,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     if frame.is_multiple_of(SUMMARY_FRAMES) {
         summary(p.level, used, budget, refused);
     }
-    if let Some(level) = pressure_on().then(|| p.step(Sample { refused: short, pool_milli, card_most })).flatten() {
+    if let Some(level) = pressure_on().then(|| p.step(Sample { refused: short, pool_milli, full_holds: !full_pool_calm(), card_most })).flatten() {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         tracing::info!(
             level,
@@ -663,6 +818,9 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         .collect::<Vec<_>>()
         .join(", ");
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
+    // What waits for live lists before it goes (`crate::host::retire_as`, the hold of heaps):
+    // objects and bytes now, the most bytes ever, bytes that waited since the start.
+    let [held, held_bytes, held_peak, _, held_total] = crate::host::held_for_lists();
     tracing::info!(
         pools = %pools,
         free_in_layer_heaps_mb = free,
@@ -683,6 +841,10 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         // (Each host pipeline's code lies in the card's memory in no pool:
         // what the driver holds grows with them.)
         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
+        held_for_lists = held,
+        held_for_lists_mb = mb(held_bytes),
+        held_for_lists_peak_mb = mb(held_peak),
+        held_for_lists_total_mb = mb(held_total),
         "card memory summary"
     );
 }
@@ -854,7 +1016,7 @@ fn pressure_figures(f: Option<Figures>, amd: bool) -> Option<Figures> {
 /// targets again while the old ones are still being let go, so for seconds the
 /// use reads past four fifths of the budget, and every copy made then went to
 /// the PC's memory for the rest of the run (31-33 fps before the change, 19
-/// after, in jaxe's report). What is placed over the grace is counted against
+/// after, in a player's report). What is placed over the grace is counted against
 /// that line from the reset on, so it holds the use the reset left under the
 /// target. `CLANCY_PLACE_AT_RESET=0` keeps the four fifths throughout.
 pub(crate) fn may_place(bytes: u64) -> bool {
@@ -1155,7 +1317,15 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
             mb(taken),
             mb(all.saturating_sub(pooled)),
             mb(moved_bytes)
-        )
+        ) + &crate::texheap::empty_since_line().map_or(String::new(), |[most, ceiling, oldest]| {
+            format!(
+                "; empty heaps kept: at most {} MB at a look since the last line, under a ceiling of {} MB now, \
+                 the oldest empty for {} s",
+                mb(most),
+                mb(ceiling),
+                oldest / 1000
+            )
+        })
     });
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
@@ -1177,6 +1347,43 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod spill_tests {
+    use super::*;
+
+    fn past(used: u64) -> Option<Figures> {
+        Some(Figures { budget: 8 << 30, system: 8 << 30, used })
+    }
+
+    /// Twelve looks in a row past the budget: said once, a trim, then one every 30 looks
+    /// while it lasts; a look under the budget starts the count again; other cards are not
+    /// watched.
+    #[test]
+    fn spill_guard_trims_after_sustained_looks() {
+        let card = 8 << 30;
+        let mut g = SpillGuard::new();
+        for _ in 1..SPILL_LOOKS {
+            assert_eq!(g.observe(card, past(9 << 30)), SpillAction::default());
+        }
+        assert_eq!(g.observe(card, past(9 << 30)), SpillAction { warn: true, trim: true });
+        for _ in 0..SPILL_COOLDOWN {
+            assert_eq!(g.observe(card, past(9 << 30)), SpillAction::default());
+        }
+        assert_eq!(g.observe(card, past(9 << 30)), SpillAction { warn: false, trim: true });
+        assert_eq!(g.observe(card, past(7 << 30)), SpillAction::default());
+        for _ in 1..SPILL_LOOKS {
+            assert_eq!(g.observe(card, past(9 << 30)), SpillAction::default());
+        }
+        assert!(!g.observe(card, past(9 << 30)).warn, "said once");
+        let mut g = SpillGuard::new();
+        for _ in 0..2 * SPILL_LOOKS {
+            assert_eq!(g.observe(24 << 30, past(30 << 30)), SpillAction::default());
+            assert_eq!(g.observe(6 << 30, past(9 << 30)), SpillAction::default());
+        }
+        assert_eq!(g.observe(card, None), SpillAction::default());
+    }
 }
 
 #[cfg(test)]
@@ -1220,9 +1427,13 @@ mod tests {
     fn a_reader_never_pairs_one_looks_count_with_anothers_room() {
         static WORD: AtomicU64 = AtomicU64::new(NO_FIGURES as u64);
         static DONE: AtomicBool = AtomicBool::new(false);
+        // Every reader is running before the first look: a reader started after the last one
+        // would read none, and the count of reads could be 0 on a busy machine.
+        static STARTED: AtomicU64 = AtomicU64::new(0);
         let readers: Vec<_> = (0..3)
             .map(|_| {
                 std::thread::spawn(|| {
+                    STARTED.fetch_add(1, Relaxed);
                     let (mut reads, mut last) = (0u64, 0u64);
                     while !DONE.load(Relaxed) {
                         let (count, room) = read_room(&WORD);
@@ -1239,6 +1450,9 @@ mod tests {
                 })
             })
             .collect();
+        while STARTED.load(Relaxed) < 3 {
+            std::hint::spin_loop();
+        }
         for count in 1..=200_000 {
             publish_room(&WORD, Some(room_of(count)));
         }
@@ -1271,8 +1485,8 @@ mod placement_budget_tests {
         assert_eq!(placed.load(Relaxed), 8);
     }
 
-    const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_most: 0 };
-    const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_most: 0 };
+    const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, full_holds: false, card_most: 0 };
+    const CALM: Sample = Sample { refused: 0, pool_milli: 700, full_holds: false, card_most: 0 };
 
     fn run(p: &mut Pressure, s: Sample, frames: u32) -> Vec<u32> {
         (0..frames).filter_map(|_| p.step(s)).collect()
@@ -1299,7 +1513,8 @@ mod placement_budget_tests {
     fn a_card_with_room_is_never_thinned() {
         let mut p = Pressure::default();
         assert!(run(&mut p, CALM, 10_000).is_empty());
-        assert!(run(&mut p, Sample { refused: 0, pool_milli: 950, card_most: 0 }, 10_000).is_empty());
+        assert!(run(&mut p, Sample { refused: 0, pool_milli: 950, full_holds: false, card_most: 0 }, 10_000).is_empty());
+        assert!(run(&mut p, Sample { refused: 0, pool_milli: 1000, full_holds: true, card_most: 0 }, 10_000).is_empty());
         assert_eq!(p.level, 0);
     }
 
@@ -1309,13 +1524,59 @@ mod placement_budget_tests {
         assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
         // Held at the most.
         assert!(run(&mut p, PRESSED, 1000).is_empty());
-        // A full pool that takes what it asks for holds the level.
-        assert!(run(&mut p, Sample { refused: 0, pool_milli: 990, card_most: 0 }, 10_000).is_empty());
         assert_eq!(run(&mut p, CALM, LOWER_FRAMES - 1), Vec::<u32>::new());
         assert_eq!(run(&mut p, CALM, 1), [3]);
         // The card past its target presses as refusals do.
         let mut q = Pressure::default();
-        assert_eq!(run(&mut q, Sample { refused: 0, pool_milli: 500, card_most: CARD_OVER_MOST }, RAISE_FRAMES), [1]);
+        assert_eq!(run(&mut q, Sample { refused: 0, pool_milli: 500, full_holds: false, card_most: CARD_OVER_MOST }, RAISE_FRAMES), [1]);
+    }
+
+    /// The pool full but taking what it asks, the card under its target.
+    const FULL: Sample = Sample { refused: 0, pool_milli: 1000, full_holds: false, card_most: 0 };
+
+    #[test]
+    fn a_full_pool_that_takes_what_it_asks_is_calm_and_lowers_to_zero() {
+        let mut p = Pressure::default();
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
+        for level in (0..MOST_PRESSURE).rev() {
+            assert!(run(&mut p, FULL, LOWER_FRAMES - 1).is_empty(), "lowered early from {}", p.level);
+            assert_eq!(run(&mut p, FULL, 1), [level]);
+        }
+        assert!(run(&mut p, FULL, 10_000).is_empty());
+        assert_eq!(p.level, 0);
+    }
+
+    #[test]
+    fn the_old_rule_holds_the_level_while_the_pool_is_full() {
+        let held = Sample { full_holds: true, ..FULL };
+        let mut p = Pressure::default();
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * 2), [1, 2]);
+        assert!(run(&mut p, held, 100_000).is_empty());
+        assert_eq!(p.level, 2);
+        // Under the full mark it lowers as any calm does.
+        assert_eq!(run(&mut p, Sample { pool_milli: POOL_FULL_MILLI - 1, ..held }, LOWER_FRAMES), [1]);
+        // A full pool's frame breaks the calm under the old rule only.
+        let mut q = Pressure::default();
+        run(&mut q, PRESSED, RAISE_FRAMES);
+        run(&mut q, CALM, LOWER_FRAMES - 1);
+        run(&mut q, held, 1);
+        assert!(run(&mut q, CALM, LOWER_FRAMES - 1).is_empty());
+        let mut r = Pressure::default();
+        run(&mut r, PRESSED, RAISE_FRAMES);
+        run(&mut r, CALM, LOWER_FRAMES - 1);
+        assert_eq!(run(&mut r, FULL, 1), [0]);
+    }
+
+    #[test]
+    fn a_full_pool_does_not_lower_the_card_past_its_target_below_its_most() {
+        let over = Sample { card_most: CARD_OVER_MOST, ..FULL };
+        let mut p = Pressure::default();
+        assert_eq!(run(&mut p, over, 100_000), (1..=CARD_OVER_MOST).collect::<Vec<_>>());
+        assert_eq!(p.level, CARD_OVER_MOST);
+        // Refusals raise past it; a full pool then lowers back to the card's most, not below.
+        assert_eq!(run(&mut p, Sample { refused: 5, ..over }, RAISE_FRAMES * 2), [3, 4]);
+        assert_eq!(run(&mut p, over, 1_000_000).last(), Some(&CARD_OVER_MOST));
+        assert_eq!(p.level, CARD_OVER_MOST);
     }
 
     #[test]
@@ -1370,13 +1631,13 @@ mod placement_budget_tests {
 
     #[test]
     fn the_card_past_its_target_thins_far_bands_only_and_holds() {
-        const OVER: Sample = Sample { refused: 0, pool_milli: 500, card_most: CARD_OVER_MOST };
+        const OVER: Sample = Sample { refused: 0, pool_milli: 500, full_holds: false, card_most: CARD_OVER_MOST };
         let mut p = Pressure::default();
         // Raised to the card's most and held there, however long.
         assert_eq!(run(&mut p, OVER, 100_000), (1..=CARD_OVER_MOST).collect::<Vec<_>>());
         // Refusals raise past it; the card past its target alone then
         // lowers back to its most, not below.
-        let hot = Sample { refused: 5, pool_milli: 1000, card_most: CARD_OVER_MOST };
+        let hot = Sample { refused: 5, pool_milli: 1000, full_holds: false, card_most: CARD_OVER_MOST };
         assert_eq!(run(&mut p, hot, RAISE_FRAMES * 2), [3, 4]);
         let levels = run(&mut p, OVER, 1_000_000);
         assert_eq!(levels.last(), Some(&CARD_OVER_MOST));
@@ -1391,8 +1652,8 @@ mod placement_budget_tests {
         assert_eq!(card_most(f((8 << 30) - (100 << 20))), CARD_OVER_MOST);
         assert_eq!(card_most(f(8 << 30)), CARD_OVER_MOST);
         assert_eq!(card_most(f((8 << 30) + 1)), MOST_PRESSURE);
-        let past_budget = Sample { refused: 0, pool_milli: 500, card_most: MOST_PRESSURE };
-        let past_target = Sample { refused: 0, pool_milli: 500, card_most: CARD_OVER_MOST };
+        let past_budget = Sample { refused: 0, pool_milli: 500, full_holds: false, card_most: MOST_PRESSURE };
+        let past_target = Sample { refused: 0, pool_milli: 500, full_holds: false, card_most: CARD_OVER_MOST };
         let mut p = Pressure::default();
         // Every level, the nearest band too, and held there however long.
         assert_eq!(run(&mut p, past_budget, 100_000), (1..=MOST_PRESSURE).collect::<Vec<_>>());
@@ -1457,7 +1718,7 @@ mod placement_budget_tests {
                     budget += 32 * MB;
                 }
                 let refused = shortage(5000, 5000, true, rise.step(budget));
-                raised.extend(p.step(Sample { refused, pool_milli: 1000, card_most: 0 }));
+                raised.extend(p.step(Sample { refused, pool_milli: 1000, full_holds: false, card_most: 0 }));
             }
             raised
         };
@@ -1488,5 +1749,58 @@ mod placement_budget_tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+}
+
+#[cfg(test)]
+mod spare_tests {
+    use super::*;
+
+    const GB: u64 = 1 << 30;
+    const MB: u64 = 1 << 20;
+    const BLOCK: u64 = 32 * MB;
+
+    fn figures(budget: u64, used: u64) -> Option<Figures> {
+        Some(Figures { budget, system: budget, used })
+    }
+
+    fn target(budget: u64) -> u64 {
+        figures(budget, 0).unwrap().target()
+    }
+
+    #[test]
+    fn the_ceiling_is_half_the_room_and_at_most_a_gigabyte() {
+        assert_eq!(spare_bytes(figures(8 * GB, 6 * GB), 0, BLOCK), (target(8 * GB) - 6 * GB) / 2);
+        assert_eq!(spare_bytes(figures(16 * GB, 4 * GB), 0, BLOCK), SPARE_MOST);
+    }
+
+    #[test]
+    fn at_the_target_or_with_no_figures_two_heaps_are_kept() {
+        for budget in [4 * GB, 8 * GB, 16 * GB] {
+            for used in [target(budget), budget, 2 * budget] {
+                assert_eq!(spare_bytes(figures(budget, used), 0, BLOCK), 2 * BLOCK);
+            }
+        }
+        assert_eq!(spare_bytes(None, GB, 16 * MB), 32 * MB);
+    }
+
+    #[test]
+    fn the_heaps_kept_do_not_shrink_their_own_ceiling() {
+        let without = spare_bytes(figures(8 * GB, 6 * GB), 0, BLOCK);
+        assert_eq!(spare_bytes(figures(8 * GB, 6 * GB + without), without, BLOCK), without);
+    }
+
+    /// With the heaps kept at the ceiling, the use stays under the target
+    /// wherever half the room is more than two heaps.
+    #[test]
+    fn heaps_kept_at_the_ceiling_leave_the_use_under_the_target() {
+        for budget in [4 * GB, 8 * GB, 16 * GB] {
+            for other in (0..=target(budget)).step_by(32 << 20) {
+                let kept = spare_bytes(figures(budget, other), 0, BLOCK);
+                if (target(budget) - other) / 2 >= 2 * BLOCK {
+                    assert!(other + kept <= target(budget), "{} GiB, {} MB besides", budget / GB, other / MB);
+                }
+            }
+        }
     }
 }

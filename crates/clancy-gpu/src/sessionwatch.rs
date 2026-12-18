@@ -432,6 +432,14 @@ fn figures() -> Vec<Figure> {
     let [.., heaps, released] = crate::heaps::counts();
     out.push(Figure::count("heaps of placed buffers held", heaps));
     out.push(Figure::count("heaps of placed buffers released", released));
+    // What the card's use outside the layer's pools may grow with: the
+    // host pipelines kept, never let go (on the card in no pool grew in
+    // steps of 100-250 MB as they grew, on 8 GB cards, #1210), and what
+    // waits for every list live when it was let go
+    // (`crate::host::retire_as`, the hold of heaps).
+    out.push(Figure::count("host pipelines kept", crate::pipeline::pipelines_kept()));
+    let [_, held_bytes, ..] = crate::host::held_for_lists();
+    out.push(Figure::bytes("let go and waiting for lists to run", held_bytes));
     out
 }
 

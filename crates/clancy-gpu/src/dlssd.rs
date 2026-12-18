@@ -1206,6 +1206,7 @@ mod tests {
         }
         fence_val += 1;
         unsafe {
+            crate::residency::gate(&queue);
             queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
             queue.Signal(&fence, fence_val).unwrap();
             fence.SetEventOnCompletion(fence_val, event).unwrap();
@@ -1359,6 +1360,7 @@ mod tests {
 
             fence_val += 1;
             unsafe {
+                crate::residency::gate(&queue);
                 queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
                 queue.Signal(&fence, fence_val).unwrap();
                 fence.SetEventOnCompletion(fence_val, event).unwrap();

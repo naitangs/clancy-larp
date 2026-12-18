@@ -108,6 +108,16 @@ const KNOWN_ENDS: &[KnownEnd] = &[
         what_helps: "if the drive stopped answering, check its cable or USB port and its health, or move the game to another drive; if a file is damaged, restore it from a complete game package, and test the PC's memory if it comes back",
     },
     KnownEnd {
+        rvas: &[0x31f50, 0x3202c],
+        cause: "the title's own assertion: a per-frame graphics pool ran out of room, at its top (+0x31f50) or at its bottom (+0x3202c); r12 is the pool, r14 its bottom (its top in the high half), r15 (top) or rsi (bottom) the side asked for",
+        what_helps: "no known fix: send the report with play.log, naming the scene, the render size and the card's memory",
+    },
+    KnownEnd {
+        rvas: &[0x5248f91],
+        cause: "the title's own assertion: a pool of the objects its worker threads take was full; its allocator (+0x5248d70) reaches it when the free list's head is the empty mark 0x1fffe or the pool has no storage; rcx is the pool, eax the head",
+        what_helps: "no known fix: send the report with play.log and how long the session ran",
+    },
+    KnownEnd {
         rvas: &[0x2215c35, WATCHDOG_TRAP],
         cause: "the game stood still for 30 s and its own watchdog closed it: while loading for the first time it is pipelines being compiled; during play it is usually the graphics card that stopped answering",
         what_helps: "while loading for the first time, start again: the pipelines compiled so far are kept. During play: keep Windows' default GPU timeout (the launcher's Support page), try textures one level lower and update the graphics driver. If it happens every time, send the report. CLANCY_STACKS_AT_KILL=1 shows what stood still; CLANCY_TITLE_WATCHDOG=0 tells the watchdog to quit",
@@ -119,15 +129,196 @@ const KNOWN_ENDS: &[KnownEnd] = &[
 /// build); `None` for another module, another build, or a place not in
 /// [`KNOWN_ENDS`].
 pub(crate) fn known_end(image: &str, rva: usize) -> Option<&'static KnownEnd> {
-    let build = image
-        .to_ascii_lowercase()
-        .strip_prefix("clancy-image-")?
-        .strip_suffix(".dll")?
-        .to_owned();
-    if build != BUILD_1_0_2_1 {
+    if !is_1_0_2_1(image) {
         return None;
     }
     KNOWN_ENDS.iter().find(|end| end.rvas.contains(&rva))
+}
+
+/// Whether the module named `image` is the title's copy of build 1.0.2.1
+/// (the name `PreparedImage::file_name` gives it, any case).
+pub(crate) fn is_1_0_2_1(image: &str) -> bool {
+    image
+        .to_ascii_lowercase()
+        .strip_prefix("clancy-image-")
+        .and_then(|rest| rest.strip_suffix(".dll"))
+        == Some(BUILD_1_0_2_1)
+}
+
+/// The title's script interpreter in 1.0.2.1, and the call the game makes
+/// into a script with it, as far as the crash report and ending such a call
+/// early need them.
+///
+/// The interpreter is one function (`.pdata` `0x3de2550..0x3de9bab`, entered
+/// by a `jmp` at +0x3de2540) of which every opcode's handler is a piece. Past
+/// its prologue (eight pushes, r15 first, and `sub rsp, 0x4d8`) `rsp` stays
+/// its frame: it keeps the script thread it runs at `[rsp+0x58]` and that
+/// thread's stack field at `[rsp+0x70]`; `rbp` is the thread in most handlers
+/// but an operand in some. A thread: +0x10 a byte, 1 while it runs and 2 once
+/// the function the game called has returned; +0x48 the current frame and
+/// +0x50 the frame of the game's call (0x38 bytes a frame, pushed by
+/// +0x3de2390: +0x10 the arguments, where the result goes, +0x20 the thread's
+/// +0x70 before it); +0x70 the locals' end; +0x90 the stack's top. Each frame
+/// pushed also adds one to the depth of a call list in the title's TLS block
+/// (+0xf30, entries of 8 bytes at +0xb28, up to 0x80, then counted at +0xf34).
+///
+/// The game calls a script through a wrapper (+0x51860) that keeps the
+/// thread's byte, sets 1 and puts the kept byte back after, and the function
+/// it calls (+0x3de1f10) pushes the base frame, runs the interpreter and,
+/// when the byte is then 2, takes the results from the stack above the
+/// arguments (its r15, which the interpreter's first push keeps) and puts the
+/// stack back. A function's last return writes its value at the base frame's
+/// +0x10, sets the stack just above it, takes +0x70 from the frame, pops it,
+/// takes one off the TLS depth, sets the byte to 2 and leaves by +0x3de7d66.
+///
+/// Opcodes that call (`+0x3de6e06`) or make an object (`+0x3de8760`) name a
+/// method by a word: the class in the high byte, the method in the low one.
+pub(crate) mod script {
+    use std::ops::Range;
+
+    /// Where `rsp` is the interpreter's frame: past the prologue, up to the padding.
+    pub(crate) const BODY: Range<usize> = 0x3de256c..0x3de9bab;
+    /// Slots of the interpreter's frame: the thread, its stack field, the
+    /// caller's r15 (the first push), the interpreter's return address and,
+    /// past it, the caller's own.
+    pub(crate) const THREAD_SLOT: usize = 0x58;
+    pub(crate) const STACK_SLOT: usize = 0x70;
+    pub(crate) const R15_SLOT: usize = 0x510;
+    pub(crate) const RETURN_SLOT: usize = 0x518;
+    pub(crate) const CALLED_FROM: usize = 0x3de2054;
+    /// The caller's seven pushes and 0x30, past the interpreter's return address.
+    pub(crate) const WRAPPER_SLOT: usize = 0x588;
+    pub(crate) const WRAPPER_RETURN: usize = 0x5188f;
+    /// A thread's fields.
+    pub(crate) const STATE: usize = 0x10;
+    pub(crate) const RUNNING: u8 = 1;
+    pub(crate) const RETURNED: u8 = 2;
+    pub(crate) const FRAME: usize = 0x48;
+    pub(crate) const BASE_FRAME: usize = 0x50;
+    pub(crate) const LOCALS: usize = 0x70;
+    pub(crate) const STACK: usize = 0x90;
+    /// A frame: its size, where the result goes, the thread's +0x70 before it.
+    pub(crate) const FRAME_SIZE: usize = 0x38;
+    pub(crate) const FRAME_ARGUMENTS: usize = 0x10;
+    pub(crate) const FRAME_LOCALS: usize = 0x20;
+    /// The TLS block's call list (the block of the title's TLS slot 0).
+    pub(crate) const TLS_CALLS: usize = 0xb28;
+    pub(crate) const TLS_DEPTH: usize = 0xf30;
+    pub(crate) const TLS_OVERFLOW: usize = 0xf34;
+    pub(crate) const TLS_MAX_DEPTH: i32 = 0x80;
+    /// Where the interpreter leaves after the byte was set to 2.
+    pub(crate) const EXIT: usize = 0x3de7d66;
+    /// The title's code all this was read from: where, and its bytes.
+    pub(crate) const CODE: &[(usize, &[u8])] = &[
+        // cmp byte ptr [rcx+0x10], 1: a thread runs while its byte is 1
+        (0x3de256c, &[0x80, 0x79, 0x10, 0x01]),
+        // lea r13, [rbp+0x90]
+        (0x3de25d0, &[0x4c, 0x8d, 0xad, 0x90, 0x00, 0x00, 0x00]),
+        // mov [rsp+0x58], rbp; mov [rsp+0x70], r13
+        (0x3de25e1, &[0x48, 0x89, 0x6c, 0x24, 0x58, 0x4c, 0x89, 0x6c, 0x24, 0x70]),
+        // return of one value: its slot is the frame's +0x10 ...
+        (0x3de6d1e, &[0x48, 0x8b, 0x45, 0x48, 0x48, 0x8b, 0x8d, 0x90, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x40, 0x10, 0x48, 0x8b, 0x49, 0xf8, 0x48, 0x89, 0x08, 0x48, 0x8b, 0x45, 0x48, 0x48, 0x8b, 0x48, 0x10]),
+        // ... the stack after it, +0x70 from the frame's +0x20, the frame popped, the base frame compared
+        (0x3de6d3c, &[0x48, 0x83, 0xc1, 0x08, 0x48, 0x89, 0x8d, 0x90, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x48, 0x20, 0x48, 0x89, 0x4d, 0x70, 0x48, 0x8d, 0x48, 0xc8, 0x48, 0x3b, 0x45, 0x50, 0x48, 0x89, 0x4d, 0x48]),
+        // the last return: the depth of the TLS call list (+0xf30) ...
+        (0x3de7c5e, &[0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x00, 0x48, 0x63, 0x80, 0x30, 0x0f, 0x00, 0x00]),
+        // ... its entry cleared ...
+        (0x3de7ca2, &[0x48, 0xc7, 0x84, 0xc1, 0x28, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
+        // ... the overflow count (+0xf34) ...
+        (0x3de7cfd, &[0x8b, 0x80, 0x34, 0x0f, 0x00, 0x00]),
+        // ... one of the two taken down, the thread's byte set to 2, the exit
+        (0x3de7d5e, &[0xff, 0xc8, 0x89, 0x01, 0xc6, 0x45, 0x10, 0x02, 0xc5, 0xf8, 0x77, 0xe8, 0x92, 0x9d, 0x88, 0xfc]),
+        // the exit's epilogue: r15 was pushed first
+        (0x3de7d6e, &[0xc5, 0xf8, 0x28, 0xb4, 0x24, 0xc0, 0x04, 0x00, 0x00, 0x48, 0x81, 0xc4, 0xd8, 0x04, 0x00, 0x00, 0x5b, 0x5d, 0x5f, 0x5e, 0x41, 0x5c, 0x41, 0x5d, 0x41, 0x5e, 0x41, 0x5f, 0xc3]),
+        // the padding after the interpreter
+        (0x3de9bab, &[0xcc]),
+        // the caller: seven pushes and sub rsp, 0x30
+        (0x3de1f10, &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x30]),
+        // it pushes the base frame and keeps it at thread+0x50
+        (0x3de2021, &[0xe8, 0x6a, 0x03, 0x00, 0x00, 0x48, 0x8b, 0x46, 0x48, 0x48, 0x8b, 0x5e, 0x50, 0x48, 0x89, 0xf1, 0x48, 0x89, 0x46, 0x50]),
+        // call the interpreter
+        (0x3de204f, &[0xe8, 0xec, 0x04, 0x00, 0x00]),
+        // results: the stack above r15, when the byte is 2
+        (0x3de205f, &[0x48, 0x8b, 0x86, 0x90, 0x00, 0x00, 0x00, 0x4c, 0x29, 0xf8, 0x74, 0x35, 0x80, 0x7e, 0x10, 0x02, 0x75, 0x2f]),
+        // the frame push: +0x10 the stack, +0x18 and +0x20 the old +0x70
+        (0x3de23c9, &[0x48, 0x8b, 0x83, 0x90, 0x00, 0x00, 0x00, 0x48, 0x89, 0x41, 0x10, 0x48, 0x8b, 0x43, 0x70, 0x48, 0x89, 0x41, 0x18, 0x48, 0x89, 0x41, 0x20]),
+        // add qword ptr [rbx+0x70], 0x20
+        (0x3de23ec, &[0x48, 0x83, 0x43, 0x70, 0x20]),
+        // the TLS call list: depth + 1
+        (0x3de24a8, &[0x65, 0x48, 0x8b, 0x14, 0x25, 0x58, 0x00, 0x00, 0x00, 0x8d, 0x48, 0x01, 0x48, 0x8b, 0x12, 0x89, 0x8a, 0x30, 0x0f, 0x00, 0x00]),
+        // the wrapper keeps the byte and sets 1 ...
+        (0x51872, &[0x8a, 0x5e, 0x10, 0xc6, 0x46, 0x10, 0x01]),
+        // ... calls the thread, puts the byte back
+        (0x51888, &[0x41, 0xff, 0x92, 0x88, 0x00, 0x00, 0x00, 0x88, 0x5e, 0x10]),
+    ];
+
+    /// `mov edx, [rdx]`: the opcode that reads a 32-bit field through the
+    /// address on top of the script's stack. Issues of the videogame mission
+    /// (#426 and its eight duplicates) fault here reading 0x2c: the field at
+    /// +0x24 of an object that is null. The four opcodes before it (the
+    /// same bytes in every report) store a call's result in a field of the
+    /// running object, read it back and take that field's address. The call
+    /// is class 2's method 3 with that field and an object of class 2 just
+    /// made from one of the function's arguments and a constant of the
+    /// program: `this.f = method3(this.f, new class2(argument, constant))`.
+    pub(crate) const NULL_FIELD_LOAD: usize = 0x3de5030;
+    /// The class table: 0x88 bytes a class, +0x28 its methods (32 bytes
+    /// each; +0x15 the count of arguments). Class 2 is one of the engine's
+    /// own, made at start by the title's code (`+0x3decd53`, 13 methods
+    /// described by `+0x5db31c0`): a path, a list of 24-byte parts (two
+    /// u32 and 16 bytes) at +0x10. Its method 3 (`+0x1565380`, the work in
+    /// `+0x1565460`) looks for the second path at the end of the first and
+    /// gives the first without it: null when the first is null or the two
+    /// are equal, the first itself when it is not found.
+    pub(crate) const CLASSES: usize = 0xabc3cb0;
+    pub(crate) const CLASS_SIZE: usize = 0x88;
+    /// The functions of each class: 16 bytes a class (u32 room, u32 count,
+    /// the address of an array of 8-byte entries the call opcode calls).
+    pub(crate) const FUNCTIONS: usize = 0x98c41e0;
+    /// The class and methods of [`NULL_FIELD_LOAD`]'s call.
+    pub(crate) const NULL_CALL_CLASS: usize = 2;
+    pub(crate) const NULL_CALL_METHODS: [usize; 2] = [0, 3];
+}
+
+/// The title's test of one entity in a search of the entities near a place,
+/// in 1.0.2.1 (`+0x4aad3a0`). The closest-vehicle native's loop calls it at
+/// +0x4ab3863 and three other searches at +0x4aad2f8, +0x4aad346 and
+/// +0x4aad833; each only tests `al` after the call.
+///
+/// After its filters it looks up the entity's model (`[entity+0x9c]`, by
+/// +0x4eb3780) into r14 and r15 (r15 then +0x40), and the loop over the
+/// model's parts starts at +0x4aad563 by reading `[r14+8]`. r14 does not
+/// change in that loop. A model the lookup does not know gives 0: a read of
+/// address 8 on the loop's first pass. The function's own "no match"
+/// (+0x4aad5e9: `xor ebp, ebp; mov eax, ebp`, then the epilogue) is where
+/// its filters leave for an entity that does not fit, and `rsp` at
+/// +0x4aad563 is the one that epilogue expects: past the prologue (eight
+/// pushes, `sub rsp, 0x78`) nothing pushes, pops or saves an xmm register,
+/// and nothing between is taken that would need giving back.
+pub(crate) mod entity {
+    /// The read of the model's field, and the address it faults on when the model is none.
+    pub(crate) const MODEL_READ: usize = 0x4aad563;
+    pub(crate) const MODEL_FIELD: usize = 0x8;
+    /// The function's own "no match".
+    pub(crate) const NO_MATCH: usize = 0x4aad5e9;
+    /// The title's code all this was read from: where, and its bytes.
+    pub(crate) const CODE: &[(usize, &[u8])] = &[
+        // eight pushes and sub rsp, 0x78
+        (0x4aad3a0, &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x78]),
+        // call (the model lookup); mov r15, rax; mov r14, rax
+        (0x4aad519, &[0xe8, 0x62, 0x62, 0x40, 0x00, 0x49, 0x89, 0xc7, 0x49, 0x89, 0xc6]),
+        // mov rcx, [r14+8]; call (the count of the model's parts)
+        (0x4aad563, &[0x49, 0x8b, 0x4e, 0x08, 0xe8, 0x14, 0x8d, 0x30, 0x00]),
+        // inc ebx; jmp back to the read: the loop
+        (0x4aad5c6, &[0xff, 0xc3, 0xeb, 0x99]),
+        // xor ebp, ebp; mov eax, ebp; add rsp, 0x78; the eight pops; ret
+        (
+            0x4aad5e9,
+            &[0x31, 0xed, 0x89, 0xe8, 0x48, 0x83, 0xc4, 0x78, 0x5b, 0x5d, 0x5f, 0x5e, 0x41, 0x5c, 0x41, 0x5d, 0x41, 0x5e, 0x41, 0x5f, 0xc3],
+        ),
+        // the closest-vehicle native's loop: call the test; test al, al; je
+        (0x4ab3863, &[0xe8, 0x38, 0x9b, 0xff, 0xff, 0x84, 0xc0, 0x74, 0x15]),
+    ];
 }
 
 #[cfg(test)]

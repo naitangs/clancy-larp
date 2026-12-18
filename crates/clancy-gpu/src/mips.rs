@@ -1338,6 +1338,19 @@ fn subresource(shape: &Shape, hosted: &Hosted, level: u32, slice: u32) -> Option
 /// The footprint of subresource `sub` of a texture of description `d`, its
 /// rows, the bytes of a row with no padding, and its bytes.
 fn footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> {
+    type Answer = (D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64);
+    /// Answers kept, the newest last: layout arithmetic only, no resource
+    /// or data kept, and the same on any device.
+    const KEPT: usize = 32;
+    thread_local! {
+        /// This thread's last [`KEPT`] answers, by description and subresource.
+        static ANSWERS: std::cell::RefCell<Vec<(D3D12_RESOURCE_DESC, u32, Answer)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let known = ANSWERS.with_borrow(|a| a.iter().rev().find(|(key, s, _)| key == d && *s == sub).map(|e| e.2));
+    if known.is_some() {
+        return known;
+    }
     let host = crate::host::host()?;
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     let (mut rows, mut row_bytes, mut bytes) = (0u32, 0u64, 0u64);
@@ -1354,7 +1367,16 @@ fn footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<(D3D12_PLACED_SUBRESOU
             Some(&mut bytes),
         );
     }
-    (bytes != u64::MAX && bytes > 0).then_some((footprint, rows, row_bytes, bytes))
+    let answer = (bytes != u64::MAX && bytes > 0).then_some((footprint, rows, row_bytes, bytes));
+    if let Some(answer) = answer {
+        ANSWERS.with_borrow_mut(|a| {
+            if a.len() >= KEPT {
+                a.remove(0);
+            }
+            a.push((*d, sub, answer));
+        });
+    }
+    answer
 }
 
 /// `layout` with the levels `pieces` names of slice `slice` placed where they
@@ -1768,7 +1790,10 @@ struct Store {
     going: VecDeque<(u64, u64, u64)>,
     /// The frame of the last look at the card's memory ([`Store::trim`]).
     looked: Option<u64>,
-    /// The kept-side ceiling at that look (zero without a budget).
+    /// The kept-side ceiling at that look (zero without a budget), at the
+    /// Windows commit pressure then (`crate::lowram::kept_mips_under`): a
+    /// rise of the pressure holds the kept side to less from the next frame's
+    /// first keep.
     limit: u64,
 }
 
@@ -1867,11 +1892,11 @@ impl Store {
                 "the system reports no budget for the card's memory: nothing is kept, or up to CLANCY_KEPT_MIPS_MB if set"
                     .into()
             });
-            self.limit = kept_limit(None, kept_cap());
+            self.limit = crate::lowram::kept_mips_under(kept_limit(None, kept_cap()), crate::lowram::commit());
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(Some(f.target()), kept_cap());
+        self.limit = crate::lowram::kept_mips_under(kept_limit(Some(f.target()), kept_cap()), crate::lowram::commit());
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());

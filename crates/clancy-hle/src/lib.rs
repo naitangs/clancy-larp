@@ -60,6 +60,7 @@ pub mod mousehook;
 pub mod screenfx;
 pub mod modules;
 pub mod inputnames;
+pub mod joinwake;
 mod registry;
 pub mod playtime;
 pub mod population;

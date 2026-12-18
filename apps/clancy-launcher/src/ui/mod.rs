@@ -181,8 +181,10 @@ pub struct App {
     /// Windows' GPU timeout as last read (`None` inside: not set, 2 s), and the answer of the
     /// Administrator run that changes it, while it runs (on a thread of its own).
     tdr: (Option<Option<u32>>, Option<Receiver<Option<u32>>>),
-    /// The game's last crash (of three days) as Support read it, once.
-    last_crash: Option<Option<services::Crash>>,
+    /// The game's last crash (of three days) as Support read it, and when: read again once it is a
+    /// few seconds old, as the game may have crashed since the page was first shown (#1163: the
+    /// report of a crash of the day before was opened with five newer ones in the log).
+    last_crash: Option<(std::time::Instant, Option<services::Crash>)>,
     /// The supporters' running line of the side bar (empty: none to show), and the list being
     /// fetched (on a thread of its own, once, beside the update check).
     donors: (Vec<donors::Donor>, Option<Receiver<Vec<donors::Donor>>>),
@@ -794,7 +796,8 @@ impl App {
             self.say(self.t("m_no_zip"), Kind::Warning);
         }
         let hw = self.hw.clone().unwrap_or_else(|| system::hardware(Some(&layer)));
-        let url = services::report_url(crash, &self.root.version, &hw.gpu, hw.vram_gb, hw.ram_gb, when, zip.as_deref());
+        let stack = play::stack_of(&self.s, Some(&layer), self.has_nvidia, &services::play_log(&layer));
+        let url = services::report_url(crash, &hw.gpu, hw.vram_gb, hw.ram_gb, &stack, when, zip.as_deref());
         paths::open(&url);
     }
 
@@ -821,9 +824,12 @@ impl App {
                     "dlss_version" => self.t("dlss_version"),
                     "hdr" => self.t("hdr"),
                     "pipelines_all" => self.t("all_pipes"),
+                    "sharpening" => self.t("sharpening"),
+                    "anisotropy" => self.t("aniso"),
+                    "amd_texture_distance" => self.t("tex_distance"),
                     _ => self.t("texture"),
                 };
-                let (from, to) = if matches!(key, "hdr" | "pipelines_all") {
+                let (from, to) = if matches!(key, "hdr" | "pipelines_all" | "anisotropy" | "amd_texture_distance") {
                     let word = |v: &str| self.t(if v == "on" { "on" } else { "off" }).to_owned();
                     (word(&now), word(&want))
                 } else {
@@ -837,7 +843,14 @@ impl App {
         // small cards.
         let mut game = Vec::new();
         for (key, want) in system::recommendation_game(&hw) {
-            let default = if key.ends_with("_density") { "100%" } else { "1" };
+            let switch = key == "motion_blur";
+            let default = if key.ends_with("_density") {
+                "100%"
+            } else if switch {
+                "default"
+            } else {
+                "1"
+            };
             let now = self.game_option(key, default);
             if now != want {
                 let name = match key {
@@ -845,9 +858,15 @@ impl App {
                     "traffic_density" => self.t("dens_traffic"),
                     "object_detail_distance" => self.t("dist_render"),
                     "grass_lod" => self.t("dist_grass"),
+                    "motion_blur" => self.t("motion_blur"),
                     _ => self.t("dist_textures"),
                 };
-                let shown = |v: &str| v.replace('.', if self.comma() { "," } else { "." });
+                // A switch of the game's: on, off, or the game's own where the file leaves it.
+                let shown = |v: &str| match v {
+                    "on" | "off" if switch => self.t(v).to_owned(),
+                    _ if switch => self.t("b_default").to_owned(),
+                    _ => v.replace('.', if self.comma() { "," } else { "." }),
+                };
                 lines.push(format!("{name}: {}  ->  {}", shown(&now), shown(&want)));
                 game.push((key, want));
             }
@@ -916,9 +935,16 @@ impl App {
                     "console" => self.t("console"),
                     "frame_generation" => self.t("framegen"),
                     "quality_ultra" => self.t("ultra"),
+                    "anisotropy" => self.t("aniso"),
+                    "amd_texture_distance" => self.t("tex_distance"),
                     _ => self.t("texture"),
                 };
-                let (from, to) = if key == "quality_ultra" { (self.t("on").to_owned(), self.t("off").to_owned()) } else { (self.label_of(key, &now), self.label_of(key, &want)) };
+                let (from, to) = if matches!(key, "quality_ultra" | "anisotropy" | "amd_texture_distance") {
+                    let word = |v: &str| self.t(if v == "on" { "on" } else { "off" }).to_owned();
+                    (word(&now), word(&want))
+                } else {
+                    (self.label_of(key, &now), self.label_of(key, &want))
+                };
                 lines.push(format!("{name}: {from}  ->  {to}"));
                 changes.push((key, want));
             }
@@ -1084,7 +1110,7 @@ impl App {
             ],
             "sharpening" => {
                 let mut v = vec![("default".to_owned(), t("v_sharp_default")), ("off".to_owned(), t("v_off_f"))];
-                for x in ["0.2", "0.4", "0.6", "0.8"] {
+                for x in ["0.2", "0.4", "0.5", "0.6", "0.8"] {
                     v.push((x.to_owned(), self.num(x)));
                 }
                 v.push(("1".to_owned(), format!("1 ({})", t("v_max"))));
@@ -1152,8 +1178,9 @@ impl App {
         // A card without what the game's pipelines need: said plainly, rather than the game
         // closing at once with no word.
         if from == 0 && self.hw.as_ref().is_some_and(|h| h.unsupported) {
-            let gpu = self.hw.as_ref().map_or_else(String::new, |h| h.gpu.clone());
-            self.say(fmt(self.t("m_gpu_unsupported"), &[&gpu]), Kind::Error);
+            let (gpu, detail) = self.hw.as_ref().map_or_else(Default::default, |h| (h.gpu.clone(), h.refusal_detail()));
+            let key = self.hw.as_ref().map_or("m_gpu_unsupported", |h| h.unsupported_key());
+            self.say(fmt(self.t(key), &[&gpu, &detail]), Kind::Error);
             return;
         }
         if from == 0 {

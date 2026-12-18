@@ -87,14 +87,30 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("dxil.rs"),
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/opt.rs"),
+        include_str!("emit/bitcode/opt/barriers.rs"),
+        include_str!("emit/bitcode/opt/bounded_loops.rs"),
+        include_str!("emit/bitcode/opt/dom_loads.rs"),
+        include_str!("emit/bitcode/opt/fences.rs"),
+        include_str!("emit/bitcode/opt/guarded.rs"),
+        include_str!("emit/bitcode/opt/hoist.rs"),
+        include_str!("emit/bitcode/opt/legacy_mul.rs"),
+        include_str!("emit/bitcode/opt/licm.rs"),
+        include_str!("emit/bitcode/opt/ranges.rs"),
+        include_str!("emit/bitcode/opt/wave.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/halves.rs"),
         include_str!("emit/key.rs"),
         include_str!("emit/lower.rs"),
+        include_str!("emit/lower/bit_native.rs"),
+        include_str!("emit/lower/div_f32.rs"),
         include_str!("emit/lower/dot.rs"),
+        include_str!("emit/lower/f16_native.rs"),
+        include_str!("emit/lower/lds_batch.rs"),
         include_str!("emit/made.rs"),
+        include_str!("emit/mesh_link.rs"),
         include_str!("emit/mod.rs"),
+        include_str!("emit/postfx.rs"),
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),
         include_str!("emit/sites.rs"),
@@ -136,6 +152,7 @@ pub fn scoped_sources() -> &'static [&'static str] {
 pub fn aux_sources() -> &'static [&'static str] {
     &[
         include_str!("emit/buffer_tests.rs"),
+        include_str!("emit/gi_reflect_tests.rs"),
         include_str!("emit/host.rs"),
         include_str!("emit/omm.rs"),
         include_str!("emit/omm_bake.rs"),
@@ -168,5 +185,31 @@ pub const SWITCHES: &[&str] = &[
 /// Switches of the translation added since the 1.7.6 manifest: part of what a kept translation
 /// was made with only when set, so that, unset (their default), the host's settings and with them
 /// every player's kept translations stay as they were.
-pub const LATER_SWITCHES: &[&str] =
-    &["CLANCY_MEMORY_40BIT", "CLANCY_PS_KEEP_WATERFALL", "CLANCY_RT_TMIN"];
+pub const LATER_SWITCHES: &[&str] = &[
+    "CLANCY_AMD_PLAIN_BRANCHES",
+    "CLANCY_AMD_REPEAT_FIX",
+    "CLANCY_MEMORY_40BIT",
+    "CLANCY_PS_KEEP_WATERFALL",
+    "CLANCY_RT_TMIN",
+    // The further clean-up passes (`emit::SHADER_EXTRA_SWITCHES`), all off by default.
+    "CLANCY_SHADER_BARRIER_DEDUP",
+    "CLANCY_SHADER_DOM_LOADS",
+    "CLANCY_SHADER_MEM_FENCE",
+    "CLANCY_SHADER_RANGES",
+    "CLANCY_SHADER_LICM",
+    "CLANCY_SHADER_GUARDED",
+    "CLANCY_SHADER_HOIST",
+    "CLANCY_SHADER_WAVE_UNIFORM",
+    "CLANCY_SHADER_LEGACY_MUL",
+    "CLANCY_SHADER_BOUNDED_LOOPS",
+    // The NVIDIA lowering (`emit::nvidia_switch`): on by default on NVIDIA hosts only.
+    "CLANCY_SHADER_LOWER_OPT",
+    "CLANCY_NATIVE_F16",
+    "CLANCY_NATIVE_BIT_OPS",
+    "CLANCY_QUAD_SWIZZLE",
+    "CLANCY_LDS_BATCH",
+    "CLANCY_UNIFORM_LOADS",
+    "CLANCY_WIDE_LOADS",
+    "CLANCY_NVIDIA_FORMS",
+    "CLANCY_MESH_LINK",
+];

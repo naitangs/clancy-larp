@@ -101,10 +101,17 @@ struct Place {
 /// the member go), so it does not hold the heaps back.
 /// An object placed in the heaps later at an address of the layout (the title made another at
 /// it since) is added when its host copy is placed ([`LetGo::placed`]), beside the one before.
+///
+/// The heaps also wait for every host copy placed in them to be let go by the layer
+/// ([`LetGo::live`], [`PoolToken`]): a member's copy outlives its end while the retired queue,
+/// a list or a view still holds it, and a list submitted later may read it.
 #[derive(Clone, Default)]
 struct LetGo {
     left: std::collections::HashSet<(usize, usize)>,
     stamp: u64,
+    /// Host copies placed in the heaps that the layer still holds: one [`PoolToken`] each,
+    /// held by the copy itself. Shared by every clone (the layout's heaps as spares).
+    live: std::sync::Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl LetGo {
@@ -123,9 +130,41 @@ impl LetGo {
     }
 
     /// Whether the heaps may be laid out in now, the oldest live list's serial `oldest`: every
-    /// member ended, and no list live when the last one did is live still ([`free_of_lists`]).
+    /// member ended, no list live when the last one did is live still ([`free_of_lists`]), and
+    /// no host copy placed in them is still held by the layer ([`LetGo::live`]).
     fn free(&self, oldest: u64) -> bool {
-        self.left.is_empty() && free_of_lists(self.stamp, oldest)
+        self.left.is_empty()
+            && free_of_lists(self.stamp, oldest)
+            && self.live.load(std::sync::atomic::Ordering::Acquire) == 0
+    }
+
+    /// A token for a host copy placed in the heaps ([`PoolToken`]).
+    fn token(&self) -> PoolToken {
+        PoolToken::of(&self.live)
+    }
+}
+
+/// A host copy placed in a heap of the pool's, held by the copy (`crate::resource`
+/// `HostTexture`, `crate::shadow` `Shadow`, a field after the resource itself, so it is let go
+/// after the resource): while it lives the heap is no spare to lay out in ([`LetGo::free`]).
+/// Made at the placement and dropped with the copy, or at once where the placement fails.
+///
+/// It counts the layer's references, not the COM object's last release: clones of the
+/// resource held elsewhere (lists, views, the initialisation queue's [`to_init`]) may still
+/// hold the resource after the copy is let go. A defence in depth over the members' ends and
+/// the lists' order, not an exact count of the heap's users.
+pub(crate) struct PoolToken(std::sync::Arc<std::sync::atomic::AtomicU32>);
+
+impl PoolToken {
+    fn of(live: &std::sync::Arc<std::sync::atomic::AtomicU32>) -> PoolToken {
+        live.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        PoolToken(live.clone())
+    }
+}
+
+impl Drop for PoolToken {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -187,7 +226,11 @@ const SETTLED: usize = 9;
 /// Heaps of a layout that found a spare large enough that still waited
 /// ([`LetGo::free`]): made anew.
 const HELD_BACK: usize = 10;
-const COUNTS: usize = 11;
+/// Heaps let go of and evicted, their bytes, and those left unevicted ([`evict_on`]).
+const EVICTED: usize = 11;
+const EVICTED_BYTES: usize = 12;
+const NOT_EVICTED: usize = 13;
+const COUNTS: usize = 14;
 static COUNT: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 /// Of the layout made last: members, the bytes of a host copy each, the
 /// heaps' bytes.
@@ -367,7 +410,7 @@ pub(crate) fn gone(object: usize, address: usize) {
 /// Where the host copy of the texture at `address`, of host description
 /// `desc`, is placed: the heap and the offset. `None`: it is made with
 /// memory of its own.
-pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64, PoolToken)> {
     let found = place(address, desc);
     if found.is_some() {
         COUNT[PLACED_TEXTURES].fetch_add(1, Relaxed);
@@ -377,7 +420,7 @@ pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3
 
 /// As [`texture`], for the host copy of the buffer at `address` of `size`
 /// bytes (on 64 KiB).
-pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64)> {
+pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64, PoolToken)> {
     let found = place(address, &buffer_desc(size));
     if found.is_some() {
         COUNT[PLACED_BUFFERS].fetch_add(1, Relaxed);
@@ -441,7 +484,7 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
-fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64, PoolToken)> {
     let range = crate::regions::pool_range_of(address)?;
     if !crate::cardmem::share_pool() {
         return None;
@@ -468,11 +511,16 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
             COUNT[SETTLED].fetch_add(1, Relaxed);
         }
     }
+    // Heaps let go of here that are evicted ([`evict_on`]): declared before the pool's lock, so
+    // they go to the retired queue once it is let go.
+    let mut evicting = Evicting(Vec::new());
     let mut g = state();
     let s = g.as_mut()?;
     // (Under the pool's lock, as [`gone`] reads it: no member ends between this read and the
     // spares' look.)
-    let oldest = if reuse() { crate::descriptor::stage::list_watermark().1 } else { 0 };
+    let oldest = if reuse() || evict_on() { crate::descriptor::stage::list_watermark().1 } else { 0 };
+    // The heaps of layouts and spares let go of below, with what they waited for.
+    let mut let_go_of: Vec<(ID3D12Heap, LetGo)> = Vec::new();
     if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
         // The layouts of placements before this one go, and of reservations
         // the title freed: their heaps stay with what is still placed in
@@ -487,13 +535,21 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
                 l.heaps.into_iter().map(move |h| (h, let_go.clone()))
             }));
             let extra = s.spares.len().saturating_sub(SPARES);
-            s.spares.drain(..extra);
+            let_go_of.extend(s.spares.drain(..extra));
+        } else {
+            let_go_of.extend(gone.into_iter().flat_map(|l| {
+                let let_go = l.let_go;
+                l.heaps.into_iter().map(move |h| (h, let_go.clone()))
+            }));
         }
+        evicting.take(&mut let_go_of, oldest);
         s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
         if s.refused.contains(&(range.0, range.1, placement)) {
             return None;
         }
-        match lay_out(&s.members, range, placement, &mut s.spares, oldest) {
+        let laid_out = lay_out(&s.members, range, placement, &mut s.spares, oldest, &mut let_go_of);
+        evicting.take(&mut let_go_of, oldest);
+        match laid_out {
             Ok(layout) => s.layouts.push(layout),
             Err(Why::Busy) => {
                 COUNT[BUSY].fetch_add(1, Relaxed);
@@ -524,12 +580,99 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
     if let Some(object) = object {
         layout.let_go.placed(address, object);
     }
-    Some((layout.heaps[place.heap].clone(), place.offset))
+    Some((layout.heaps[place.heap].clone(), place.offset, layout.let_go.token()))
 }
 
 enum Why {
     Busy,
     NoHeap,
+}
+
+/// Whether the heaps of the pool's let go of are evicted when nothing can read them any more
+/// (`CLANCY_ALIAS_EVICT`, on; `0` leaves them to the last host copy in them, as in 1.9.4).
+///
+/// A heap of a layout the title freed (or a spare past [`SPARES`], or one too small for the
+/// next layout) is no longer the pool's, but every host copy placed in it holds it, and the
+/// system counts it on the card until the last goes. A list the title recorded once and never
+/// resets nor lets go holds a few: about 500 MB stayed on the card after each change of the
+/// upscaler or its mode, past the budget on 8 GB cards. Evicted, the memory goes back while the
+/// heap lives on.
+///
+/// An evicted heap must never be read again (the card stops at a page fault), so one is
+/// evicted only where nothing can: every member laid out in it has ended (the title let it
+/// go), no host copy placed in it is still held by the layer ([`PoolToken`]), no list live
+/// when the last member ended is live still ([`LetGo::free`], as for a spare laid out in again,
+/// which overwrites it), and no texture placed in the pool waits for its first
+/// initialisation ([`to_init`]). The eviction itself goes through the retired queue
+/// (`crate::host::retire`), after the submissions running then. A heap that is not free so is
+/// let go as before, unevicted. Nothing of the pool's lays out in a heap once let go of.
+fn evict_on() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let on = std::env::var("CLANCY_ALIAS_EVICT").as_deref().map(str::trim) != Ok("0");
+        if !on {
+            tracing::info!("alias pool: heaps let go of are not evicted (CLANCY_ALIAS_EVICT=0)");
+        }
+        on
+    });
+    *ON
+}
+
+/// Heaps let go of to be evicted ([`evict_on`]), sent to the retired queue when this is
+/// dropped: after the pool's lock (declared before it), as the queue's own locks are never
+/// taken under it.
+struct Evicting(Vec<ID3D12Heap>);
+
+impl Evicting {
+    /// Takes from `let_go_of` the heaps that may be evicted now ([`evict_on`]); the others are
+    /// let go of as before.
+    fn take(&mut self, let_go_of: &mut Vec<(ID3D12Heap, LetGo)>, oldest: u64) {
+        if let_go_of.is_empty() {
+            return;
+        }
+        let initialising = !TO_INIT.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        for (heap, let_go) in let_go_of.drain(..) {
+            if evict_on() && !initialising && let_go.free(oldest) {
+                self.0.push(heap);
+            } else {
+                COUNT[NOT_EVICTED].fetch_add(1, Relaxed);
+            }
+        }
+    }
+}
+
+impl Drop for Evicting {
+    fn drop(&mut self) {
+        for heap in self.0.drain(..) {
+            // SAFETY: a plain query of a live heap.
+            let bytes = unsafe { heap.GetDesc() }.SizeInBytes;
+            crate::host::retire_as(crate::host::Retiring::PlacedHeap, bytes, Evicted(heap));
+        }
+    }
+}
+
+/// A heap let go of, evicted when dropped (by the retired queue, [`Evicting`]).
+struct Evicted(ID3D12Heap);
+
+impl Drop for Evicted {
+    fn drop(&mut self) {
+        use windows::core::Interface;
+        let Some(host) = crate::host::host() else { return };
+        let Ok(pageable) = self.0.cast::<windows::Win32::Graphics::Direct3D12::ID3D12Pageable>() else { return };
+        // SAFETY: a plain query of a live heap.
+        let bytes = unsafe { self.0.GetDesc() }.SizeInBytes;
+        // SAFETY: a live heap that nothing submitted from now on reads ([`evict_on`]).
+        match unsafe { host.device.Evict(&[Some(pageable)]) } {
+            Ok(()) => {
+                COUNT[EVICTED].fetch_add(1, Relaxed);
+                COUNT[EVICTED_BYTES].fetch_add(bytes, Relaxed);
+                tracing::info!(
+                    mb = bytes >> 20,
+                    "alias pool: a heap let go of was evicted (CLANCY_ALIAS_EVICT=0 leaves it to its last host copy)"
+                );
+            }
+            Err(e) => tracing::warn!(error = %e, mb = bytes >> 20, "alias pool: a heap let go of could not be evicted"),
+        }
+    }
 }
 
 /// Which heap a resource of `desc` goes in on a host whose heaps hold one
@@ -591,6 +734,7 @@ fn lay_out(
     placement: u64,
     spares: &mut Vec<(ID3D12Heap, LetGo)>,
     oldest: u64,
+    let_go_of: &mut Vec<(ID3D12Heap, LetGo)>,
 ) -> Result<Layout, Why> {
     let host = crate::host::host().ok_or(Why::NoHeap)?;
     let pages = crate::regions::pool_pages(range.0, range.1).ok_or(Why::Busy)?;
@@ -859,9 +1003,9 @@ fn lay_out(
             ONCE.call_once(|| {
                 tracing::info!(
                     need_mb = desc.SizeInBytes >> 20,
-                    "alias pool: a spare heap large enough is held back, a member of its layout has not ended \
-                     or a list live when the last one did has not run yet: a heap is made for this layout (said \
-                     once; counted in the diagnostics line)"
+                    "alias pool: a spare heap large enough is held back, a member of its layout has not ended, \
+                     a list live when the last one did has not run yet, or a host copy placed in it is still alive: \
+                     a heap is made for this layout (said once; counted in the diagnostics line)"
                 )
             });
         }
@@ -887,8 +1031,10 @@ fn lay_out(
                 "alias pool: no spare heap of its kind is large enough and free for this layout: they are let go \
                  before one is made"
             );
-            let mut kinds = of_spares.iter().map(|d| d.2);
-            spares.retain(|_| kinds.next() != Some(desc.Flags));
+            let (mine, others): (Vec<_>, Vec<_>) =
+                std::mem::take(spares).into_iter().zip(&of_spares).partition(|(_, d)| d.2 == desc.Flags);
+            *spares = others.into_iter().map(|(spare, _)| spare).collect();
+            let_go_of.extend(mine.into_iter().map(|(spare, _)| spare));
         }
         // Past the budget the system places the heap in the PC's memory and the frames wait for
         // the card from then on ([`crate::cardmem::await_frees`] is what keeps a mode change
@@ -952,6 +1098,7 @@ fn lay_out(
     let let_go = LetGo {
         left: ones.iter().filter_map(|o| members.get(&o.address).map(|m| (o.address, m.object))).collect(),
         stamp: 0,
+        live: Default::default(),
     };
     Ok(Layout { apart: false, range, placement, heaps, places, let_go })
 }
@@ -1034,7 +1181,7 @@ fn share_min_for_card(physical: u64) -> f64 {
 
 /// The size and alignment of a texture of `desc` made castable to `casts`,
 /// where there are any and the host has the call that says.
-fn castable_info(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC, casts: &[u32]) -> Option<(u64, u64)> {
+pub(crate) fn castable_info(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC, casts: &[u32]) -> Option<(u64, u64)> {
     use windows::Win32::Graphics::Direct3D12::{D3D12_MIP_REGION, D3D12_RESOURCE_DESC1, ID3D12Device12};
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
     use windows::core::Interface;
@@ -1072,7 +1219,8 @@ pub(crate) fn report() {
          of {} members, {} MB with memory of its own each, {} MB in its heaps; host copies placed in a heap since the start: \
          {} textures, {} buffers; made with memory of their own: {} not in the layout (made after it), {} of another \
          description than laid out, {} whose placement the host refused (each expected 0); layouts put off because the \
-         pages' table was busy {}, heaps refused {}; spares laid out in again {}, held back for a live list {}",
+         pages' table was busy {}, heaps refused {}; spares laid out in again {}, held back for a live list or a live \
+         host copy {}; heaps let go of evicted {} ({} MB), left unevicted {}",
         u8::from(crate::cardmem::share_pool()),
         c[LAID_OUT],
         LAST[0].load(Relaxed),
@@ -1087,6 +1235,9 @@ pub(crate) fn report() {
         c[NO_HEAP],
         c[REUSED],
         c[HELD_BACK],
+        c[EVICTED],
+        c[EVICTED_BYTES] >> 20,
+        c[NOT_EVICTED],
     );
 }
 
@@ -1156,7 +1307,7 @@ mod tests {
     #[test]
     fn a_spare_is_taken_while_a_list_recorded_after_the_let_go_is_live() {
         // A layout of two members (address, object).
-        let mut l = LetGo { left: [(0x1000, 7), (0x2000, 8)].into(), stamp: 0 };
+        let mut l = LetGo { left: [(0x1000, 7), (0x2000, 8)].into(), stamp: 0, ..Default::default() };
         // A member still the title's: not free, whatever the lists.
         assert!(!l.free(u64::MAX));
         // Another object at an address ends: not one of the layout's.
@@ -1176,7 +1327,7 @@ mod tests {
 
     #[test]
     fn an_object_placed_later_at_an_address_of_the_layout_holds_it_until_its_end() {
-        let mut l = LetGo { left: [(0x1000, 7)].into(), stamp: 0 };
+        let mut l = LetGo { left: [(0x1000, 7)].into(), stamp: 0, ..Default::default() };
         // The title made object 9 at 0x1000 after the layout; its host copy is placed there.
         l.placed(0x1000, 9);
         // Placed again: no second entry.
@@ -1188,6 +1339,60 @@ mod tests {
         assert!(l.ended(0x1000, 9, 45));
         assert!(!l.free(45));
         assert!(l.free(46));
+    }
+
+    /// A host copy placed in a layout's heaps holds them back while it lives, in the layout
+    /// and in each spare its heaps became (clones sharing the count).
+    #[test]
+    fn a_spare_waits_for_every_host_copy_placed_in_it() {
+        let mut l = LetGo { left: [(0x1000, 7)].into(), stamp: 0, ..Default::default() };
+        l.placed(0x1000, 7);
+        let token = l.token();
+        // Its two heaps as spares.
+        let (mut a, mut b) = (l.clone(), l.clone());
+        for s in [&mut a, &mut b] {
+            assert!(s.ended(0x1000, 7, 5));
+        }
+        // Ended, and list 5 has run; the copy still held: neither is free.
+        assert!(!a.free(6) && !b.free(6));
+        drop(token);
+        assert!(a.free(6) && b.free(6));
+        // A placement that fails drops its token at once: balanced.
+        drop(a.token());
+        assert!(a.free(6) && b.free(6));
+    }
+
+    /// The token is a field of the copy, after the resource: it goes when the copy's last
+    /// reference goes, after the resource, whatever holds that reference (the retired queue,
+    /// a list, a view).
+    #[test]
+    fn a_token_in_a_shared_copy_goes_with_its_last_reference_after_the_resource() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        struct Resource(std::sync::Arc<AtomicU32>);
+        impl Drop for Resource {
+            fn drop(&mut self) {
+                // Let go of while the token still counts.
+                assert_eq!(self.0.load(Ordering::Acquire), 1);
+            }
+        }
+        struct HostCopy {
+            _resource: Resource,
+            _token: PoolToken,
+        }
+        let l = LetGo { stamp: 0, ..Default::default() };
+        let copy = std::sync::Arc::new(HostCopy { _resource: Resource(l.live.clone()), _token: l.token() });
+        // One reference to the retired queue, another kept by a view.
+        let retired = copy.clone();
+        drop(copy);
+        drop(retired);
+        assert!(l.free(u64::MAX));
+        // The last reference falls outside the retired queue: the same.
+        let copy = std::sync::Arc::new(HostCopy { _resource: Resource(l.live.clone()), _token: l.token() });
+        let view = copy.clone();
+        drop(copy);
+        assert!(!l.free(u64::MAX));
+        std::thread::spawn(move || drop(view)).join().unwrap();
+        assert!(l.free(u64::MAX));
     }
 }
 

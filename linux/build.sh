@@ -94,7 +94,8 @@ EOF
 fi
 
 export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-$TOOLCHAIN_DEFAULT}"
-export RUSTFLAGS="${RUSTFLAGS:--C target-cpu=x86-64-v3}"
+# No target-cpu: the binary runs on any x86-64 CPU; the code picks its SIMD paths at run time.
+export RUSTFLAGS="${RUSTFLAGS:-}"
 
 if ! command -v rustup >/dev/null 2>&1; then
   printf 'error: rustup is required to manage the %s Windows MSVC target.\n' "$RUSTUP_TOOLCHAIN" >&2

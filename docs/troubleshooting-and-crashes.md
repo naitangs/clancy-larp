@@ -61,6 +61,16 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **What clancy does:** A read its drive did not answer is tried again for about 6 seconds, with the file opened anew; data that does not unpack is read once more. `play.log` says when a second try was good: then the drive or the PC's memory is not reliable.
 - **Fix:** *The drive stopped answering:* check the cable or the USB port and the drive's health, or move the game to another drive. *The file is damaged:* restore that file from a complete game package; if it comes back damaged elsewhere, test the PC's memory.
 
+### `+0x31f50` or `+0x3202c` — Crashes When a Per-Frame Graphics Pool Runs Out of Room
+- **Registers:** `r12` = the pool, `r14` = its bottom (its top in the high half), `r15` (at `+0x31f50`, the top) or `rsi` (at `+0x3202c`, the bottom) = the side asked for.
+- **Exact Cause:** The title's own assertion: one of its per-frame graphics pools had no room left at its top (`+0x31f50`) or at its bottom (`+0x3202c`).
+- **Fix:** None known. Send the report with `play.log`, the scene, the render size and the card's memory.
+
+### `+0x5248f91` — Crashes Minutes Into Play When a Pool of the Worker Threads' Objects Is Full
+- **Registers:** `rcx` = the pool, `eax` = the free list's head (`0x1fffe` when empty).
+- **Exact Cause:** The title's own assertion: a worker thread found one of the pools of the objects the worker threads take full. Its allocator (`+0x5248d70`) reaches it when the free list's head is the empty mark or the pool has no storage. Seen after about 27 minutes, with seven workers at once.
+- **Fix:** None known. Send the report with `play.log` and how long the session ran.
+
 ### `+0x2215c35` or `+0x23cf683` — Freeze for 30 Seconds Followed by Crash
 - **Exact Cause:** The game stood still for 30 s and its own watchdog closed it. While loading for the first time it is pipelines being compiled; during play it is usually the graphics card that stopped answering.
 - **To see what stalled:** `CLANCY_STACKS_AT_KILL=1` (launcher: *Advanced > More variables*) prints every thread's stack at the kill. **To ride out a stall:** `CLANCY_TITLE_WATCHDOG=0` tells the watchdog to quit (a real hang then no longer ends by itself).

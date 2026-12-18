@@ -39,6 +39,7 @@ cbuffer Params : register(b0) {
     float exposure_mul;
     float paper_white_nits;
     uint flags;
+    float bar_u_scale;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -62,16 +63,34 @@ float3 linear_to_pq(float3 nits) {
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
 float4 texel(Corner c) : SV_Target {
-    float4 col = plane.Sample(stretch, c.uv);
+    // bar_u_scale > 1: a 16:9 interface plane over a wider native output, drawn over the whole
+    // width. Its own area is the middle; past it only the interface's opaque black texels (a
+    // cutscene's bars) go on, from its edge column, so the bars span the output. Everything
+    // else is discarded there, so no part of the interface is smeared out to the sides.
+    float2 uv = c.uv;
+    bool side = false;
+    if (bar_u_scale > 1.0) {
+        uv.x = (uv.x - 0.5) * bar_u_scale + 0.5;
+        side = uv.x < 0.0 || uv.x > 1.0;
+        uv.x = saturate(uv.x);
+    }
+    float4 col = plane.Sample(stretch, uv);
+    if (side && (col.a < 0.98 || max(col.r, max(col.g, col.b)) > 0.03)) {
+        discard;
+    }
     // flags & 2: SDR UI plane over HDR10 PQ back buffer
     if ((flags & 2u) != 0u) {
-        float3 lin709 = pow(saturate(col.rgb), 2.2);
+        // The interface holds premultiplied colour: the straight colour is what goes through
+        // gamma and PQ, and the coverage is applied to the PQ signal for the ONE /
+        // INV_SRC_ALPHA blend (applied before, it gave translucent edges too much weight).
+        float3 straight = saturate(col.rgb / max(col.a, 1e-6));
+        float3 lin709 = pow(straight, 2.2);
         float3 lin2020 = float3(
             0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
             0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
             0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
         );
-        col.rgb = linear_to_pq(lin2020 * paper_white_nits);
+        col.rgb = linear_to_pq(lin2020 * paper_white_nits) * col.a;
         return col;
     }
     if (exposure_mul != 1.0) {
@@ -175,7 +194,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 3,
+                        Num32BitValues: 4,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -410,6 +429,23 @@ pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
 
 // The present path's inputs, passed as they are on every frame.
 #[allow(clippy::too_many_arguments)]
+/// For a 16:9 interface plane (`plane`, its size) blended over a wider native output of `size`:
+/// how many times wider the output is than the plane's centred 16:9 area, the factor the pass's
+/// shader maps the plane with when it draws over the whole width (the interface stays in the
+/// middle; only its opaque black texels, a cutscene's bars, go on to the sides). 0 (the plane
+/// over the whole target, as before) for an output not wider than 16:9 or a plane that is not
+/// 16:9.
+fn interface_u_scale(size: [u32; 2], plane: [u64; 2]) -> f32 {
+    if size[0] == 0 || size[1] == 0 || plane[1] == 0 || plane[0] * 9 != plane[1] * 16 {
+        return 0.0;
+    }
+    let width = size[1] as f32 * 16.0 / 9.0;
+    if width >= size[0] as f32 {
+        return 0.0;
+    }
+    size[0] as f32 / width
+}
+
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
@@ -470,8 +506,6 @@ pub(crate) fn record_to(
         } else {
             0
         };
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
-        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let window_viewport = aspect_viewport(size);
         let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
@@ -481,15 +515,16 @@ pub(crate) fn record_to(
             MinDepth: 0.0,
             MaxDepth: 1.0,
         });
+        // The 16:9 interface over a wider native output: drawn over the whole width, the shader
+        // keeps it in the middle and carries only a cutscene's bars out to the sides.
+        let mut bar_u_scale = 0.0f32;
         if blend && !crate::hud_layout::active()
             && clancy_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
             let source = plane.GetDesc();
-            if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
-                let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
-                vp.TopLeftX += (vp.Width - width) * 0.5;
-                vp.Width = width;
-            }
+            bar_u_scale = interface_u_scale(size, [source.Width, u64::from(source.Height)]);
         }
+        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags, bar_u_scale.to_bits()];
+        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         // A plane of another aspect than what it is drawn into keeps its own, with bars: the
         // interface plane where the layer already places it (an ultrawide output's centred
         // 16:9 just above, or the HUD layout's spread) is left as placed.
@@ -522,6 +557,28 @@ mod tests {
 
     fn near(a: [f32; 4], b: [f32; 4]) -> bool {
         a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5)
+    }
+
+    #[test]
+    fn the_pass_compiles() {
+        use windows::core::s;
+        crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1")).unwrap();
+        crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1")).unwrap();
+    }
+
+    #[test]
+    fn the_interface_widens_only_past_16_9() {
+        // 32:9 and 21:9 native outputs: the 16:9 plane is the middle part.
+        assert_eq!(interface_u_scale([5120, 1440], [3840, 2160]), 2.0);
+        assert!((interface_u_scale([3440, 1440], [3840, 2160]) - 3440.0 / 2560.0).abs() < 1e-6);
+        // 16:9 and taller outputs keep the plane over the whole target.
+        assert_eq!(interface_u_scale([3840, 2160], [3840, 2160]), 0.0);
+        assert_eq!(interface_u_scale([2560, 1440], [3840, 2160]), 0.0);
+        assert_eq!(interface_u_scale([1920, 1200], [3840, 2160]), 0.0);
+        // A plane that is not 16:9, or an empty size, is left alone.
+        assert_eq!(interface_u_scale([5120, 1440], [5120, 1440]), 0.0);
+        assert_eq!(interface_u_scale([5120, 1440], [0, 0]), 0.0);
+        assert_eq!(interface_u_scale([0, 0], [3840, 2160]), 0.0);
     }
 
     #[test]

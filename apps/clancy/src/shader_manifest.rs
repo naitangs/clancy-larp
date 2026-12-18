@@ -220,10 +220,13 @@ pub(crate) struct Run {
 
 /// The manifest that follows `previous` (the last one written, `Default` for none: this run
 /// is the series' baseline) given this run's profiles and the digests each profile had before
-/// (`before`, by profile name; none for a profile never run). A program gets this run's epoch
-/// where its output changed in any profile, or where it is new to the corpus after the
-/// baseline (it had no key of the series yet, and a program dropped and found again may have
-/// had one); every other program keeps its epoch.
+/// (`before`, by profile name; none for a profile never run). A program whose output changed
+/// gets this run's epoch in the profiles where it changed, and keeps its epoch in the others
+/// (a change made for one vendor's cards keys only their translations again); one new to the
+/// corpus after the baseline gets it in every profile (it had no key of the series yet, and a
+/// program dropped and found again may have had one). Where every profile run has the same
+/// epoch for a program, that is its common epoch and it has none by profile. The programs
+/// changed in any profile are returned.
 pub(crate) fn next_manifest(
     previous: &Manifest,
     sources: &str,
@@ -231,31 +234,61 @@ pub(crate) fn next_manifest(
     before: &BTreeMap<String, BTreeMap<u64, u64>>,
 ) -> (Manifest, BTreeSet<u64>) {
     let baseline = previous.baseline.is_empty();
-    let mut changed = BTreeSet::new();
+    // The profiles each program's output changed in.
+    let mut changed_in: BTreeMap<u64, BTreeSet<&str>> = BTreeMap::new();
     if !baseline {
         for run in runs {
             let Some(old) = before.get(&run.profile.name) else { continue };
             for (program, digest) in &run.digests {
                 if old.get(program).is_some_and(|d| d != digest) {
-                    changed.insert(*program);
+                    changed_in.entry(*program).or_default().insert(&run.profile.name);
                 }
             }
         }
     }
     let programs: BTreeSet<u64> = runs.iter().flat_map(|r| r.digests.iter().map(|d| d.0)).collect();
-    if !baseline {
-        changed.extend(programs.iter().filter(|p| previous.epoch_of(**p).is_none()));
-    }
+    let new: BTreeSet<u64> = if baseline {
+        BTreeSet::new()
+    } else {
+        programs.iter().copied().filter(|p| previous.epoch_of(*p).is_none()).collect()
+    };
+    let changed: BTreeSet<u64> = changed_in.keys().copied().chain(new.iter().copied()).collect();
     let epoch = if changed.is_empty() { previous.epoch } else { previous.epoch + 1 };
+    let names: Vec<&str> = runs.iter().map(|r| r.profile.name.as_str()).collect();
+    let mut listed = Vec::with_capacity(programs.len());
+    let mut by_profile = BTreeMap::new();
+    for &p in &programs {
+        if new.contains(&p) {
+            listed.push((p, epoch));
+            continue;
+        }
+        // Each profile's epoch for the program: this run's where it changed there, else the one
+        // it had.
+        let own: Vec<(&str, u32)> = names
+            .iter()
+            .map(|&name| {
+                let moved = changed_in.get(&p).is_some_and(|s| s.contains(name));
+                (name, if moved { epoch } else { previous.epoch_for(p, name).unwrap_or(0) })
+            })
+            .collect();
+        let common = previous.epoch_of(p).unwrap_or(0);
+        let common = match own.first() {
+            Some(&(_, first)) if own.iter().all(|&(_, e)| e == first) => first,
+            _ => common,
+        };
+        listed.push((p, common));
+        let apart: Vec<(String, u32)> = own.into_iter().filter(|&(_, e)| e != common).map(|(n, e)| (n.to_owned(), e)).collect();
+        if !apart.is_empty() {
+            by_profile.insert(p, apart);
+        }
+    }
     let manifest = Manifest {
         sources: sources.to_owned(),
         baseline: if baseline { sources[..32.min(sources.len())].to_owned() } else { previous.baseline.clone() },
         epoch,
         profiles: runs.iter().map(|r| r.profile.clone()).collect(),
-        programs: programs
-            .iter()
-            .map(|&p| (p, if changed.contains(&p) { epoch } else { previous.epoch_of(p).unwrap_or(0) }))
-            .collect(),
+        programs: listed,
+        by_profile,
     };
     (manifest, changed)
 }
@@ -361,14 +394,16 @@ fn write(path: &Path, text: &str) -> Result<()> {
 
 /// `clancy shader-key`: the translator's version the shader cache keys on, for the launcher's
 /// first-start notice. Where the manifest was made for this build: `key manifest
-/// <baseline>.<epoch>`, the corpus's size and the programs changed at each epoch; anywhere
-/// else `key sources <digest>` (every program is keyed on the sources).
+/// <baseline>.<epoch>`, the corpus's size and the programs changed at each epoch for the
+/// profile of this PC's card (in any profile where it cannot be told); anywhere else `key
+/// sources <digest>` (every program is keyed on the sources).
 pub fn print_key() {
     let m = key::manifest();
     if key::manifest_is_current() {
         println!("key manifest {}.{}", &m.baseline[..16.min(m.baseline.len())], m.epoch);
         println!("programs {}", m.programs.len());
-        let changed: Vec<String> = m.changed().iter().map(|(e, n)| format!("{e}:{n}")).collect();
+        let profile = clancy_gpu::amdgen::first_card_profile().filter(|p| m.profiles.iter().any(|q| q.name == *p));
+        let changed: Vec<String> = m.changed_for(profile).iter().map(|(e, n)| format!("{e}:{n}")).collect();
         println!("changed {}", changed.join(" "));
     } else {
         println!("key sources {}", &key::sources_digest()[..16]);
@@ -451,12 +486,33 @@ mod tests {
         let (m2, changed) = next_manifest(&m1, "s2", &runs2, &before(&runs));
         assert_eq!(changed.into_iter().collect::<Vec<_>>(), vec![2, 3]);
         assert_eq!(m2.epoch, 1);
-        assert_eq!(m2.programs, vec![(1, 0), (2, 1), (3, 1)]);
+        // Program 2 keeps its common epoch, which profile a keys on; b has its own.
+        assert_eq!(m2.programs, vec![(1, 0), (2, 0), (3, 1)]);
+        assert_eq!(m2.by_profile.get(&2), Some(&vec![("b".to_owned(), 1)]));
+        assert_eq!((m2.epoch_for(2, "a"), m2.epoch_for(2, "b"), m2.epoch_for(3, "a")), (Some(0), Some(1), Some(1)));
+        assert_eq!(m2.changed_for(Some("a")), vec![(1, 1)]);
+        assert_eq!(m2.changed_for(Some("b")), vec![(1, 2)]);
+        assert_eq!(m2.changed(), vec![(1, 2)]);
+        // It reads back as written.
+        assert_eq!(Manifest::parse(&m2.render()), m2);
+        // Nothing changed again: every epoch kept, by profile too.
+        let (m2b, changed) = next_manifest(&m2, "s2b", &runs2, &before(&runs2));
+        assert!(changed.is_empty());
+        assert_eq!((m2b.epoch, &m2b.programs, &m2b.by_profile), (1, &m2.programs, &m2.by_profile));
+        // Program 2 then changes in profile a too: one epoch for both again, none by profile.
+        let runs2c = [run_of("a", &[(1, 10), (2, 77), (3, 30)]), run_of("b", &[(1, 11), (2, 99), (3, 31)])];
+        let (m2c, _) = next_manifest(&m2b, "s2c", &runs2c, &before(&runs2));
+        assert_eq!(m2c.epoch, 2);
+        assert_eq!((m2c.epoch_for(2, "a"), m2c.epoch_for(2, "b")), (Some(2), Some(1)));
+        // Both change together: the common epoch moves, nothing by profile.
+        let runs2d = [run_of("a", &[(1, 10), (2, 1), (3, 30)]), run_of("b", &[(1, 11), (2, 2), (3, 31)])];
+        let (m2d, _) = next_manifest(&m2c, "s2d", &runs2d, &before(&runs2c));
+        assert_eq!((m2d.epoch_of(2), m2d.by_profile.get(&2)), (Some(3), None));
         // A profile run for the first time changes nothing; one not run is not listed.
         let runs3 = [run_of("c", &[(1, 5), (2, 6), (3, 7)])];
         let (m3, changed) = next_manifest(&m2, "s3", &runs3, &before(&runs2));
         assert!(changed.is_empty());
-        assert_eq!((m3.epoch, &m3.programs), (1, &m2.programs));
+        assert_eq!(m3.epoch, 1);
         assert_eq!(m3.profiles.len(), 1);
     }
 }

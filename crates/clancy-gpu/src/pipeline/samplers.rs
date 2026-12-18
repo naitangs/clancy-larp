@@ -270,7 +270,7 @@ fn nvidia(device: &ID3D12Device) -> bool {
     unsafe {
         CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
-            .and_then(|a| a.GetDesc1())
+            .and_then(|a| crate::realcard::desc1(&a))
             .is_ok_and(|d| d.VendorId == 0x10de)
     }
 }

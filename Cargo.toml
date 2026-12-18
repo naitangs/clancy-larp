@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "apps/*"]
 
 [workspace.package]
-version = "1.9.5"
+version = "1.9.9"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
@@ -45,9 +45,13 @@ libdeflater = "1.27.1"
 walkdir = "2.5.1"
 # 7z archives read in the launcher (OptiScaler's release; Windows 10's tar has no 7z):
 # pure Rust, Apache-2.0; LZMA, LZMA2 and BCJ2 only (no default features).
-sevenz-rust2 = { version = "0.20.2", default-features = false }
+sevenz-rust2 = { version = "0.21.6", default-features = false }
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+# BCPack decoding with AVX2 picked at run time (MIT OR Apache-2.0, pure
+# Rust, no dependencies), behind CLANCY_FAST_BCPACK; pinned: its tests in
+# clancy-formats compare this version's bytes with clancy's own decoder.
+fast-bcpack = "=0.2.0"
 # The `clancy` binary's global allocator (MIT; Microsoft's mimalloc, built
 # from C++ source with the host compiler, no malloc override).
 mimalloc = { version = "0.1.52", default-features = false }

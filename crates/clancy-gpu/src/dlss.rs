@@ -1261,17 +1261,26 @@ struct Feature {
 }
 
 /// Only the dispatch following a successful evaluation can reproject from
-/// this feature's history. The title's motion vectors span one frame.
+/// this feature's history, and only within a second of it ([`LastRun`]).
+/// The title's motion vectors span one frame.
 #[derive(Default)]
 struct History {
     /// Context dispatches start at one. Zero means the feature has no history.
     next_dispatch: AtomicU64,
+    /// When the feature was last evaluated.
+    last: LastRun,
 }
 
 impl History {
-    /// Called under the NGX lock, together with the evaluation.
-    fn needs_reset(&self, dispatch: u64, title_reset: bool) -> bool {
-        title_reset || self.next_dispatch.load(Relaxed) != dispatch
+    /// Called under the NGX lock, together with the evaluation, at `now_us`
+    /// ([`crate::host::now_us`]).
+    fn needs_reset(&self, dispatch: u64, title_reset: bool, now_us: u64) -> bool {
+        title_reset || self.next_dispatch.load(Relaxed) != dispatch || self.last.stale(now_us)
+    }
+
+    /// Whether the history is older than a pause ([`LastRun::stale`]) at `now_us`.
+    fn paused(&self, now_us: u64) -> bool {
+        self.next_dispatch.load(Relaxed) != 0 && self.last.stale(now_us)
     }
 
     /// Whether the feature has a history that `dispatch` does not follow:
@@ -1281,9 +1290,55 @@ impl History {
         next != 0 && next != dispatch
     }
 
-    fn evaluated(&self, dispatch: u64, result: u32) {
+    fn evaluated(&self, dispatch: u64, result: u32, now_us: u64) {
         self.next_dispatch.store(if succeeded(result) { dispatch.wrapping_add(1) } else { 0 }, Relaxed);
+        self.last.ran(now_us);
     }
+}
+
+/// How long an upscaler's history may go unused before the next dispatch
+/// starts anew: a pause or a menu leaves the title's dispatches consecutive
+/// while the last picture the history holds is old, and the frames after it
+/// would carry that picture on (ghosting).
+const PAUSE_US: u64 = 1_000_000;
+
+/// When an upscaler's history was last added to (DLSS's evaluations, FSR's
+/// dispatches the runtime recorded), on the host's monotonic clock
+/// ([`crate::host::now_us`]): the first dispatch more than [`PAUSE_US`]
+/// later restarts it (`CLANCY_UPSCALER_PAUSE_RESET`, on unless `0`). Holds
+/// the microseconds plus one; zero for never.
+#[derive(Default)]
+pub(crate) struct LastRun(AtomicU64);
+
+impl LastRun {
+    /// Whether the history is too old at `now_us` to reproject from.
+    pub(crate) fn stale(&self, now_us: u64) -> bool {
+        pause_reset() && stale_at(self.0.load(Relaxed), now_us)
+    }
+
+    /// The history was added to at `now_us`.
+    pub(crate) fn ran(&self, now_us: u64) {
+        self.0.store(now_us.saturating_add(1), Relaxed);
+    }
+}
+
+/// Whether a history last added to at `stamp` (a [`LastRun`]'s word: zero
+/// for never) is older than [`PAUSE_US`] at `now_us`. One stamped after
+/// `now_us` was read (by another thread) is not.
+fn stale_at(stamp: u64, now_us: u64) -> bool {
+    stamp != 0 && now_us.saturating_sub(stamp - 1) > PAUSE_US
+}
+
+/// `CLANCY_UPSCALER_PAUSE_RESET` (on unless `0`): DLSS's and FSR's history
+/// restarts after a pause ([`LastRun`]). Read once.
+fn pause_reset() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("CLANCY_UPSCALER_PAUSE_RESET").is_none()
+            || clancy_core::switch::on("CLANCY_UPSCALER_PAUSE_RESET");
+        tracing::info!(on, "upscaler: the history restarts after more than a second unused (CLANCY_UPSCALER_PAUSE_RESET)");
+        on
+    })
 }
 
 impl Drop for Feature {
@@ -1796,8 +1851,7 @@ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) 
     crate::resource::host_resource(resource)
 }
 
-// Adapted from ZerefDragnee1l's LarpCity #1558 (via VODKA 0585b408) through
-// funkyraptorzz/funk-larp 32cefbc76. The title can leave the reactive mask in
+// The title can leave the reactive mask in
 // its producer's UAV layout. input_resource() states the use; the transitions
 // go through barriers::title_transition, which takes the states as legacy
 // states and records them as enhanced barriers (barriers.rs:1433-1445).
@@ -1983,7 +2037,8 @@ fn try_eval_rr(
     };
 
     let was_rr = ctx.last_was_rr.load(Relaxed);
-    let rr_reset = ctx.rr_history.needs_reset(dispatch, reset) || !was_rr;
+    let now_us = crate::host::now_us();
+    let rr_reset = ctx.rr_history.needs_reset(dispatch, reset, now_us) || !was_rr;
 
     crate::cardzones::own(list, "layer: upscaler (DLSS-RR)");
     crate::cardzones::own(list, CARD_UPSCALING);
@@ -2019,7 +2074,7 @@ fn try_eval_rr(
 
     match eval_result {
         Ok(()) => {
-            ctx.rr_history.evaluated(dispatch, NGX_SUCCESS);
+            ctx.rr_history.evaluated(dispatch, NGX_SUCCESS, now_us);
             ctx.last_was_rr.store(true, Relaxed);
             // VRAM hygiene with hysteresis: release any idle DLSS-SR feature only after
             // `SR_RELEASE_HYSTERESIS` consecutive RR successes so transient G-buffer misses
@@ -2045,7 +2100,7 @@ fn try_eval_rr(
             Some(rr_reset)
         }
         Err(rc) => {
-            ctx.rr_history.evaluated(dispatch, rc);
+            ctx.rr_history.evaluated(dispatch, rc, now_us);
             ctx.rr_streak.store(0, Relaxed);
             clear_rr_feature(ctx);
             crate::dlssd::note_fallback(&format!("EvaluateFeature failed ({})", result_text(rc)));
@@ -2331,6 +2386,7 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
         crate::cardzones::own(list, CARD_UPSCALING);
         let (result, reset) = {
             let _held = lock();
+            let now_us = crate::host::now_us();
             if feature.history.skipped(dispatch) && !reset && !switched_from_rr {
                 // Said for the first few: a release build counts resets nowhere else.
                 static SAID: AtomicU64 = AtomicU64::new(0);
@@ -2340,8 +2396,13 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
                         "DLSS: history restarted, the upscaler did not get the dispatch before this one (said 3 times at most)"
                     );
                 }
+            } else if feature.history.paused(now_us) && !reset && !switched_from_rr {
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                if SAID.fetch_add(1, Relaxed) < 3 {
+                    tracing::info!(dispatch, "DLSS: history restarted after more than a second unused (said 3 times at most)");
+                }
             }
-            let reset = feature.history.needs_reset(dispatch, reset || switched_from_rr);
+            let reset = feature.history.needs_reset(dispatch, reset || switched_from_rr, now_us);
             map.set_resource(c"Color", color);
             map.set_resource(c"Output", out);
             map.set_resource(c"Depth", depth);
@@ -2365,7 +2426,7 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
             // SAFETY: an open host list, a live feature and its map.
             let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
-            feature.history.evaluated(dispatch, result);
+            feature.history.evaluated(dispatch, result, now_us);
             (result, reset)
         };
         // The SR path's (or a non-evaluating RR's) borrow of the title's
@@ -2498,27 +2559,27 @@ mod tests {
     #[test]
     fn a_missed_dispatch_resets_history_once() {
         let history = History::default();
-        assert!(history.needs_reset(1, false));
-        history.evaluated(1, NGX_SUCCESS);
-        assert!(!history.needs_reset(2, false));
+        assert!(history.needs_reset(1, false, 0));
+        history.evaluated(1, NGX_SUCCESS, 0);
+        assert!(!history.needs_reset(2, false, 0));
         // Dispatch 2 has no host list or input, so NGX never sees it.
-        assert!(history.needs_reset(3, false));
-        history.evaluated(3, NGX_SUCCESS);
-        assert!(!history.needs_reset(4, false));
+        assert!(history.needs_reset(3, false, 0));
+        history.evaluated(3, NGX_SUCCESS, 0);
+        assert!(!history.needs_reset(4, false, 0));
     }
 
     #[test]
     fn a_failed_camera_cut_is_retried_on_the_next_evaluation() {
         let history = History::default();
-        history.evaluated(1, NGX_SUCCESS);
-        assert!(history.needs_reset(2, true));
-        history.evaluated(2, NGX_FAIL);
-        assert!(history.needs_reset(3, false));
-        history.evaluated(3, NGX_FAIL);
-        assert!(history.needs_reset(4, false));
-        history.evaluated(4, NGX_SUCCESS);
-        assert!(!history.needs_reset(5, false));
-        assert!(History::default().needs_reset(5, false));
+        history.evaluated(1, NGX_SUCCESS, 0);
+        assert!(history.needs_reset(2, true, 0));
+        history.evaluated(2, NGX_FAIL, 0);
+        assert!(history.needs_reset(3, false, 0));
+        history.evaluated(3, NGX_FAIL, 0);
+        assert!(history.needs_reset(4, false, 0));
+        history.evaluated(4, NGX_SUCCESS, 0);
+        assert!(!history.needs_reset(5, false, 0));
+        assert!(History::default().needs_reset(5, false, 0));
     }
 
     #[test]
@@ -2526,11 +2587,56 @@ mod tests {
         let history = History::default();
         // A new feature and one whose evaluation failed have no history to skip from.
         assert!(!history.skipped(1));
-        history.evaluated(1, NGX_SUCCESS);
+        history.evaluated(1, NGX_SUCCESS, 0);
         assert!(!history.skipped(2));
         assert!(history.skipped(3));
-        history.evaluated(3, NGX_FAIL);
+        history.evaluated(3, NGX_FAIL, 0);
         assert!(!history.skipped(4));
+    }
+
+    #[test]
+    fn a_history_unused_for_over_a_second_restarts_once() {
+        let history = History::default();
+        assert!(!history.paused(5_000_000), "no history: nothing to restart from a pause");
+        assert!(history.needs_reset(1, false, 0));
+        history.evaluated(1, NGX_SUCCESS, 0);
+        assert!(!history.needs_reset(2, false, 16_000));
+        history.evaluated(2, NGX_SUCCESS, 16_000);
+        // Exactly a second later: kept.
+        assert!(!history.needs_reset(3, false, 1_016_000));
+        assert!(!history.paused(1_016_000));
+        history.evaluated(3, NGX_SUCCESS, 1_016_000);
+        // A pause: dispatch 4 follows dispatch 3, but over a second later.
+        assert!(history.paused(2_016_001));
+        assert!(history.needs_reset(4, false, 2_016_001));
+        history.evaluated(4, NGX_SUCCESS, 2_016_001);
+        // Only the first after the pause.
+        assert!(!history.needs_reset(5, false, 2_032_001));
+    }
+
+    #[test]
+    fn a_pause_is_measured_on_a_clock_that_never_goes_back() {
+        use super::{LastRun, PAUSE_US, stale_at};
+        // Never stamped: no pause, whatever the time.
+        assert!(!stale_at(0, 0));
+        assert!(!stale_at(0, u64::MAX));
+        // Stamps hold the microseconds plus one.
+        assert!(!stale_at(1, PAUSE_US));
+        assert!(stale_at(1, PAUSE_US + 1));
+        // Stamped by another thread after this one read the clock: no pause.
+        assert!(!stale_at(5_000_001, 1_000));
+        let last = LastRun::default();
+        assert!(!last.stale(u64::MAX));
+        last.ran(u64::MAX);
+        assert!(!last.stale(u64::MAX), "a stamp at the clock's end does not wrap to never");
+        // The host's clock does not go back.
+        let first = crate::host::now_us();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let second = crate::host::now_us();
+        assert!(second >= first + 1_000, "{first} then {second}");
+        last.ran(first);
+        assert!(!last.stale(second));
+        assert!(last.stale(first + PAUSE_US + 1));
     }
 
     #[test]

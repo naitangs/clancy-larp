@@ -222,6 +222,23 @@ mod tests {
     }
 
     #[test]
+    fn every_backslash_is_an_escape() {
+        // A lone backslash is eaten (`logs\prepare.log` showed as `logsprepare.log`): a path's
+        // is written `\\`.
+        for lang in Lang::ALL {
+            for line in file(lang).lines().filter(|l| !l.starts_with('#')) {
+                let mut chars = line.chars();
+                while let Some(c) = chars.next() {
+                    if c == '\\' {
+                        let next = chars.next();
+                        assert!(matches!(next, Some('n' | '\\')), "{}: a lone backslash in {line:?}", lang.code());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_language_is_found_by_its_code_and_windows_ids() {
         assert_eq!(Lang::from_code("pt-BR"), Some(Lang::Pt));
         assert_eq!(Lang::from_code("zh-TW"), Some(Lang::ZhTw));

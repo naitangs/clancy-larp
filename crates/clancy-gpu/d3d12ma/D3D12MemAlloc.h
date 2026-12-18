@@ -1036,6 +1036,18 @@ public:
     */
     LPCWSTR GetName() const;
 
+    /** \brief clancy: with empty blocks kept (SetKeepEmptyBlocks), the bytes of the completely
+    empty blocks the pool holds now. */
+    UINT64 GetEmptyBlockBytes();
+
+    /** \brief clancy: when (`GetTickCount64()`, ms) the block that has been completely empty the
+    longest became empty. FALSE if the pool holds no empty block. */
+    BOOL GetOldestEmptySince(UINT64* pSinceMs);
+
+    /** \brief clancy: releases the block that has been completely empty the longest, never below
+    the pool's minimum block count. FALSE if it released none. */
+    BOOL ReleaseOldestEmptyBlock();
+
     /** \brief Begins defragmentation process of the current pool.
 
     \param pDesc Structure filled with parameters of defragmentation.
@@ -1732,6 +1744,12 @@ private:
 You normally only need to call it once and keep a single Allocator object for your `ID3D12Device`.
 */
 D3D12MA_API HRESULT CreateAllocator(const ALLOCATOR_DESC* pDesc, Allocator** ppAllocator);
+
+/** \brief clancy: whether a block that empties is kept until `Pool::ReleaseOldestEmptyBlock`
+deletes it, instead of `Free` deleting it as released (at most one empty block per pool, none
+over the budget). Set before any allocator is made; off by default.
+*/
+D3D12MA_API void SetKeepEmptyBlocks(BOOL keep);
 
 /** \brief Creates new D3D12MA::VirtualBlock object and returns it through `ppVirtualBlock`.
 

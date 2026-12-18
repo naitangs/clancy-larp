@@ -96,16 +96,18 @@ fn host_settings() -> &'static str {
 
 /// Where the manifest holds on this host, the part of every key it gives (its baseline, the
 /// host's signature and [`FORMAT`]); `None` keys every program on the sources ([`build`]).
-/// Read once, and said once in the log, with why where it does not hold.
-fn manifest_base() -> Option<&'static [u8; 32]> {
-    static BASE: OnceLock<Option<[u8; 32]>> = OnceLock::new();
+/// Read once, and said once in the log, with why where it does not hold. With it, the name of
+/// the profile this host matched: a program's epoch is the one for that profile.
+fn manifest_base() -> Option<&'static ([u8; 32], String)> {
+    static BASE: OnceLock<Option<([u8; 32], String)>> = OnceLock::new();
     BASE.get_or_init(|| {
         use clancy_shader::emit::key;
         let m = key::manifest();
         let settings = host_settings();
         let signature = key::signature_of(settings);
         let base = base_for(m, key::sources_digest(), &signature);
-        match (&base, m.profiles.iter().find(|p| p.signature == signature)) {
+        let profile = m.profiles.iter().find(|p| p.signature == signature);
+        match (&base, profile) {
             (Some(_), Some(profile)) => tracing::info!(
                 epoch = m.epoch,
                 profile = %profile.name,
@@ -120,7 +122,7 @@ fn manifest_base() -> Option<&'static [u8; 32]> {
                 "shader cache: translations keyed by the translator's sources (the release check did not translate for this host's settings)"
             ),
         }
-        base
+        base.zip(profile.map(|p| p.name.clone()))
     })
     .as_ref()
 }
@@ -157,8 +159,8 @@ fn by_epoch(base: &[u8; 32], epoch: u32) -> [u8; 32] {
 /// ([`build`]) and the rules with that text anywhere else.
 fn translator_key(container: &[u8]) -> ([u8; 32], [u8; 32]) {
     use clancy_shader::emit::{self, key};
-    if let Some(base) = manifest_base()
-        && let Some(epoch) = key::manifest().epoch_of(key::program_hash(container))
+    if let Some((base, profile)) = manifest_base()
+        && let Some(epoch) = key::manifest().epoch_for(key::program_hash(container), profile)
     {
         return (by_epoch(base, epoch), emit::rules_for_versioned(container));
     }
@@ -653,6 +655,7 @@ mod tests {
                 Profile { name: "nvidia".into(), signature: "sig-nv".into(), settings: "nvidia=1".into() },
             ],
             programs: programs.to_vec(),
+            by_profile: Default::default(),
         }
     }
 
@@ -660,7 +663,21 @@ mod tests {
     /// where it keys on the sources.
     fn key(m: &Manifest, sources: &str, signature: &str, program: u64) -> Option<[u8; 32]> {
         let base = base_for(m, sources, signature)?;
-        Some(by_epoch(&base, m.epoch_of(program)?))
+        let profile = m.profiles.iter().find(|p| p.signature == signature)?;
+        Some(by_epoch(&base, m.epoch_for(program, &profile.name)?))
+    }
+
+    #[test]
+    fn a_change_in_one_profile_keeps_the_others_keys() {
+        let before = manifest("s1", &[(P, 3), (Q, 0)]);
+        let mut after = manifest("s2", &[(P, 3), (Q, 0)]);
+        after.by_profile.insert(P, vec![("nvidia".into(), 4)]);
+        after.epoch = 4;
+        // On the AMD host both keep their keys; on the NVIDIA host P alone has a new one.
+        assert_eq!(key(&after, "s2", "sig-amd", P), key(&before, "s1", "sig-amd", P));
+        assert_eq!(key(&after, "s2", "sig-amd", Q), key(&before, "s1", "sig-amd", Q));
+        assert_ne!(key(&after, "s2", "sig-nv", P), key(&before, "s1", "sig-nv", P));
+        assert_eq!(key(&after, "s2", "sig-nv", Q), key(&before, "s1", "sig-nv", Q));
     }
 
     #[test]

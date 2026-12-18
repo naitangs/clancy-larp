@@ -76,6 +76,70 @@ unsafe extern "C" {
         texture: *mut *mut c_void,
         bytes: *mut u64,
     ) -> HRESULT;
+    fn clancy_d3d12ma_keep_empty_heaps(keep: windows::core::BOOL);
+    fn clancy_d3d12ma_empty_bytes(heaps: *mut c_void) -> u64;
+    fn clancy_d3d12ma_oldest_empty_ms(heaps: *mut c_void) -> u64;
+    fn clancy_d3d12ma_keep_empty(heaps: *mut c_void, max_bytes: u64);
+}
+
+/// Whether the pools keep the heaps that empty, under a ceiling in bytes set
+/// once a frame by the card's room ([`keep_empty`]), instead of giving one
+/// back the moment its last texture goes (`CLANCY_TEXHEAP_KEEP_EMPTY`, on by
+/// default; `0` gives them back as before). A page fault inside a freed heap of placed
+/// textures (#1215, on an RX 6600 with heaps of 16 MB) is the case: the title
+/// cuts its textures from ranges it owns on the console, where a late read of
+/// a texture gone finds old data and never faults; here the heap given back
+/// faults. The hold of 1.9.8 keeps a heap until the lists that name it have
+/// run; this covers a late read that no list of ours names.
+pub(crate) fn keep_empty_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("CLANCY_TEXHEAP_KEEP_EMPTY").is_none() || clancy_core::switch::on("CLANCY_TEXHEAP_KEEP_EMPTY");
+        tracing::info!(on, "placed textures: empty heaps kept under a ceiling by the card's room (CLANCY_TEXHEAP_KEEP_EMPTY)");
+        on
+    })
+}
+
+/// The most bytes of empty heaps a look found since the last line, and the
+/// ceiling said last ([`keep_empty`], [`empty_since_line`]).
+static EMPTY_MOST: AtomicU64 = AtomicU64::new(0);
+static EMPTY_CEILING: AtomicU64 = AtomicU64::new(0);
+
+/// With [`keep_empty_on`], gives the pools' empty heaps back to the driver
+/// until they hold `most` bytes or fewer together, the one empty the longest
+/// first, whichever pool holds it; nothing otherwise. Said once a frame by
+/// `crate::cardmem` with its ceiling (`crate::cardmem::spare_bytes`).
+pub(crate) fn keep_empty(most: u64) {
+    let Some(allocator) = ALLOCATOR.get().filter(|_| keep_empty_on()) else {
+        return;
+    };
+    EMPTY_CEILING.store(most, Ordering::Relaxed);
+    // SAFETY: the allocator is live for the run.
+    unsafe {
+        EMPTY_MOST.fetch_max(clancy_d3d12ma_empty_bytes(allocator.0), Ordering::Relaxed);
+        clancy_d3d12ma_keep_empty(allocator.0, most);
+    }
+}
+
+/// With [`keep_empty_on`], the bytes of the pools' empty heaps now; 0
+/// otherwise or before the first texture. Counts the pools keep, no pass.
+pub(crate) fn empty_bytes() -> u64 {
+    match ALLOCATOR.get().filter(|_| keep_empty_on()) {
+        // SAFETY: the allocator is live for the run.
+        Some(allocator) => unsafe { clancy_d3d12ma_empty_bytes(allocator.0) },
+        None => 0,
+    }
+}
+
+/// For the budget's line, with [`keep_empty_on`]: the most bytes of empty
+/// heaps a look found since the last line, the ceiling said last, and how
+/// long the heap empty the longest has been empty, in ms. A pass over the
+/// heaps: for a line, not a frame.
+pub(crate) fn empty_since_line() -> Option<[u64; 3]> {
+    let allocator = ALLOCATOR.get().filter(|_| keep_empty_on())?;
+    // SAFETY: the allocator is live for the run.
+    let oldest = unsafe { clancy_d3d12ma_oldest_empty_ms(allocator.0) };
+    Some([EMPTY_MOST.swap(0, Ordering::Relaxed), EMPTY_CEILING.load(Ordering::Relaxed), oldest])
 }
 
 /// The size of a heap of the pools' by default: 32 MB, half the allocator's
@@ -215,6 +279,7 @@ fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
             let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                 .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
             let mut allocator = std::ptr::null_mut();
+            clancy_d3d12ma_keep_empty_heaps(keep_empty_on().into());
             clancy_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block(), sized().into(), &mut allocator)
                 .ok()?;
             Ok(Allocator(allocator))
@@ -594,6 +659,83 @@ mod tests {
 
             drop(texture);
             assert_eq!(taken(), 0);
+        }
+    }
+
+    /// With empty heaps kept (`CLANCY_TEXHEAP_KEEP_EMPTY`), no heap goes back
+    /// as it empties, and a ceiling gives back the heaps empty the longest
+    /// first, down to it. On WARP. Ignored in the full run: the keep is the
+    /// allocator's for the whole process, so it runs alone
+    /// (`cargo test -p clancy-gpu --lib -- --ignored empty_heaps`).
+    #[test]
+    #[ignore = "sets the allocator's keep of empty heaps for the whole process"]
+    fn empty_heaps_are_kept_and_the_oldest_go_first_down_to_the_ceiling() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::CreateDXGIFactory1;
+        // SAFETY: plain DXGI and D3D12 calls; the shim's on a device and
+        // allocator made here, with pointers to live locals.
+        unsafe {
+            let Ok(adapter) = CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>()) else {
+                eprintln!("no WARP adapter: skipped");
+                return;
+            };
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
+                eprintln!("no WARP device: skipped");
+                return;
+            }
+            let device = device.expect("device");
+            clancy_d3d12ma_keep_empty_heaps(true.into());
+            let mut heaps = std::ptr::null_mut();
+            clancy_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK_DEFAULT, false.into(), &mut heaps).ok().expect("allocator");
+            // 16 MB each: two to a heap of 32 MB.
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 2048,
+                Height: 2048,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let place = || {
+                let (mut texture, mut bytes, mut how, mut saved) = (std::ptr::null_mut(), 0, 0, 0);
+                clancy_d3d12ma_texture(heaps, device.as_raw(), &desc, D3D12_RESOURCE_STATE_COMMON.0, 1, &mut texture, &mut bytes, &mut how, &mut saved)
+                    .ok()
+                    .expect("placed");
+                ID3D12Resource::from_raw(texture)
+            };
+            let count = || {
+                let (mut count, mut bytes) = (0, 0);
+                clancy_d3d12ma_blocks(heaps, &mut count, &mut bytes);
+                count
+            };
+            let mut textures: Vec<ID3D12Resource> = (0..4).map(|_| place()).collect();
+            assert_eq!(count(), 2, "four textures of 16 MB in heaps of 32 MB");
+            drop(textures.drain(..2));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(textures);
+            assert_eq!(count(), 2, "no heap goes back as it empties");
+            assert_eq!(clancy_d3d12ma_empty_bytes(heaps), 2 * BLOCK_DEFAULT);
+
+            clancy_d3d12ma_keep_empty(heaps, 2 * BLOCK_DEFAULT);
+            assert_eq!(count(), 2, "at the ceiling none goes");
+            let first = clancy_d3d12ma_oldest_empty_ms(heaps);
+            clancy_d3d12ma_keep_empty(heaps, BLOCK_DEFAULT);
+            assert_eq!((count(), clancy_d3d12ma_empty_bytes(heaps)), (1, BLOCK_DEFAULT), "one past the ceiling goes");
+            let second = clancy_d3d12ma_oldest_empty_ms(heaps);
+            assert!(second + 200 <= first, "the heap emptied first went: {first} ms, then {second} ms");
+
+            // A texture takes the kept heap again, with no heap made.
+            let again = place();
+            assert_eq!((count(), clancy_d3d12ma_empty_bytes(heaps)), (1, 0));
+            drop(again);
+            clancy_d3d12ma_keep_empty(heaps, 0);
+            assert_eq!((count(), clancy_d3d12ma_empty_bytes(heaps), clancy_d3d12ma_oldest_empty_ms(heaps)), (0, 0, 0));
+            clancy_d3d12ma_keep_empty_heaps(false.into());
         }
     }
 }

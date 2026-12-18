@@ -1945,7 +1945,40 @@ struct Mine {
     heap_told: u64,
 }
 
-static MINES: Mutex<Vec<Arc<Mutex<Mine>>>> = Mutex::new(Vec::new());
+impl Drop for Mine {
+    /// Its thread ended (or the sweep let go of it last, [`live_mines`]):
+    /// the slots it took and never used are given back at once, as no
+    /// record and no list names them (a slot is popped from `slots` before
+    /// its view is made, and one whose making was refused named nothing).
+    /// Its set ends after this, as any set its thread lets go of: its slots
+    /// wait for the lists that may name them ([`retire`]).
+    fn drop(&mut self) {
+        if !self.slots.is_empty()
+            && let Some(free) = free_list()
+        {
+            free.lock().unwrap_or_else(|e| e.into_inner()).append(&mut self.slots);
+        }
+    }
+}
+
+/// The staging slots given back and not taken again: what [`Mine::slot`]
+/// takes from.
+fn free_list() -> Option<&'static Mutex<Vec<u32>>> {
+    // (A test has no view heap: the slots go to its own list.)
+    #[cfg(test)]
+    if heap().is_none() {
+        return Some(&tests::FREE);
+    }
+    heap().map(|heap| &heap.free.0)
+}
+
+/// Each thread's own, held by the thread alone: what the sweep looks
+/// through ([`sweep`]). One whose thread ended is dropped then, and its
+/// entry is taken out at the next sweep ([`live_mines`]).
+static MINES: Mutex<Vec<Weak<Mutex<Mine>>>> = Mutex::new(Vec::new());
+/// With `CLANCY_STAGED_EXIT_RETURN` off: each thread's own, held for good
+/// as before, its unused slots never given back.
+static MINES_KEPT: Mutex<Vec<Arc<Mutex<Mine>>>> = Mutex::new(Vec::new());
 
 thread_local! {
     static MINE: Arc<Mutex<Mine>> = {
@@ -1958,9 +1991,53 @@ thread_local! {
             heap: Vec::new(),
             heap_told: u64::MAX,
         }));
-        MINES.lock().unwrap_or_else(|e| e.into_inner()).push(mine.clone());
+        if !exit_return() {
+            MINES_KEPT.lock().unwrap_or_else(|e| e.into_inner()).push(mine.clone());
+        }
+        MINES.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&mine));
         mine
     };
+}
+
+/// Whether a thread that ends gives back the staging slots it took and
+/// never used, and its set ends then (`CLANCY_STAGED_EXIT_RETURN`, on
+/// unless an off word). Off: its own is held for good, as before.
+fn exit_return() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = exit_return_for(std::env::var_os("CLANCY_STAGED_EXIT_RETURN").as_deref());
+        tracing::info!(
+            on,
+            "staged views: a thread that ends gives back the staging slots it did not use (CLANCY_STAGED_EXIT_RETURN)"
+        );
+        on
+    })
+}
+
+/// [`exit_return`] by `CLANCY_STAGED_EXIT_RETURN`: on unless an off word.
+fn exit_return_for(value: Option<&std::ffi::OsStr>) -> bool {
+    const WORDS: [&str; 8] = ["0", "off", "false", "no", "1", "on", "true", "yes"];
+    !matches!(
+        clancy_core::switch::word_in("CLANCY_STAGED_EXIT_RETURN", value, &WORDS),
+        Some(w) if WORDS[..4].contains(&w)
+    )
+}
+
+/// The threads' own still held, the registry rid of those whose thread
+/// ended. The registry's lock is let go before any is locked or let go:
+/// one whose thread ends while the caller holds it is dropped by the
+/// caller, after its lock (its set's end takes the order of lists' lock).
+fn live_mines() -> Vec<Arc<Mutex<Mine>>> {
+    let mut registry = MINES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut live = Vec::with_capacity(registry.len());
+    registry.retain(|entry| match entry.upgrade() {
+        Some(mine) => {
+            live.push(mine);
+            true
+        }
+        None => false,
+    });
+    live
 }
 
 /// `f` with the calling thread's own locked (by that thread, and by the
@@ -2258,8 +2335,8 @@ pub(crate) fn sweep() {
         drop(unindexed);
     }
     // Threads that make views of per-frame memory no more: their sets end.
-    let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    for mine in mines {
+    // (Those of threads that ended ended with them.)
+    for mine in live_mines() {
         let Ok(mut mine) = mine.try_lock() else { continue };
         if frame >= mine.framed_in + 4 * SWEEP_FRAMES {
             mine.next_set(frame);
@@ -2586,13 +2663,20 @@ pub(crate) fn line(frames: f64) {
             OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
         open.iter().map(|set| set.len()).sum()
     };
+    // Threads with their own: registered, and of those, ended (taken out
+    // at the next sweep).
+    let (threads, ended) = {
+        let registry = MINES.lock().unwrap_or_else(|e| e.into_inner());
+        (registry.len(), registry.iter().filter(|m| m.strong_count() == 0).count())
+    };
     tracing::debug!(
         "  views of per-frame memory per frame (placed buffer views in the title's graphics heap, in a slot of a \
          thread's set for the frame): {:.0} made at the title's making of the view, its record carrying the slot (in \
          the transient pool {:.0}, elsewhere in the graphics heap {:.0}); {:.0} made at a bind (no slot carried, or one \
          a change met) and {:.0} found again so; placed buffer views kept by address, by where their memory lies: \
          transient pool {:.0}, elsewhere in the graphics heap {:.0}, anywhere else {:.0}; {:.1} sets begun; now \
-         {alive} sets not ended with {held} slots; since the start {given_back} sets given back with {given} slots",
+         {alive} sets not ended with {held} slots, {threads} threads registered ({ended} ended); since the start \
+         {given_back} sets given back with {given} slots",
         per(N::Carried.into()),
         per(N::CarriedClass + 0),
         per(N::CarriedClass + 1),
@@ -2619,4 +2703,88 @@ pub(crate) fn line(frames: f64) {
         per(N::EndedSets.into()),
     );
     ways::line(frames);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Where a test's threads give their unused slots back: a test has no
+    /// view heap ([`free_list`]).
+    pub(super) static FREE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+    fn registered(mine: &Weak<Mutex<Mine>>) -> bool {
+        MINES.lock().unwrap().iter().any(|m| m.ptr_eq(mine))
+    }
+
+    #[test]
+    fn a_thread_that_stages_and_ends_leaves_no_entry_and_gives_its_slots_back() {
+        // (Slots no other test takes: tests run side by side.)
+        let slots = [0x7100_0001, 0x7100_0002, 0x7100_0003];
+        let (mine, set) = std::thread::spawn(move || {
+            MINE.with(|m| {
+                let mut mine = m.lock().unwrap();
+                // A block taken, one slot of it used for a view of the set.
+                mine.slots.extend(slots);
+                let used = mine.slots.pop().unwrap();
+                mine.set.inner.lock().unwrap().slots.push(used);
+                mine.made = 1;
+                (Arc::downgrade(m), Arc::downgrade(&mine.set))
+            })
+        })
+        .join()
+        .unwrap();
+        // Its own went with the thread, and its set ended.
+        assert!(mine.upgrade().is_none());
+        assert!(set.upgrade().is_none());
+        // The slots it never used are where the next block is taken from;
+        // the used one went with its set, to wait for the lists (not here).
+        {
+            let free = FREE.lock().unwrap();
+            assert!(free.contains(&slots[0]) && free.contains(&slots[1]), "{free:x?}");
+            assert!(!free.contains(&slots[2]));
+        }
+        // The sweep's look takes its entry out (or another test's look did).
+        drop(live_mines());
+        assert!(!registered(&mine));
+    }
+
+    #[test]
+    fn a_live_thread_keeps_its_entry_its_slots_and_its_set() {
+        let slots = [0x7200_0001, 0x7200_0002];
+        let (mine, set) = MINE.with(|m| {
+            let mut mine = m.lock().unwrap();
+            mine.slots.extend(slots);
+            (Arc::downgrade(m), mine.set.serial)
+        });
+        // A thread that ended meanwhile is taken out, this one stays.
+        let ended = std::thread::spawn(|| MINE.with(Arc::downgrade)).join().unwrap();
+        let live = live_mines();
+        assert!(live.iter().any(|m| Arc::ptr_eq(m, &mine.upgrade().unwrap())));
+        assert!(!live.iter().any(|m| Weak::ptr_eq(&ended, &Arc::downgrade(m))));
+        drop(live);
+        assert!(registered(&mine));
+        assert!(!registered(&ended));
+        with_mine(|m| {
+            assert!(slots.iter().all(|s| m.slots.contains(s)));
+            assert_eq!(m.set.serial, set);
+            m.slots.retain(|s| !slots.contains(s));
+        });
+        let free = FREE.lock().unwrap();
+        assert!(!slots.iter().any(|s| free.contains(s)));
+    }
+
+    #[test]
+    fn exit_return_is_on_unless_turned_off() {
+        use std::ffi::OsStr;
+        assert!(exit_return_for(None));
+        for on in ["1", "on", "TRUE", " yes ", ""] {
+            assert!(exit_return_for(Some(OsStr::new(on))), "{on:?}");
+        }
+        for off in ["0", "off", "False", " no "] {
+            assert!(!exit_return_for(Some(OsStr::new(off))), "{off:?}");
+        }
+        // An unknown word is warned of and leaves it on.
+        assert!(exit_return_for(Some(OsStr::new("later"))));
+    }
 }

@@ -205,6 +205,177 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
     }
 }
 
+// Committed read-only textures made resident in the background
+// (`CLANCY_ASYNC_RESIDENT`): created not resident, handed to the system's
+// paging queue (`ID3D12Device3::EnqueueMakeResident`) with a fence of ours, and
+// every queue that submits after that waits on the card for the fence before
+// its lists run ([`gate`]), so no list can read one before it is resident.
+// Placed textures stay with their heaps.
+
+/// A fence of the paging, with the last value asked of it.
+struct PagingFence {
+    fence: windows::Win32::Graphics::Direct3D12::ID3D12Fence,
+    value: u64,
+}
+
+/// A texture handed to the paging queue and not yet resident: its fence and
+/// value, and the queues (by pointer) already made to wait for it.
+struct Paged {
+    fence: PagingFence,
+    waited: Vec<usize>,
+}
+
+/// The fences free for the next texture, and the pages not yet resident.
+struct Paging {
+    free: Vec<PagingFence>,
+    pending: Vec<Paged>,
+}
+
+// SAFETY: D3D12 fences are free-threaded.
+unsafe impl Send for Paging {}
+
+static PAGING: std::sync::Mutex<Paging> = std::sync::Mutex::new(Paging { free: Vec::new(), pending: Vec::new() });
+/// Entries in [`Paging::pending`]: 0 lets [`gate`] skip the lock.
+static PENDING: AtomicU64 = AtomicU64::new(0);
+/// Textures handed to the paging queue, refused (made resident as before),
+/// queue waits put, waits on the processor where a queue could not wait.
+static PAGED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn paging() -> std::sync::MutexGuard<'static, Paging> {
+    PAGING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `CLANCY_ASYNC_RESIDENT` (off; `1` turns it on). Read once.
+pub(crate) fn async_resident() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = clancy_core::switch::on("CLANCY_ASYNC_RESIDENT");
+        if on {
+            tracing::info!("residency: committed read-only textures made resident in the background (CLANCY_ASYNC_RESIDENT)");
+        }
+        on
+    })
+}
+
+/// Whether a committed texture of resource flags `flags` (host's) is made not
+/// resident and paged in the background: read-only (no render target, depth
+/// or unordered access), with the switch on.
+pub(crate) fn pages_in_background(flags: u32, on: bool) -> bool {
+    const TARGET_DEPTH_UNORDERED: u32 = 0x1 | 0x2 | 0x4;
+    on && flags & TARGET_DEPTH_UNORDERED == 0
+}
+
+/// Hands `resource`, made with `D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT`, to the
+/// paging queue, before any list can name it. False: refused (the device has
+/// no `ID3D12Device3`, no fence, or the paging would go past the budget); the
+/// caller makes the texture resident as before.
+pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET, ID3D12Device3};
+    let refused = || {
+        PAGED[1].fetch_add(1, Ordering::Relaxed);
+        false
+    };
+    let (Ok(pageable), Ok(device3)) = (resource.cast::<ID3D12Pageable>(), device.cast::<ID3D12Device3>()) else {
+        return refused();
+    };
+    // Outside the lock: the driver may take time.
+    let free = paging().free.pop();
+    let fence = match free {
+        Some(f) => f,
+        // SAFETY: plain fence creation on a live device.
+        None => match unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) } {
+            Ok(fence) => PagingFence { fence, value: 0 },
+            Err(_) => return refused(),
+        },
+    };
+    let value = fence.value + 1;
+    // SAFETY: a live pageable of `device`, never resident yet, and a fence of
+    // ours that this paging alone signals.
+    let asked =
+        unsafe { device3.EnqueueMakeResident(D3D12_RESIDENCY_FLAG_DENY_OVERBUDGET, &[Some(pageable)], &fence.fence, value) };
+    let mut p = paging();
+    if let Err(e) = asked {
+        p.free.push(fence);
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::info!(error = %e, "residency: the paging queue refused a texture; made resident at once (said once)");
+        }
+        return refused();
+    }
+    p.pending.push(Paged { fence: PagingFence { fence: fence.fence, value }, waited: Vec::new() });
+    PENDING.store(p.pending.len() as u64, Ordering::Release);
+    drop(p);
+    let n = PAGED[0].fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(4096) {
+        let [paged, refused, queue_waits, cpu_waits] = paged_counts();
+        tracing::info!(paged, refused, queue_waits, cpu_waits, "residency: textures made resident in the background (CLANCY_ASYNC_RESIDENT)");
+    }
+    true
+}
+
+/// Drops the pages that are resident (their fences free again; a lost
+/// device's are dropped).
+fn prune(p: &mut Paging) {
+    let mut i = 0;
+    while i < p.pending.len() {
+        // SAFETY: a plain query of a live fence (`u64::MAX` once the device is removed).
+        let completed = unsafe { p.pending[i].fence.fence.GetCompletedValue() };
+        if completed >= p.pending[i].fence.value {
+            let done = p.pending.swap_remove(i);
+            if completed != u64::MAX {
+                p.free.push(done.fence);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    PENDING.store(p.pending.len() as u64, Ordering::Release);
+}
+
+/// Before an `ExecuteCommandLists` on `queue`: the queue waits, on the card,
+/// for every texture handed to the paging queue and not yet resident that it
+/// has not waited for already. A wait the queue refuses is done here, on the
+/// processor, until the texture is resident or the device is lost. Nothing
+/// (an atomic load) while nothing is being paged.
+#[inline]
+pub(crate) fn gate(queue: &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue) {
+    if PENDING.load(Ordering::Acquire) != 0 {
+        gate_pending(queue);
+    }
+}
+
+#[inline(never)]
+fn gate_pending(queue: &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue) {
+    let key = queue.as_raw() as usize;
+    let mut on_cpu = Vec::new();
+    {
+        let mut p = paging();
+        prune(&mut p);
+        for e in p.pending.iter_mut().filter(|e| !e.waited.contains(&key)) {
+            // SAFETY: a live queue and fence.
+            match unsafe { queue.Wait(&e.fence.fence, e.fence.value) } {
+                Ok(()) => {
+                    e.waited.push(key);
+                    PAGED[2].fetch_add(1, Ordering::Relaxed);
+                }
+                Err(_) => on_cpu.push((e.fence.fence.clone(), e.fence.value)),
+            }
+        }
+    }
+    for (fence, value) in on_cpu {
+        PAGED[3].fetch_add(1, Ordering::Relaxed);
+        // SAFETY: plain fence queries; `u64::MAX` once the device is removed.
+        while unsafe { fence.GetCompletedValue() } < value {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+}
+
+/// Textures paged in the background, refused, queue waits, processor waits.
+fn paged_counts() -> [u64; 4] {
+    PAGED.each_ref().map(|n| n.load(Ordering::Relaxed))
+}
+
 #[cfg(test)]
 pub(crate) fn counts() -> [u64; 4] {
     [
@@ -288,6 +459,78 @@ mod tests {
         assert_eq!(for_texture_flags(0x2 | 0x4), Some(Priority::Critical));
         // Compute UAV-only texture -> Elevated.
         assert_eq!(for_texture_flags(0x4), Some(Priority::Elevated));
+    }
+
+    /// Only read-only textures are paged in the background, and only with the switch.
+    #[test]
+    fn read_only_textures_page_in_the_background_with_the_switch() {
+        use super::pages_in_background;
+        assert!(pages_in_background(0, true));
+        assert!(pages_in_background(0x8, true));
+        assert!(!pages_in_background(0, false));
+        for flags in [0x1, 0x2, 0x4, 0x1 | 0x4, 0x2 | 0x8] {
+            assert!(!pages_in_background(flags, true), "{flags:#x}");
+        }
+    }
+
+    /// A texture made not resident is handed to the paging queue, a queue waits for it
+    /// before its next submission, and it is resident once the fence is met.
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn a_paged_texture_is_waited_for_by_the_next_submission_on_hardware() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT,
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12CommandQueue,
+        };
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.expect("D3D12CreateDevice failed");
+        let device = device.expect("D3D12 device missing");
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut texture: Option<ID3D12Resource> = None;
+        // SAFETY: plain committed texture creation.
+        unsafe {
+            device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut texture,
+            )
+        }
+        .expect("not resident texture");
+        let texture = texture.unwrap();
+        assert!(super::enqueue(&device, &texture), "the paging queue takes it");
+        // SAFETY: plain queue creation.
+        let queue: ID3D12CommandQueue = unsafe {
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+        }
+        .unwrap();
+        super::gate(&queue);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let mut p = super::paging();
+            super::prune(&mut p);
+            if p.pending.is_empty() {
+                break;
+            }
+            drop(p);
+            assert!(std::time::Instant::now() < deadline, "paged in within 5 s");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(super::paged_counts()[2] >= 1, "the queue waited for it");
     }
 
     #[test]

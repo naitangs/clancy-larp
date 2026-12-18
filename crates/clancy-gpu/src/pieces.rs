@@ -325,8 +325,11 @@ struct State {
     /// A buffer object's piece.
     by_object: crate::host::FastMap<usize, u64>,
     resting: VecDeque<(u64, Rest)>,
-    /// Copies waiting for the next submission, and their bytes.
+    /// Copies waiting for the next submission.
     copies: Vec<crate::host::CopyUp>,
+    /// The upload bytes counted against [`MOST`]: those of `copies`, and
+    /// those of copies still being read into upload memory outside the
+    /// lock ([`wait_for_room`] to [`go_up`]'s queueing or [`release_room`]).
     bytes: u64,
     /// Whether one of `copies` writes over a live piece's bytes again (a
     /// vertex copy's fill, [`filled`]), which lists already sent may still
@@ -346,7 +349,8 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// `State::resting` submission number so [`take`] skips `STATE` when idle.
 static HAS_COPIES: AtomicBool = AtomicBool::new(false);
 static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
-/// Signalled when a submission took what waited.
+/// Signalled when upload bytes counted against [`MOST`] go: a submission
+/// took copies ([`take`]), or a copy was given up ([`release_room`]).
 static DRAINED: Condvar = Condvar::new();
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
@@ -834,7 +838,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, refill: bool
     let Some((buffer, offset, data)) = upload else {
         add(NO_UPLOAD, 1);
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
-        release_room(len as u64);
+        release_room(state(), len as u64);
         return;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
@@ -846,7 +850,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, refill: bool
     let s = g.get_or_insert_with(State::default);
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
     else {
-        s.bytes = s.bytes.saturating_sub(len as u64);
+        release_room(g, len as u64);
         return;
     };
     let (to, offset_in) = to;
@@ -882,10 +886,15 @@ fn wait_for_room(len: u64) {
     g.get_or_insert_with(State::default).bytes += len;
 }
 
-fn release_room(len: u64) {
-    if let Some(s) = state().as_mut() {
-        s.bytes = s.bytes.saturating_sub(len);
-    }
+/// A copy of `len` bytes counted by [`wait_for_room`] is given up (no
+/// upload memory, or its piece gone): its bytes go, under `g` (the table's
+/// lock), and a making waiting for room is woken once the lock is let go.
+/// Left unwoken, it slept out its whole second.
+fn release_room(mut g: std::sync::MutexGuard<'_, Option<State>>, len: u64) {
+    let Some(s) = g.as_mut() else { return };
+    s.bytes = s.bytes.saturating_sub(len);
+    drop(g);
+    DRAINED.notify_all();
 }
 
 /// What [`take`] hands a submission.
@@ -916,13 +925,15 @@ pub(crate) fn take() -> Taken {
     let copies = std::mem::take(&mut s.copies);
     let refills = std::mem::take(&mut s.refills);
     HAS_COPIES.store(false, Ordering::Release);
-    let had = s.bytes;
-    s.bytes = 0;
+    // Only the bytes of the copies taken go: those of copies still being
+    // read into upload memory stay counted until they are queued or given up.
+    let taken: u64 = copies.iter().map(|c| c.len).sum();
+    s.bytes = s.bytes.saturating_sub(taken);
     drop(g);
     if !settled_drop.is_empty() {
         crate::host::reap_now(0, settled_drop);
     }
-    if had != 0 {
+    if taken != 0 {
         DRAINED.notify_all();
     }
     Taken { copies, refills }

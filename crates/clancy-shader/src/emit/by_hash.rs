@@ -60,11 +60,12 @@ const S_NOP: u32 = 0xBF80_0000;
 
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
-fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
+pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
     CODE.iter()
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
+        .filter(|r| switched_on(r.len, r.fnv))
 }
 
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
@@ -85,6 +86,64 @@ pub fn code_key(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
     })
+}
+
+/// The reflections' temporal resolves (CS_TemporalResolve2_Opaque_FrameStatistics
+/// 71883e40620a567a and TemporalResolve1_Alpha 34992f2b65a789a5), by the length and FNV-1a of
+/// their code: their [`CODE`] rules and [`LDS_BYTES`] entries give their cache of reflection
+/// texels the room full-resolution reflections read (`global_illumination_quality` ultra), and
+/// hold only while [`gi_reflect_fix`] is on.
+pub(super) const GI_REFLECT: [(usize, u64); 2] = [(8512, 0x425f_4f8e_ab8c_7578), (9728, 0x4a91_3b36_d8c4_f41d)];
+
+/// Whether the reflections' temporal resolves get the cache their reads at full resolution
+/// need ([`GI_REFLECT`]): on unless `CLANCY_GI_REFLECT_FIX` is `0`, `off` or `false` (read
+/// once). Each of the two programs' cache keys takes its rules ([`rules_for`]), so the switch
+/// changes those two keys and no other.
+pub fn gi_reflect_fix() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_GI_REFLECT_FIX.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| gi_reflect_fix_asked(std::env::var("CLANCY_GI_REFLECT_FIX").ok().as_deref()))
+}
+
+/// A `CLANCY_GI_REFLECT_FIX` value: off for `0`, `off` or `false` (any case, the spaces around
+/// it left out), on for anything else or none.
+pub(super) fn gi_reflect_fix_asked(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| ["0", "off", "false"].iter().any(|off| v.trim().eq_ignore_ascii_case(off)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`gi_reflect_fix`], for its thread only.
+    pub(super) static TEST_GI_REFLECT_FIX: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the rules by code of the program of `len` bytes and FNV-1a `fnv` hold: all of them
+/// but those [`gi_reflect_fix`] turns off.
+pub(super) fn switched_on(len: usize, fnv: u64) -> bool {
+    !GI_REFLECT.contains(&(len, fnv)) || gi_reflect_fix()
+}
+
+/// Group memory a program's replaced code takes beyond what its header allocates, by the same
+/// key as [`CODE`] (length and FNV-1a of the code as stored): (length, FNV-1a, bytes).
+pub(super) const LDS_BYTES: &[(usize, u64, u32)] = include!("by_hash/lds_bytes.rs");
+
+/// The group memory [`LDS_BYTES`] gives the program of `len` bytes and FNV-1a `fnv`, if it
+/// holds.
+pub(super) fn lds_rule(len: usize, fnv: u64) -> Option<u32> {
+    LDS_BYTES.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2).filter(|_| switched_on(len, fnv))
+}
+
+/// The group memory, in bytes, of the compute program of `code` (its GFX10 code as stored) and
+/// header `cs`: [`LDS_BYTES`]' where it names the program, else the header's.
+pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
+    // (the FNV only of a code of a length the table has)
+    if !LDS_BYTES.iter().any(|e| e.0 == code.len()) {
+        return cs.lds_bytes();
+    }
+    lds_rule(code.len(), code_key(code)).unwrap_or_else(|| cs.lds_bytes())
 }
 
 /// What is overridden for one program. The default overrides nothing.
@@ -243,6 +302,9 @@ pub(super) enum Rule {
 
 const WHOLE: &[(u64, Rule)] = include!("by_hash/whole.rs");
 
+/// Further entries of [`WHOLE`] read only with the NVIDIA forms (`super::nvidia_forms`).
+const WHOLE_NVIDIA: &[(u64, Rule)] = include!("by_hash/whole_nvidia.rs");
+
 /// Programs whose LDS reads stay inside the group's memory in the lanes outside EXEC
 /// (`lower::with_idle_lds_reads`). Each of them runs on a host of 32-lane waves in a form that
 /// leaves skips or early-outs out, so that every lane walks to the group barriers its LDS
@@ -253,13 +315,18 @@ const WHOLE: &[(u64, Rule)] = include!("by_hash/whole.rs");
 // that the other programs' translations stay as they are.
 const IDLE_LDS_READS: &[u64] = include!("by_hash/idle_lds_reads.rs");
 
+/// Further entries of [`IDLE_LDS_READS`] read only with the NVIDIA forms (`super::nvidia_forms`).
+/// CS_TraceShadowRays_ScreenSpaceOnlyFullRes: the read at 0x6324 after the guarded write at
+/// 0x6304 (`ds_read_b32` under restored EXEC after `ds_write_b32` under `s[0:1]`).
+const IDLE_LDS_READS_NVIDIA: &[u64] = &[0xeb9a057a81d18c42];
+
 /// Whether the program in `c` is one of [`IDLE_LDS_READS`].
 pub(super) fn idle_lds_reads(c: &Container) -> bool {
     idle_lds_reads_of(hash(c))
 }
 
 fn idle_lds_reads_of(h: u64) -> bool {
-    IDLE_LDS_READS.contains(&h)
+    IDLE_LDS_READS.contains(&h) || super::nvidia_forms() && IDLE_LDS_READS_NVIDIA.contains(&h)
 }
 
 /// Programs that are one console wave per group and keep wave-uniform data in VGPRs: the
@@ -339,6 +406,18 @@ const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs")
 /// what reading the texel before them breaks.
 const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
 
+/// Programs whose texture size queries keep the texture's own heap handle on an AMD host
+/// (`Lower::size_view_handle`), as on every other host. AMD's shader compiler crashes making
+/// their pipelines when the size query takes a handle of its own, which every other program
+/// gets there; with the shared handle their pipelines are made. The four ray-traced resolves
+/// of the characters' heads (ped_standard_head and ped_standard_lod_head), each in two builds.
+const SHARED_TEXTURE_SIZES: &[u64] = &[
+    0xa1266cc7391ae0d6, // ped_standard_head:CS_RaytracingResolve_b1139868
+    0xa73284b60aa303ed, // ped_standard_head:CS_RaytracingResolve_ae7b7f3c
+    0x203f78efece5bbdf, // ped_standard_lod_head:CS_RaytracingResolve_b1139868
+    0x4e69dc8770bf27fc, // ped_standard_lod_head:CS_RaytracingResolve_ae7b7f3c
+];
+
 /// The shadow programs that read and write the packed tile list and flags (an `R32_UINT` buffer)
 /// through the typed view of table 0 dword 480 (user data 4): the tile classifiers, the raster
 /// classifiers and the tiled distant-shadow traces. Their typed accesses there are unsigned
@@ -405,6 +484,8 @@ pub(super) struct Lowering {
     pub bounded_scalar_reads: bool,
     /// [`ROUNDED_POINT_SAMPLES`].
     pub rounded_points: bool,
+    /// [`SHARED_TEXTURE_SIZES`].
+    pub shared_texture_sizes: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
     /// Table view of a scalar unsigned SRV read through a typed load: user-data index and table
@@ -435,6 +516,14 @@ pub(super) fn set_test_lowering(l: Option<Lowering>) -> Option<Lowering> {
 }
 
 fn lowering_of(h: u64) -> Lowering {
+    lowering_with(h, shadow_uint())
+}
+
+/// [`lowering_of`] with the shadow programs' unsigned forms ([`UINT_TILE_LISTS`],
+/// [`UINT_CASCADES`]) given (`uint`) or not.
+fn lowering_with(h: u64, uint: bool) -> Lowering {
+    let tile_lists = uint && (UINT_TILE_LISTS.contains(&h) || UINT_CASCADES.contains(&h));
+    let cascades = uint && UINT_CASCADES.contains(&h);
     Lowering {
         alike: ALIKE.contains(&h),
         halves: HALF_WAVE_LDS.contains(&h),
@@ -446,10 +535,52 @@ fn lowering_of(h: u64) -> Lowering {
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
+        shared_texture_sizes: SHARED_TEXTURE_SIZES.contains(&h),
         // The shadow programs access packed tile flags (and the cascades' view) through R32_UINT.
-        uint_buffer: (UINT_TILE_LISTS.contains(&h) || UINT_CASCADES.contains(&h)).then_some((4, 480)),
-        uint_srv: UINT_CASCADES.contains(&h).then_some((4, 40)),
+        uint_buffer: tile_lists.then_some((4, 480)),
+        uint_srv: cascades.then_some((4, 40)),
     }
+}
+
+/// Whether the shadow programs of [`UINT_TILE_LISTS`] and [`UINT_CASCADES`] read and write
+/// their packed tile lists and cascade views as unsigned integers on this host:
+/// `CLANCY_SHADOW_CLASSIFY_UINT` (read once) as [`shadow_uint_for`] takes it.
+fn shadow_uint() -> bool {
+    #[cfg(test)]
+    if let Some(uint) = TEST_SHADOW_UINT.get() {
+        return uint;
+    }
+    static MODE: std::sync::OnceLock<ShadowUint> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| shadow_uint_asked(std::env::var("CLANCY_SHADOW_CLASSIFY_UINT").ok().as_deref()));
+    shadow_uint_for(mode, super::lower::host_is_amd())
+}
+
+/// Where the shadow programs take their unsigned forms (`CLANCY_SHADOW_CLASSIFY_UINT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShadowUint {
+    /// On every host (`all`, the default): the forms that fixed the checkered shadows.
+    All,
+    /// On AMD hosts only (`amd`): every other host keeps the float access of the title's typed
+    /// views in all of these programs, as before any of them had the unsigned form (missing
+    /// tile shadows were reported on an RTX 5060 with it).
+    Amd,
+}
+
+/// A `CLANCY_SHADOW_CLASSIFY_UINT` value: `amd` (any case, the spaces around it left out), or
+/// [`ShadowUint::All`] for anything else or none.
+fn shadow_uint_asked(value: Option<&str>) -> ShadowUint {
+    if value.is_some_and(|v| v.trim().eq_ignore_ascii_case("amd")) { ShadowUint::Amd } else { ShadowUint::All }
+}
+
+/// Whether `mode` gives the unsigned forms on a host that is AMD's (`amd`) or not.
+fn shadow_uint_for(mode: ShadowUint, amd: bool) -> bool {
+    mode == ShadowUint::All || amd
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`shadow_uint`], for its thread only.
+    static TEST_SHADOW_UINT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 thread_local! {
@@ -466,6 +597,7 @@ thread_local! {
             exchanged_adds: false,
             bounded_scalar_reads: false,
             rounded_points: false,
+            shared_texture_sizes: false,
             uint_buffer: None,
             uint_srv: None,
         }) };
@@ -518,13 +650,129 @@ pub(super) fn hash(c: &Container) -> u64 {
     u64::from_be_bytes(h.as_bytes()[..8].try_into().expect("8 bytes"))
 }
 
+/// A form an AMD host gives single programs only when a switch names them, to compare in the
+/// title against the form every other program keeps (each switch: program hashes of 16 hex
+/// digits, `0x` allowed, separated by commas; unset or with no hash in it, no program). The
+/// switches are not among the host's settings (`key::host_settings`): a program's own key holds
+/// the forms asked for it ([`rules_for`]), so naming a program translates that program alone
+/// again and leaves every other program's key as it was. No other host reads them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AmdFix {
+    /// `CLANCY_AMD_PLAIN_HEAP_INDEX`: heap indices without the non-uniform mark are used as the
+    /// program gives them, as on every other host, not read as the first lane's
+    /// (`lower::heap_first_lane`, `WaveReadLaneFirst`). D3D gives that read's result in a helper
+    /// lane no defined value, and none at all where only helper lanes run (a branch on the
+    /// interpolants that only lanes outside the primitive take): there the view a helper lane
+    /// reads, and with it what its quad's derivatives take from it, is not the program's.
+    PlainHeapIndex,
+    /// `CLANCY_AMD_CLAMP_HDR`: `CLANCY_CLAMP_HDR`'s scrub (NaN to 0, ±60,000 at the pixel
+    /// program's colour exports, as on NVIDIA hosts) for the named programs alone.
+    ClampHdr,
+    /// `CLANCY_AMD_KILLS_GO_ON`: every lane of the pixel program goes on past its kills
+    /// (`lower::with_kills_going_on`): no lane asks its quad whether a lane of it is live
+    /// (`isHelperLane` and quad reads) and none leaves at a kill; the killed ones run on to the
+    /// export, which discards them.
+    KillsGoOn,
+}
+
+impl AmdFix {
+    pub(crate) const ALL: [AmdFix; 3] = [AmdFix::PlainHeapIndex, AmdFix::ClampHdr, AmdFix::KillsGoOn];
+
+    /// The switch that names the programs.
+    pub(crate) fn switch(self) -> &'static str {
+        match self {
+            AmdFix::PlainHeapIndex => "CLANCY_AMD_PLAIN_HEAP_INDEX",
+            AmdFix::ClampHdr => "CLANCY_AMD_CLAMP_HDR",
+            AmdFix::KillsGoOn => "CLANCY_AMD_KILLS_GO_ON",
+        }
+    }
+
+    /// The fix's bit in [`amd_fixes_of`].
+    pub(crate) fn bit(self) -> u64 {
+        match self {
+            AmdFix::PlainHeapIndex => 1,
+            AmdFix::ClampHdr => 2,
+            AmdFix::KillsGoOn => 4,
+        }
+    }
+
+    /// The programs the switch names, in order (read once).
+    fn programs(self) -> &'static [u64] {
+        static READ: [std::sync::OnceLock<Vec<u64>>; 3] =
+            [std::sync::OnceLock::new(), std::sync::OnceLock::new(), std::sync::OnceLock::new()];
+        let at = AmdFix::ALL.iter().position(|&f| f == self).expect("listed");
+        READ[at].get_or_init(|| parse_programs(std::env::var(self.switch()).ok().as_deref()))
+    }
+}
+
+/// The program hashes of a switch's value, in order and each once; what is not a hash of 16 hex
+/// digits (`0x` allowed) is passed over.
+fn parse_programs(value: Option<&str>) -> Vec<u64> {
+    let mut out: Vec<u64> = value
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter_map(|t| {
+            let digits = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
+            (digits.len() == 16).then(|| u64::from_str_radix(digits, 16).ok()).flatten()
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: the [`amd_fixes_of`] bits every program gets, whatever the
+    /// host and the switches say.
+    static TEST_AMD_FIXES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Makes [`amd_fixes_of`] give `bits` for every program on this thread (None: by the host and
+/// the switches again); returns what held before.
+#[cfg(test)]
+pub(crate) fn set_test_amd_fixes(bits: Option<u64>) -> Option<u64> {
+    TEST_AMD_FIXES.replace(bits)
+}
+
+/// The [`AmdFix`]es the switches ask for the program `h` on this host, as bits: none on a host
+/// that is not AMD's, and none for a program no switch names.
+fn amd_fixes_of(h: u64) -> u64 {
+    #[cfg(test)]
+    if let Some(bits) = TEST_AMD_FIXES.get() {
+        return bits;
+    }
+    if h == 0 || !super::lower::host_is_amd() {
+        return 0;
+    }
+    AmdFix::ALL
+        .iter()
+        .filter(|f| f.programs().binary_search(&h).is_ok())
+        .fold(0, |bits, f| bits | f.bit())
+}
+
+/// Whether `fix` is asked for the program `h` on this host.
+pub(crate) fn amd_fix_of(fix: AmdFix, h: u64) -> bool {
+    amd_fixes_of(h) & fix.bit() != 0
+}
+
+/// Whether `fix` is asked for the program being emitted on this thread ([`current_hash`]).
+pub(crate) fn amd_fix(fix: AmdFix) -> bool {
+    amd_fix_of(fix, current_hash())
+}
+
 /// The rule for the program in `c`, if it has one.
 pub(super) fn rule(c: &Container) -> Option<Rule> {
     rule_of(hash(c))
 }
 
 fn rule_of(h: u64) -> Option<Rule> {
-    WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
+    WHOLE
+        .iter()
+        .find(|e| e.0 == h)
+        .or_else(|| WHOLE_NVIDIA.iter().find(|e| e.0 == h).filter(|_| super::nvidia_forms()))
+        .map(|e| e.1)
 }
 
 /// [`rules_for`] of a program no table names.
@@ -611,7 +859,22 @@ fn rules_for_with(container: &[u8], scoped_sources: bool) -> [u8; 32] {
     let program = super::translated_program(&c).ok();
     let r = rules(&c);
     let may_retry_wave32 = super::lower::host_runs_wave64() && !super::host_uses_wave32();
-    host_rules_digest_with(h, program.as_ref(), r, may_retry_wave32, scoped_sources)
+    let digest = host_rules_digest_with(h, program.as_ref(), r, may_retry_wave32, scoped_sources);
+    postfx_digest(digest, super::postfx::strips_for(container, super::postfx::asked()))
+}
+
+/// `digest` with the screen effects left out of the program (`super::postfx`): unchanged when
+/// none is, so every other program keeps its key whatever the switches; else a digest of its
+/// own for each set of them.
+fn postfx_digest(digest: [u8; 32], strips: super::Strips) -> [u8; 32] {
+    if !strips.any() {
+        return digest;
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update(&digest);
+    hash.update(b"postfx strips");
+    hash.update(&[u8::from(strips.vignette), u8::from(strips.gradient), u8::from(strips.dof), u8::from(strips.heat_haze)]);
+    *hash.finalize().as_bytes()
 }
 
 /// [`host_rules_digest_with`] with the scoped sources' text, as [`rules_for`] takes it.
@@ -749,6 +1012,12 @@ fn rules_digest_with_scoped(
         f.bool(*every_host);
         any = true;
     }
+    // [`LDS_BYTES`], by the same code
+    if let Some(bytes) = program.and_then(|p| lds_rule(p.code.len(), code_key(&p.code))) {
+        push_tag!(18);
+        f.u32(bytes);
+        any = true;
+    }
     // [`TABLE`], by the code's key
     if r != Rules::default() {
         let Rules { swizzle_exec, unread } = r;
@@ -779,7 +1048,7 @@ fn rules_digest_with_scoped(
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, rounded_points, uint_buffer, uint_srv,
+            bounded_scalar_reads, rounded_points, shared_texture_sizes, uint_buffer, uint_srv,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -811,6 +1080,9 @@ fn rules_digest_with_scoped(
             f.u64(11);
             f.u64(u64::from(user_data));
             f.u32(dword);
+        }
+        if shared_texture_sizes {
+            f.u64(12);
         }
         any = true;
     }
@@ -868,6 +1140,13 @@ fn rules_digest_with_scoped(
     if features.backward_branch || has_site {
         push_tag!(17);
         f.bytes(scoped_counted);
+        any = true;
+    }
+    // the forms a switch asks for this one program on an AMD host ([`AmdFix`])
+    let fixes = amd_fixes_of(h);
+    if fixes != 0 {
+        push_tag!(18);
+        f.u64(fixes);
         any = true;
     }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
@@ -945,9 +1224,20 @@ mod tests {
         assert!(!lowering_of(0).rounded_points);
     }
 
+    /// The four head resolves keep the texture's handle for their size queries, and only they.
+    #[test]
+    fn shared_texture_sizes_are_the_head_resolves() {
+        assert_eq!(SHARED_TEXTURE_SIZES.len(), 4);
+        for &h in SHARED_TEXTURE_SIZES {
+            assert!(lowering_of(h).shared_texture_sizes, "{h:016x}");
+        }
+        assert!(!lowering_of(0x3f1c_61d9_54b4_6f31).shared_texture_sizes);
+        assert!(!lowering_of(0).shared_texture_sizes);
+    }
+
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 14] = [
+        let tables: [(&str, Vec<u64>); 15] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -962,6 +1252,7 @@ mod tests {
             ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
             ("ROUNDED_POINT_SAMPLES", ROUNDED_POINT_SAMPLES.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
+            ("SHARED_TEXTURE_SIZES", SHARED_TEXTURE_SIZES.to_vec()),
         ];
         for (name, table) in tables {
             let mut seen = std::collections::HashSet::new();
@@ -985,6 +1276,69 @@ mod tests {
         assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
     }
 
+    /// `CLANCY_SHADOW_CLASSIFY_UINT`: `all` (or unset, or another word) gives the shadow
+    /// programs their unsigned forms on every host, `amd` on AMD hosts only; no other program
+    /// changes either way, and each listed program's digest follows its forms.
+    #[test]
+    fn the_shadow_programs_unsigned_forms_follow_the_switch() {
+        assert_eq!(shadow_uint_asked(None), ShadowUint::All);
+        assert_eq!(shadow_uint_asked(Some("all")), ShadowUint::All);
+        assert_eq!(shadow_uint_asked(Some("nvidia")), ShadowUint::All);
+        assert_eq!(shadow_uint_asked(Some(" AMD ")), ShadowUint::Amd);
+        for amd in [false, true] {
+            assert!(shadow_uint_for(ShadowUint::All, amd));
+        }
+        assert!(shadow_uint_for(ShadowUint::Amd, true));
+        assert!(!shadow_uint_for(ShadowUint::Amd, false));
+        for &h in UINT_TILE_LISTS.iter().chain(UINT_CASCADES) {
+            let on = lowering_with(h, true);
+            let off = lowering_with(h, false);
+            assert_eq!(on.uint_buffer, Some((4, 480)), "{h:016x}");
+            assert_eq!(on.uint_srv, UINT_CASCADES.contains(&h).then_some((4, 40)), "{h:016x}");
+            assert_eq!((off.uint_buffer, off.uint_srv), (None, None), "{h:016x}");
+            assert_eq!(Lowering { uint_buffer: None, uint_srv: None, ..on }, off, "{h:016x}: nothing else");
+            let digest = |uint: bool| {
+                let was = TEST_SHADOW_UINT.replace(Some(uint));
+                let d = rules_digest(h, None, Rules::default(), false, None);
+                TEST_SHADOW_UINT.set(was);
+                d
+            };
+            assert_ne!(digest(true), digest(false), "{h:016x}");
+        }
+        // A program in neither list: the same either way.
+        for h in [0, 0x71883e40620a567a] {
+            assert_eq!(lowering_with(h, true), lowering_with(h, false));
+        }
+    }
+
+    /// The screen effects left out key a program apart only when one changes it, and each set
+    /// of them apart from every other.
+    #[test]
+    fn postfx_strips_key_only_the_programs_they_change() {
+        use super::super::Strips;
+        let none = Strips::default();
+        assert_eq!(postfx_digest([7; 32], none), [7; 32]);
+        assert_eq!(postfx_digest(NO_RULES, none), NO_RULES);
+        let sets = [
+            Strips { vignette: true, ..none },
+            Strips { gradient: true, ..none },
+            Strips { dof: true, ..none },
+            Strips { heat_haze: true, ..none },
+            Strips { vignette: true, gradient: true, dof: true, heat_haze: true },
+        ];
+        let keys: Vec<[u8; 32]> = sets.iter().map(|&s| postfx_digest([7; 32], s)).collect();
+        for (i, a) in keys.iter().enumerate() {
+            assert_ne!(*a, [7; 32]);
+            for b in &keys[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        assert_ne!(postfx_digest([8; 32], sets[0]), keys[0]);
+        // Asked or not, what is not a container changes nothing.
+        let all = sets[4];
+        assert_eq!(super::super::with_postfx_strips(all, || rules_for(b"Composite CoC")), NO_RULES);
+    }
+
     #[test]
     fn scoped_and_core_sources_are_disjoint_and_unparsed_rules_stay_empty() {
         let core = crate::sources();
@@ -992,7 +1346,7 @@ mod tests {
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
         assert_eq!(scoped.len(), 8);
-        assert_eq!(aux.len(), 6);
+        assert_eq!(aux.len(), 7);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");
@@ -1295,6 +1649,7 @@ mod tests {
             .chain(ORDERED_VIEWS.iter().copied())
             .chain(EXCHANGED_ADDS.iter().copied())
             .chain(ROUNDED_POINT_SAMPLES.iter().copied())
+            .chain(SHARED_TEXTURE_SIZES.iter().copied())
             .chain(STRIPPED_GONE.iter().copied())
             .chain([0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272])
             .chain(super::super::sites::table_hashes())
@@ -1323,5 +1678,63 @@ mod tests {
             }
         }
         rows.clear();
+    }
+
+    /// A switch of [`AmdFix`] names programs by 16 hex digits, `0x` allowed, in any order and
+    /// case; anything else in it is passed over, and unset or empty it names none.
+    #[test]
+    fn amd_fix_switches_read_program_hashes() {
+        assert!(parse_programs(None).is_empty());
+        assert!(parse_programs(Some("")).is_empty());
+        assert!(parse_programs(Some("all")).is_empty());
+        assert!(parse_programs(Some("3f1c61d9")).is_empty());
+        assert_eq!(
+            parse_programs(Some(" 3F1C61D954B46F31 , 0x0000000000000001,junk,3f1c61d954b46f31")),
+            vec![1, 0x3f1c_61d9_54b4_6f31]
+        );
+    }
+
+    /// The fixes a switch asks for a program reach that program's digest (tag 18), each its
+    /// own, and no other program's: with none asked, every digest is as before.
+    #[test]
+    fn amd_fixes_key_the_program_they_are_asked_for() {
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0003;
+        let before = set_test_amd_fixes(Some(0));
+        let mut tags = Vec::new();
+        // (no program: every scoped source counts, so the digest is not NO_RULES)
+        let plain = rules_digest(UNLISTED, None, Rules::default(), false, Some(&mut tags));
+        assert!(!tags.contains(&18));
+        let mut seen = vec![plain];
+        for fix in AmdFix::ALL {
+            set_test_amd_fixes(Some(fix.bit()));
+            assert!(amd_fix_of(fix, UNLISTED));
+            assert!(AmdFix::ALL.iter().filter(|&&o| o != fix).all(|&o| !amd_fix_of(o, UNLISTED)));
+            tags.clear();
+            let d = rules_digest(UNLISTED, None, Rules::default(), false, Some(&mut tags));
+            assert!(tags.contains(&18), "{fix:?}");
+            assert!(!seen.contains(&d), "{fix:?} must key apart from the others");
+            seen.push(d);
+        }
+        set_test_amd_fixes(before);
+        // Without the test's bits: no host is AMD here and no switch is set in tests.
+        let none = set_test_amd_fixes(None);
+        assert!(AmdFix::ALL.iter().all(|&f| !amd_fix_of(f, UNLISTED)));
+        assert_eq!(rules_digest(UNLISTED, None, Rules::default(), false, None), plain);
+        set_test_amd_fixes(none);
+    }
+
+    /// Every switch of [`AmdFix`] is its own, and none is among the host's settings
+    /// ([`crate::SWITCHES`], [`crate::LATER_SWITCHES`]): naming a program must not change
+    /// every other program's key.
+    #[test]
+    fn amd_fix_switches_are_not_host_settings() {
+        let names: Vec<&str> = AmdFix::ALL.iter().map(|f| f.switch()).collect();
+        for (i, n) in names.iter().enumerate() {
+            assert!(n.starts_with("CLANCY_AMD_"), "{n}");
+            assert!(!names[i + 1..].contains(n), "{n} twice");
+            assert!(!crate::SWITCHES.contains(n) && !crate::LATER_SWITCHES.contains(n), "{n}");
+        }
+        let bits: Vec<u64> = AmdFix::ALL.iter().map(|f| f.bit()).collect();
+        assert_eq!(bits.iter().fold(0, |a, b| a | b).count_ones() as usize, bits.len());
     }
 }

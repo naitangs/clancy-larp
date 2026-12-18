@@ -932,7 +932,6 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// The replacements an AMD card leaves to the translation when `CLANCY_AMD_REPLACE_EXCLUDE` does not
 /// say: `a1bf269d5b19f025` (CS_SortRayTiles, the scattering chain's radix sort), whose replacement
 /// costs more on AMD cards than the translation, which runs there in the console's waves of 64.
-/// After the Kelvaroq contributors' 0.3.1-test.46.
 const AMD_EXCLUDED: &[&str] = &["a1bf269d5b19f025"];
 
 /// Whether the replacement of program `hash` of `stage` is left out on this card (`amd`):

@@ -50,6 +50,7 @@ fn host_gpu_failed(what: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     super::gameinput::shutdown();
     clancy_loader::log_crash(&failure_line(what, NV_HEAP_DEFAULT.load(std::sync::atomic::Ordering::Relaxed)));
+    clancy_core::logging::close();
     const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
     // SAFETY: ends our own process.
     unsafe { TerminateProcess(GetCurrentProcess(), DXGI_ERROR_DEVICE_REMOVED) };

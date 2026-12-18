@@ -97,6 +97,25 @@ code came from:
   in the loader's copy of the image (apps/clancy/src/gi_ultra.rs).
   And ByBogdy's texture distance of 1.5 on AMD cards of 11 GB and more
   (crates/clancy-hle/src/settings.rs, CLANCY_AMD_TEXTURE_DISTANCE).
+- VIctory Bogdy V2.5.0 engine (https://git.gtahub.st/ByBogdy/victory-bogdy,
+  commit c3721ec, by ByBogdy and its contributors), GPL-3.0-or-later, in
+  1.9.6: the full-resolution reflections' temporal resolve cache, zeldapkmn's
+  upstream #5225 as MarkPorohnja backported it (BOGDY #902): code rules and
+  group memory of 71883e40620a567a and 34992f2b65a789a5
+  (crates/clancy-shader/src/emit/by_hash/code.rs, lds_bytes.rs,
+  CLANCY_GI_REFLECT_FIX); the threading of a test made again behind a join
+  on AMD hosts, after hodenbaer's #1489, LeagueRaINi's #1026 and #1162, also
+  seen in VGLALALA's vodka-rdna 1d86ea3 (emit/bitcode/opt.rs `thread`,
+  CLANCY_AMD_REPEAT_FIX); the shadow classifiers' unsigned forms on AMD only
+  (CLANCY_SHADOW_CLASSIFY_UINT=amd); automatic HDR10 where Windows has the
+  display in HDR (CLANCY_AUTO_HDR, crates/clancy-gpu/src/hdr.rs); and the
+  screen effects left out by shader patch (crates/clancy-shader/src/emit/
+  postfx.rs, CLANCY_NO_VIGNETTE / NO_DOF / NO_EDGE_DARKEN / NO_HEAT_HAZE),
+  which it took from Darner by TrustNo1 (GPL-3.0, v2026.12.04.01), after VIda,
+  a VIctory-MTrv0-Ultra build for the vignette and ZiZc3's VI-Patch "No Dark
+  Edges" for the gradient. And an idea read there, written anew, no code
+  taken: a small crash dump beside the crash log
+  (crates/clancy-loader/src/crashdump.rs, CLANCY_CRASH_MINIDUMP).
 - PS5 Pro Preset (https://git.gtahub.st/mmc/PS5-Pro-Preset, by mmc),
   GPL-3.0, after Feroz's graphics preset: the game's options of the
   launcher's PS5 Pro profile (apps/clancy-launcher/src/system.rs, PS5_PRO),
@@ -280,6 +299,95 @@ code came from:
   finn, after VODKA #939 and larp #5603, GPL-3.0-or-later, in 1.9.4: the
   shadow tile mark of shaders/replace 191ecaed66eea3b1 made atomic
   (InterlockedOr), so no mark is lost.
+- vodka-rdna (https://github.com/VGLALALA/vodka-rdna), commit 5db08082f by
+  Sting Zhang (#213), GPL-3.0-or-later, in 1.9.6: a texture worker's read
+  that panics leaves its texture with no copy instead of marked as read for
+  ever, and a drain waits for a worker's read in one-second beats and says a
+  wait past 2 s (crates/clancy-gpu/src/texevents.rs).
+- ravana (https://github.com/iamsandakelum/ravana), by Sandakelum
+  Senevirathna, GPL-3.0-or-later, in 1.9.6: from commit 9c7fadae1, the crash
+  report names three more of the title's own assertions, a per-frame
+  graphics pool out of room (+0x31f50, +0x3202c) and a full pool of the
+  worker threads' objects (+0x5248f91), with their registers
+  (crates/clancy-loader/src/hooks.rs and docs/troubleshooting-and-crashes.md);
+  the wording is Clancy's. And the idea of commit 5d9051a4e: a commit of the
+  title's memory that Windows refuses for its commit limit is asked again, up
+  to 12 times within 10 s, 20 ms apart doubling to 500 ms
+  (crates/clancy-hle/src/modules/xmem.rs, CLANCY_COMMIT_RETRY); without its
+  giving back of memory before each ask; written anew, no code taken.
+- funk-larp (https://github.com/funkyraptorzz/funk-larp), by finn,
+  GPL-3.0-or-later, in 1.9.6: from commit 3486308ac, AMD's frame generation
+  is given a ten-bit picture as PQ with a range of 0 to 10,000 nits while
+  the swap chain presents in HDR10, not as sRGB
+  (crates/clancy-gpu/src/fsrfg.rs), following its source closely; and from
+  commit 3589d1c, after larp #1723 and VODKA 6afd6b4, on AMD cards a
+  texture's size query takes a handle of its own, not uniform, as a
+  buffer's already did (crates/clancy-shader/src/emit/lower.rs,
+  size_view_handle).
+- GimzzyLarp (https://git.gtahub.st/gimzzy/GimzzyLarp), GPL-3.0-or-later, in
+  1.9.6, each following its source closely but the last: from commit b64ac7a
+  by GIMZZY, after Legend v0.3.0, a sampler of the title's that is
+  anisotropic point on both axes at 1x is a point filter with its own mip
+  filter, not an anisotropic one (crates/clancy-gpu/src/sampler.rs); from
+  commit efeb417 by obeyarevival (its author line reads "local"), a buffer
+  object of the uploaded class leaves it when a view shaders may write is
+  made of it or a root view a shader writes is bound at it
+  (crates/clancy-gpu/src/bufobj.rs, CLANCY_BUFOBJ_WRITE_EARLY); from commit
+  331359d by scratch, after LMB 0.5.0, a pipeline's console programs are
+  decoded once for the three write checks, not three times
+  (crates/clancy-gpu/src/pipeline.rs), and each mips thread keeps its last
+  32 texture footprints (crates/clancy-gpu/src/mips.rs); and from commit
+  63dc7d6 by scratch, after VCRR 5717eb6 (sh4rron/vcrr), the heaps of the
+  alias pool's layouts let go of are evicted
+  (crates/clancy-gpu/src/poolheap.rs, CLANCY_ALIAS_EVICT); adapted to the
+  spare heaps and their waits, and evicted only once nothing can read them.
+- larp (https://git.larpcity.xyz/larpcity/larp), GPL-3.0-or-later, in 1.9.6:
+  from commit b824b0d2 by Logan1h (#171), a gather at a named level
+  (image_gather4_l) reads the sampler's border colour past the edge on an
+  axis of border addressing, and keeps its level within the sampler's and
+  the view's (crates/clancy-shader/src/emit/lower.rs). And the ideas of four
+  commits by ExzoTikStyle, written anew, no code taken: 93e415ba (#6858), a
+  buffer view the runtime refuses by byte offset makes its slot a null view
+  instead of leaving what it showed before; the heap view of the fed
+  constants is then not given, and a refused view of a stage's table lists
+  drops the draw (crates/clancy-gpu/src/byteviews.rs, descriptor/host.rs,
+  draw.rs); 82638cdb (#6889), a copy into a texture's readback buffer holds
+  the host texture it reads until its submission has run, and a released
+  texture's waiting first copy goes before its host copy is retired
+  (crates/clancy-gpu/src/copyback.rs and resource.rs); 2fb9b927 (#6856), a
+  structure's geometry with neither packed indices nor an index buffer
+  counts no index, and nothing is read at address 8
+  (apps/clancy/src/pieces.rs); 78bfffd1 (#6855), a streamed piece's copy
+  given up wakes the makings waiting for upload room, which slept out a
+  whole second, and a submission takes off only the bytes of the copies it
+  takes, not those still being read (crates/clancy-gpu/src/pieces.rs).
+- mothercore (https://github.com/motherforge/mothercore), commit 4e6f5f3 by
+  rick (ERROR890), and VIne-xmem (https://git.gtahub.st/Matimmio/VIne-xmem),
+  commits 349e79f and c85a199 by Tim-van-Oudheusden, GPL-3.0-or-later, in
+  1.9.6: a list's constants on the card and its indirect arguments go back to
+  bounded spares when it is cleared, for the next list that asks
+  (crates/clancy-gpu/src/host.rs, after mothercore closely); each
+  DirectStorage worker keeps its source and inflate buffers, up to 16 MiB,
+  from one request to the next (crates/clancy-hle/src/modules/dstorage.rs,
+  after VIne-xmem's idea, written anew).
+- VODKA (https://github.com/skuza-oss/vodka, by skuza and its contributors),
+  commit 7e28100 by VGLALALA and merge 0673050 (#1158), after iceboerg00's
+  larp-amd 5414ec2, GPL-3.0-or-later, in 1.9.6: on AMD cards a branch on the
+  negation of a condition branches on the condition, its two ways exchanged
+  (crates/clancy-shader/src/emit/bitcode/opt.rs, CLANCY_AMD_PLAIN_BRANCHES);
+  and, also in 1.9.6, written for this tree after its commits, each behind a
+  switch off by default: the log's lines written by a thread of the log's own
+  (3f1f5ef; crates/clancy-core/src/logging/queue.rs, CLANCY_ASYNC_LOG); BCPack
+  decoded by the fast-bcpack crate, as its 0.7.3 does (CLANCY_FAST_BCPACK,
+  the crate named below); the owned host copies' ranges placed again once
+  freed and cleared on the card (f6426ea and 41441a0;
+  crates/clancy-gpu/src/ownedslab.rs, CLANCY_SLAB_REUSE); smaller card heaps
+  of placed buffers and reserved buffers' tiles on cards under 10 GB, and
+  an empty card heap let go sooner past the budget (7132b81, after larp's
+  pull request #3521 and vodka-rdna's 9cd83d0; crates/clancy-gpu/src/heaps.rs,
+  CLANCY_SMALL_HEAPS); and neighbouring texture barriers of a call joined
+  (60e4ffd, its 0.7.2, which names frizzynero's Whiskey v0.1.1 for it;
+  crates/clancy-gpu/src/barriers.rs, CLANCY_BARRIER_BATCH).
 - M-Jardim (Marco, https://github.com/Jardiim, the NVIDIA side of this
   project): in 1.9.3, the lock-order deadlock between the retired objects and
   the retired lists found and fixed (2ac0241), the card wait's 60 s watchdog
@@ -287,7 +395,174 @@ code came from:
   measured on an RTX 5080 with stalls of 4, 35 and 100 s), the small-processor
   default of CLANCY_TITLE_PRIORITY_CAP (dd4a19d, 31e1334, as in his 7c7c12c),
   and the A/B of 1.9.2 against 1.9.3 on an RTX 5080; in 1.9.4, CLAMP_HDR
-  (his commit, by its author line) and the NVIDIA checks of each change.
+  (his commit, by its author line) and the NVIDIA checks of each change; in
+  1.9.6, the PC latency stats provider and its ping message for NVIDIA
+  Reflex (his commit, by its author line; crates/clancy-gpu/src/pclstats.rs);
+  in 1.9.9, from his NVIDIA performance commit 497585a, for NVIDIA hosts only:
+  the translator's native half, bit and quad operations, the LDS batching,
+  uniform loads, the lowering options, wide raw loads, the divide form and the
+  32-lane forms (crates/clancy-shader/src/emit/lower/f16_native.rs,
+  bit_native.rs, div_f32.rs, lds_batch.rs, emit/mesh_link.rs and their places
+  in lower.rs, mod.rs, shader.rs, pairs.rs, ir.rs and by_hash), and the
+  anisotropy override (crates/clancy-gpu/src/sampler.rs).
+- larp-more-better (https://git.gtahub.st/larp-more-better/larp-more-better,
+  commit af6892c), GPL-3.0-or-later, a branch of larp-frontier
+  (https://git.gtahub.st/cuddlyblanket/larp-frontier, by CuddlyBlanket,
+  GPL-3.0-or-later), both descended from larp; carried here in 1.9.6, each
+  behind its own switch, off by default but the first: the culling's pixel
+  passes waited for (CLANCY_CULL_FIRST), the depth planes' views in the bound
+  view heap (CLANCY_PLANE_MAIN_HEAP), physical pages committed as mapped
+  (CLANCY_XMEM_LAZY_COMMIT), zeros for the alias pool's committed targets
+  (CLANCY_POOL_ZEROS_COMMITTED), the streamed pool raised on large cards with
+  the mip job's clamp (CLANCY_STREAM_POOL_12G), the pool of three fifths and
+  the spill guard (CLANCY_STREAM_AUTO_FIFTHS, CLANCY_SPILL_GUARD), textures
+  paged in the background (CLANCY_ASYNC_RESIDENT), the pipeline blobs' pack
+  (crates/clancy-pipeline/src/packfile.rs, CLANCY_PIPELINE_PACK) and the idle
+  making of released pipelines (CLANCY_PSO_IDLE_HYDRATE); the strand hair's
+  tile shadows at Low ray-traced local shadows (CLANCY_HAIR_TILE_SHADOWS); the
+  recording threads' order of the render phases, longest ready first with two
+  threads in the title's order (CLANCY_SUBRENDER_ORDER), and the priority of
+  the lighting and ray-tracing structures' phases (CLANCY_SUBRENDER_BOOST);
+  the XMA inverse transform with AVX2 chosen at run time, here in double
+  precision without fused multiply-add so it gives the plain transform's
+  bits (CLANCY_XMA_SIMD); the job workers woken at the main thread's task
+  graph joins and descriptor waits (CLANCY_JOIN_WAKE). The further clean-up
+  passes of the shader translator, each behind its own switch and off by
+  default (crates/clancy-shader/src/emit/bitcode/opt/), carried from its code
+  and adapted to this translator: covered barriers
+  (CLANCY_SHADER_BARRIER_DEDUP), raw reads over the dominator tree by memory
+  region (CLANCY_SHADER_DOM_LOADS), memory fences (CLANCY_SHADER_MEM_FENCE),
+  the unsigned value ranges (CLANCY_SHADER_RANGES) and the facts that hold
+  where a value is read (CLANCY_SHADER_GUARDED). Written anew after its
+  passes: loop-invariant code motion (CLANCY_SHADER_LICM), heap handles made
+  once above a branch (CLANCY_SHADER_HOIST) and wave operations on
+  group-uniform values (CLANCY_SHADER_WAVE_UNIFORM). The legacy multiply's
+  zero tests (CLANCY_SHADER_LEGACY_MUL) and the loops whose own counter ends
+  them before the iteration limit (CLANCY_SHADER_BOUNDED_LOOPS) were written
+  here from the idea alone, no code taken: the code of them it carries came
+  from a tree whose licence could not be found.
+- larp-swizz (https://git.gtahub.st/McNapster/larp-swizz), commit 0863ef7 by
+  swizz, GPL-3.0-or-later, in 1.9.6: a loop that holds a whole-wave section
+  takes the compute stage's iteration limit in every stage
+  (crates/clancy-shader/src/emit/lower.rs, wave_loops), so distant burning
+  trees no longer draw long slabs across the screen and the fire map keeps
+  no holes; it follows his fix.
+- Revive (https://github.com/VictoryX-dev/Revive), commit 2c0e142 by
+  VictoryX-dev with Szabolcs05, GPL-3.0-or-later, in 1.9.6: on AMD cards, a
+  pixel or vertex program of 32-lane console waves run in a host wave of 64
+  reads its ballots, its count of lanes below and its lanes read at a
+  computed number in its own half of the wave
+  (crates/clancy-shader/src/emit/lower.rs, console_halves).
+- LinkoArts-build (https://github.com/linkoovosh/LinkoArts-build), by
+  linkoovosh, GPL-3.0, 0.48.14 (commit 2fd4e88), in 1.9.8: a script's fault
+  through a null object in a call the game made ends that call instead of
+  the run (crates/clancy-loader/src/script_vm.rs, CLANCY_SCRIPT_FAULT); in
+  1.9.9, its way of ending such a call, as a function of the script that
+  has returned (the thread's state and the interpreter's exit), where the
+  frames do not let the call be unwound by hand (script_vm.rs ending,
+  returned).
+- LinkoArts-build (https://github.com/linkoovosh/LinkoArts-build), by
+  linkoovosh, GPL-3.0, 0.48.15 (commit 1af84a4), in 1.9.8: the title's
+  entity test leaves by its own "no match" for an entity whose model the
+  title does not know (+0x4aad563) instead of ending the run
+  (crates/clancy-loader/src/entity_test.rs, hooks.rs `entity`,
+  CLANCY_ENTITY_FAULT).
+- LinkoArts-build (https://github.com/linkoovosh/LinkoArts-build), by
+  linkoovosh, GPL-3.0, 0.48.32 and 0.48.32.1 (commits aaa1a95 and 03a5b27),
+  in 1.9.8: the finding that shadow_alpha_tinted_shadows,
+  shadow_long_shadows and shadow_particle_shadows (+0x7b5799) and the
+  upscaler and its mode (+0x577d480) crash the title when changed while it
+  runs; they take effect at the next start
+  (crates/clancy-game/src/settings.rs, SHADOW_TEXTURE_AT_START and
+  UPSCALER_AT_START).
+- VODKA (https://github.com/skuza-oss/vodka), by skuza, GPL-3.0-or-later,
+  v0.7.0 (commit ad61e45), in 1.9.8: 8 MiB of stack reserved for the
+  pipeline workers on Windows (crates/clancy-gpu/src/pipeline/make.rs,
+  default_worker_stack, CLANCY_WORKER_STACK_MB).
+- LumeGX-RDNA1 (https://github.com/gabztoo/LumeGX-RDNA1), by gabztoo,
+  GPL-3.0, commit 5a31cc3, in 1.9.8: before the copies back stop for a
+  texture with no host copy, a removed host device ends the run as a host
+  GPU failure (crates/clancy-gpu/src/copyback/buffers.rs, before_stopping;
+  apps/clancy/src/copyback.rs, stop).
+- larp (https://github.com/larpcity/larp), pull request #4256, GPL-3.0-or-later,
+  as merged in LinkoArts-build (https://github.com/linkoovosh/LinkoArts-build,
+  by linkoovosh, GPL-3.0, commit a26e43ac8), in 1.9.9: empty heaps of placed
+  textures kept under a ceiling by the card's room, the one empty the
+  longest given back first, behind CLANCY_TEXHEAP_KEEP_EMPTY
+  (crates/clancy-gpu/d3d12ma/D3D12MemAlloc.cpp marked "clancy:",
+  d3d12ma/shim.cpp, src/texheap.rs, src/cardmem.rs spare_bytes).
+- larp (https://github.com/larpcity/larp), pull request #4573, GPL-3.0-or-later,
+  as merged in LinkoArts-build (https://github.com/linkoovosh/LinkoArts-build,
+  by linkoovosh, GPL-3.0, commit e0f93ebbf, with its default for RTX 50
+  cards), in 1.9.9: render targets of four formats placed at offset 0 of a
+  heap of their own instead of committed, initialised on a queue of their
+  own (crates/clancy-gpu/src/placedrt.rs, resource.rs host_texture,
+  CLANCY_PLACED_RT).
+- larp (https://github.com/larpcity/larp, main, GPL-3.0-or-later), its Arc
+  build options from MaxiMaster3557's cnf-larp-arc-b580, in 1.9.9: the rest
+  pipeline after a mesh pipeline, an allocator a list, the length cut of
+  lists, the command memory kept and the runtime's background work off on
+  Intel cards (crates/clancy-gpu/src/arc.rs, allocators.rs open_with,
+  list.rs maybe_cut, keep_parts and recycle, host.rs leave_mesh, draw.rs
+  rested).
+- VODKA (https://github.com/skuza-oss/vodka, by skuza), GPL-3.0-or-later, in
+  1.9.9: from commit a40d8cf, the NVIDIA driver's shader cache mapped at the
+  end of the loading by a small pipeline of each start's own code, behind
+  CLANCY_DRIVER_CACHE_WARM (crates/clancy-gpu/src/drivercache.rs
+  warm_after_phases, compile_probe; pipeline/make.rs); from commit 468eb24,
+  the root signature flags that deny the stages a pipeline does not run,
+  behind CLANCY_ROOT_FLAGS (crates/clancy-gpu/src/pipeline/host.rs
+  root_flags); from commit 658fe2e, the table of ray tracing's bottom levels
+  let go after a sweep stale, behind CLANCY_RT_TRIM_LIVE
+  (crates/clancy-gpu/src/rt.rs take_stale, let_go_stale_table; host.rs
+  sweep); from commit 0baee1c, the phone photo readers' plain layout given
+  the row and slice pitch of the readback block they read, at their three
+  calls of the title's layout initializer, behind CLANCY_PHOTO_LAYOUT
+  (apps/clancy/src/copyback.rs install_photo_layouts, linear_layout_init,
+  init_photo_layout; crates/clancy-gpu/src/copyback/buffers.rs
+  item_pitch_and_rows, linear_layout_pitches; crates/clancy-game/src/hooks.rs
+  linear_layout_inits).
+- larp (https://git.larpcity.xyz/larpcity/larp, main, GPL-3.0-or-later), in
+  1.9.9: from commit a15a72785 by jonathansigg, a cutscene's bars carried
+  across a native ultrawide output by the interface plane pass; from commit
+  c54d76bb1 by ExzoTikStyle, the interface's premultiplied colour taken
+  straight through gamma and PQ on HDR10 output (crates/clancy-gpu/src/planes.rs
+  texel, interface_u_scale, record_to); from commit e06dad522, the global
+  barrier after each dispatch, direct or indirect, of the distant windows'
+  emissive culling, behind CLANCY_WINDOW_CULL_BARRIER
+  (crates/clancy-gpu/src/barriers.rs Wait::WindowVisibility, after_compute;
+  draw.rs order_compute_output; passes.rs); from commit 441178b18, the check
+  of every dimension of a direct dispatch against D3D12's 65,535 groups, here
+  run in parts where the program's group numbers allow it
+  (crates/clancy-gpu/src/draw.rs dispatch, direct_parts);
+  from commit 3bd1b4b39, a full streamed pool that takes what it asks
+  counted as calm, so the streaming pressure comes back down, behind
+  CLANCY_STREAM_FULL_POOL_CALM (crates/clancy-gpu/src/cardmem.rs Pressure::step,
+  pressure_tick); from commit fe2c716af, the levels of Windows commit
+  pressure (tight under 3 GiB of headroom, critical under 1.5 GiB, left at
+  5 and 2.5 GiB) and what they do: the kept mip textures' ceiling halved or
+  none, the empty texture heaps kept held to their floor, behind
+  CLANCY_COMMIT_PRESSURE (crates/clancy-gpu/src/lowram.rs Commit,
+  kept_mips_under, empty_heaps_under; mips.rs Store::trim; cardmem.rs look);
+  from commit c83349361 by ExzoTikStyle (#239), an upscaler's history
+  restarted at the first dispatch more than a second after its last one,
+  carried from DLSS to DLSS Ray Reconstruction, FSR and DittoSR behind
+  CLANCY_UPSCALER_PAUSE_RESET (crates/clancy-gpu/src/dlss.rs LastRun,
+  History; fsr.rs Gap); from commit aa41b84cf by ExzoTikStyle (#251), DLSS
+  frame generation told 10-bit pictures are HDR while the swap chain
+  presents HDR10 (crates/clancy-gpu/src/dlssfg.rs color_buffers_hdr);
+  from commit 1867825f9, the staging slots a thread that ends never
+  used given back, its set ended with it, and the sweep's registry of
+  threads rid of those that ended, behind CLANCY_STAGED_EXIT_RETURN
+  (crates/clancy-gpu/src/descriptor/stage.rs Mine, live_mines, sweep); from
+  commit 97678cb3c, the DirectStorage workers at normal priority, as a
+  choice of CLANCY_DSTORAGE_PRIORITY (crates/clancy-hle/src/modules/
+  dstorage.rs worker_priority, work).
+- Darner (https://git.gtahub.st/TrustNo1/Darner), commit 3ff5305d by
+  trustno1-coder, GPL-3.0, in 1.9.9: at a frame generation reset the title's
+  own picture shown in place of the generated ones, behind
+  CLANCY_FG_RESET_KEPT (crates/clancy-gpu/src/dlssfg.rs present,
+  kept_at_reset).
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 
@@ -304,6 +579,38 @@ Linked into the clancy binary: libdeflate (https://github.com/ebiggers/libdeflat
 MIT, "Copyright 2016 Eric Biggers, Copyright 2024 Google LLC", built from
 source through the libdeflater crate (Apache-2.0), for the DirectStorage
 workers' zlib inflate (crates/clancy-hle/src/modules/dstorage/inflate.rs).
+
+Also linked into the clancy binary, in 1.9.6, for the BCPack decoder behind
+CLANCY_FAST_BCPACK (crates/clancy-formats/src/bcpack_fast.rs): fast-bcpack
+0.2.0 (https://github.com/SergeAx/fast-bcpack), "Copyright (c) 2026 Sergey
+Aksenov", MIT OR Apache-2.0, used under MIT. It is a fork of bcpack-rs
+(https://github.com/Ahmet-Dedeler/bcpack-rs), "Copyright (c) 2026 Ahmet
+Dedeler", MIT, and carries code from Microsoft's silicon-rans
+(https://github.com/microsoft/silicon-rans), "Copyright (c) Microsoft
+Corporation", MIT; from Xbox2Windows, "Copyright (c) 2026 Xbox2Windows
+contributors", MIT; from gta6x (https://github.com/HolyRoses/gta6-explorer),
+"Copyright (c) 2026 HolyRoses", MIT; and from bcdec
+(https://github.com/iOrange/bcdec), "Copyright (c) 2022 Sergii Kudlai", MIT
+or the Unlicense, used under MIT. Each of those MIT licences reads:
+
+  Permission is hereby granted, free of charge, to any person obtaining a
+  copy of this software and associated documentation files (the
+  "Software"), to deal in the Software without restriction, including
+  without limitation the rights to use, copy, modify, merge, publish,
+  distribute, sublicense, and/or sell copies of the Software, and to permit
+  persons to whom the Software is furnished to do so, subject to the
+  following conditions:
+
+  The above copyright notice and this permission notice shall be included
+  in all copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+  FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+  DEALINGS IN THE SOFTWARE.
 
 Fetched by the launcher on the player's computer, not in Clancy's zip:
 truekeys (https://github.com/FiveNine/truekeys), by FiveNine, GPL-3.0, for the

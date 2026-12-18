@@ -48,6 +48,7 @@ pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
+mod arc;
 pub mod amdgen;
 mod askwhy;
 mod texheap;
@@ -67,6 +68,7 @@ mod lowram;
 mod pagefile;
 mod drivercache;
 mod poolheap;
+mod placedrt;
 mod ownedslab;
 mod copyheaps;
 pub mod heapfeed;
@@ -145,6 +147,7 @@ mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
+mod pclstats;
 pub mod reflex;
 pub mod regions;
 mod residency;
@@ -152,6 +155,7 @@ pub mod resource;
 pub mod root;
 pub mod rootsize;
 mod rt;
+mod realcard;
 mod rt_hw;
 mod rt_omm_bake;
 mod sampler;
@@ -190,7 +194,7 @@ mod writers;
 #[cfg(test)]
 mod list_boundary_bench;
 
-pub use host::{dred_after_crash, 
+pub use host::{
     WindowMessageHandler, alt_enter, ask_borderless, borderless_status, dispatch_presenter_message, erase_background, host_adapter, is_title_window,
     on_alt_enter, on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report, on_wine, presentation_hwnd, set_borderless, set_vsync, window_destroyed,
 };
