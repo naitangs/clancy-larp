@@ -244,6 +244,32 @@ impl App {
         if !ok && sresp.on_hover_text(self.t("missing_tip")).clicked() {
             self.page = 0;
         }
+        // Live playtime counter right of the status indicator.
+        let pt = self.playtime.snapshot(std::time::Instant::now());
+        let pt_text = match pt.session_secs {
+            Some(sess) => fmt(self.t("playtime_live"), &[&crate::playtime::format_session(sess), &crate::playtime::format_total(pt.total_secs)]),
+            None => fmt(self.t("playtime_total"), &[&crate::playtime::format_total(pt.total_secs)]),
+        };
+        let pt_live = pt.session_secs.is_some();
+        let pt_w = ui.fonts_mut(|f| f.layout_no_wrap(pt_text.clone(), small(), c::SUB).size().x) + if pt_live { 12.0 } else { 0.0 };
+        let pt_x = sr.right() + 20.0;
+        if pt_x + pt_w < key.left() - 16.0 {
+            let mut text_x = pt_x;
+            if pt_live {
+                ui.painter().circle_filled(pos2(pt_x + 3.0, rect.center().y), 3.0, c::GOOD);
+                text_x += 12.0;
+            }
+            let pr = paint_text(
+                ui,
+                pos2(text_x, rect.center().y),
+                Align2::LEFT_CENTER,
+                &pt_text,
+                small(),
+                if pt_live { c::TEXT } else { c::SUB },
+            );
+            let presp = ui.interact(pr.expand(4.0), ui.scope_id().with("playtime_footer"), Sense::hover());
+            presp.on_hover_text(self.t("playtime_tip"));
+        }
         // The Enter keycap beside PLAY, where it fits right of the status.
         if key.left() > sr.right() + 24.0 {
             let p = ui.painter();

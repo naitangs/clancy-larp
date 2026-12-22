@@ -21,6 +21,7 @@ mod optiscaler;
 mod options;
 mod paths;
 mod play;
+mod playtime;
 mod services;
 mod settings;
 mod system;

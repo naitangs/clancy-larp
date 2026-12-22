@@ -207,6 +207,8 @@ pub struct App {
     key_note: String,
     /// Cached preview textures for the controller style selector.
     controller_art: crate::controller_art::Cache,
+    /// Live playtime tracker sharing `data\<title_id>\playtime.txt` with the game.
+    playtime: crate::playtime::Tracker,
     /// Last applied profile/preset baseline for filtering modified settings.
     preset_baseline: Option<crate::baseline::PresetBaseline>,
     show_modified: bool,
@@ -289,6 +291,7 @@ impl App {
             key_wait: None,
             key_note: String::new(),
             controller_art: crate::controller_art::Cache::default(),
+            playtime: crate::playtime::Tracker::default(),
             preset_baseline,
             show_modified: false,
             modified_use_preset,
@@ -1614,6 +1617,11 @@ impl App {
         {
             self.running = (Some(std::time::Instant::now()), paths::game_processes_of(&layer.exe));
         }
+        self.playtime.tick(
+            !self.running.1.is_empty(),
+            crate::playtime::path(&self.s, self.root.layer.as_ref()),
+            std::time::Instant::now(),
+        );
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
         if self.task.is_some() || matches!(self.check, Check::Checking(_)) || self.hw_rx.is_some() || self.folder_rx.is_some() || self.tdr.1.is_some() || self.preparing.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));

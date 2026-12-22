@@ -223,6 +223,12 @@ impl App {
             (Some(_), None) => rows.push(("st_cache", Dot::Good, self.t("cache_measuring").to_owned(), String::new(), None)),
             _ => rows.push(("st_cache", Dot::Bad, "-".to_owned(), String::new(), None)),
         }
+        let pt = self.playtime.snapshot(std::time::Instant::now());
+        let pt_val = match pt.session_secs {
+            Some(sess) => fmt(self.t("playtime_live"), &[&crate::playtime::format_session(sess), &crate::playtime::format_total(pt.total_secs)]),
+            None => crate::playtime::format_total(pt.total_secs),
+        };
+        rows.push(("playtime_row", Dot::Good, pt_val, self.t("playtime_tip").to_owned(), None));
         let busy = self.task.is_some();
         let mut get: Option<deps::Set> = None;
         egui::Frame::new().fill(c::CARD).corner_radius(CornerRadius::ZERO).inner_margin(egui::Margin::symmetric(16, 6)).show(ui, |ui| {
