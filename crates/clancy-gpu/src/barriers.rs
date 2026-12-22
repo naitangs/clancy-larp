@@ -113,7 +113,7 @@ const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
 pub(crate) const LAYOUT_COMMON: u32 = 0;
 const LAYOUT_GENERIC_READ: u32 = 1;
-const LAYOUT_RENDER_TARGET: u32 = 2;
+pub(crate) const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
 const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
 const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
@@ -1365,6 +1365,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
+        #[cfg(feature = "diagnostics")]
+        for (texture, &(at, _)) in read.textures.iter().zip(&read.says) {
+            left_elsewhere(list, &read.copies[at], texture);
+        }
         for (i, (texture, &(at, says))) in read.textures.iter().zip(&read.says).enumerate() {
             // (One given zeros ends in the layout the title named.)
             let layout = read.zeroing.iter().find(|z| z.0 == i).map_or(texture.layout[1], |z| z.2.0);
@@ -1749,6 +1753,64 @@ fn layout_holds(layout: u32) -> u32 {
         22 => 0x800,
         23 => 0x400,
         _ => 0,
+    }
+}
+
+/// The subresources of a texture of `shape` a barrier's range `sub` names,
+/// at most `most` of them, in order.
+#[cfg(any(test, feature = "diagnostics"))]
+fn named_subresources(shape: [u32; 3], sub: [u32; 6], most: usize) -> Vec<u32> {
+    let [mips, slices, planes] = shape;
+    let total = mips.saturating_mul(slices).saturating_mul(planes);
+    (0..total).filter(|&s| subresource_in_range(shape, sub, s)).take(most).collect()
+}
+
+/// Diagnostics: the subresources of `copy` a title entry `texture` leaves
+/// from a layout other than the one the layer has them in at that point of
+/// `list` (`HostList::layout_of_now`), each with the layout it has; none
+/// for an entry that leaves UNDEFINED (any layout may be left so).
+#[cfg(feature = "diagnostics")]
+fn left_from_another(list: &HostList, copy: &std::sync::Arc<crate::resource::HostTexture>, texture: &Texture) -> Vec<(u32, u32)> {
+    if texture.layout[0] == LAYOUT_UNDEFINED {
+        return Vec::new();
+    }
+    named_subresources(copy.shape(), texture.sub, 64)
+        .into_iter()
+        .filter_map(|s| list.layout_of_now(copy, s).map(|now| (s, now)))
+        .filter(|&(_, now)| now != texture.layout[0])
+        .collect()
+}
+
+/// Diagnostics: a title entry that leaves a layout its texture is not in
+/// (D3D12 leaves that undefined; on AMD it can leave the compression
+/// metadata wrong, and a later copy or view reads the compressed bytes as
+/// texels): counted, and the first 32 said with the texture.
+#[cfg(feature = "diagnostics")]
+fn left_elsewhere(list: &HostList, copy: &std::sync::Arc<crate::resource::HostTexture>, texture: &Texture) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let wrong = left_from_another(list, copy, texture);
+    let Some(&(sub, now)) = wrong.first() else { return };
+    let n = N.fetch_add(1, Relaxed);
+    if n < 32 {
+        // SAFETY: a live texture.
+        let d = unsafe { copy.texture.GetDesc() };
+        tracing::debug!(
+            "barriers: a title entry leaves layout {} of a texture the layer has in layout {now} (subresource {sub}, \
+             {} of the {} it names): {}x{} f{} flags {:#x} levels {}; to layout {}, range {:?} (the {}th since the \
+             start)",
+            texture.layout[0],
+            wrong.len(),
+            named_subresources(copy.shape(), texture.sub, 64).len(),
+            d.Width,
+            d.Height,
+            d.Format.0,
+            d.Flags.0,
+            d.MipLevels,
+            texture.layout[1],
+            texture.sub,
+            n + 1,
+        );
     }
 }
 
@@ -2311,6 +2373,18 @@ mod tests {
         assert_eq!(zeroing(read, FLAG_DISCARD, RT, 4, 1, RGBA8), None);
         assert_eq!(zeroing(read, FLAG_DISCARD, UAV, T2D, 1, 71), None);
         assert_eq!(zeroing([LAYOUT_UNDEFINED, LAYOUT_UNDEFINED], FLAG_DISCARD, RT, T2D, 1, RGBA8), None);
+    }
+
+    #[test]
+    fn a_range_names_its_subresources_in_order() {
+        // Three levels, two slices, one plane.
+        let shape = [3, 2, 1];
+        assert_eq!(named_subresources(shape, WHOLE, 64), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(named_subresources(shape, WHOLE, 2), [0, 1]);
+        assert_eq!(named_subresources(shape, [4, 0, 0, 0, 0, 0], 64), [4]);
+        assert!(named_subresources(shape, [6, 0, 0, 0, 0, 0], 64).is_empty());
+        // Levels 1 and 2 of slice 1.
+        assert_eq!(named_subresources(shape, [1, 2, 1, 1, 0, 1], 64), [4, 5]);
     }
 
     #[test]

@@ -40,6 +40,18 @@
 //! freed (the cascade shadows' shader instance, for one). Raised on the
 //! render thread at its frame's begin, the request is there at the first test.
 //!
+//! A change between DLSS, FSR and DittoSR that keeps the render size takes
+//! no frame reset ([`in_place`], `CLANCY_UPSCALER_LIVE`): what the title is
+//! answered with changes at the render thread's frame begin, and each
+//! context of the title's makes the new upscaler's side at its next
+//! dispatch ([`Context::follow`]), whose history starts there. The title
+//! keeps its targets, its sizes and its context; nothing of it is made
+//! again. A change to or from the title's own upscaler, or of the render
+//! size, still takes the reset, asked for only while the title is steady
+//! ([`unsteady`]: no reset running, forced or held off, the pass's render
+//! target and effect there, the title in play), and the reset's pass
+//! callback is not run with what it reads null ([`pass_states_may_remake`]).
+//!
 //! NGX is called by function pointer from the driver's core library
 //! (`_nvngx.dll`), not linked: nothing of NVIDIA's is part of this program.
 //! Its parameter maps are a C++ interface, called through its table of
@@ -160,12 +172,359 @@ fn upscaler_of(taken: u64) -> u32 {
 /// is ready, else FSR where it is, else the title's own; one asked that is
 /// not ready leaves the title's own ([`status`] says why).
 fn asked_upscaler() -> u32 {
-    match ASKED_UPSCALER.load(Relaxed) {
+    resolve(ASKED_UPSCALER.load(Relaxed))
+}
+
+/// The upscaler that answers when `which` is asked ([`asked_upscaler`]).
+fn resolve(which: u32) -> u32 {
+    match which {
         DEFAULT => [DLSS, FSR].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
         u if ready(u) => u,
         _ => OWN,
     }
 }
+
+/// What a change of the upscaler while the title runs does
+/// (`CLANCY_UPSCALER_LIVE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Live {
+    /// `0`: every change waits for the next start.
+    Off,
+    /// `upscalers`: a change between DLSS, FSR and DittoSR is made at once
+    /// by the layer ([`in_place`]); the others wait for the next start.
+    Upscalers,
+    /// Unset or on: as [`Live::Upscalers`], and the others (the render
+    /// size, to or from the title's own) are made at once by the title's
+    /// frame reset, asked for only while the title is steady
+    /// ([`unsteady`]), with its pass callback guarded
+    /// ([`pass_states_may_remake`]).
+    All,
+}
+
+/// [`Live`] from the variable's value. `reset`, the test value of before,
+/// is the default now.
+fn parse_live(value: Option<&std::ffi::OsStr>) -> Live {
+    match clancy_core::switch::word_in(
+        "CLANCY_UPSCALER_LIVE",
+        value,
+        &["0", "off", "false", "no", "1", "on", "true", "yes", "upscalers", "reset"],
+    ) {
+        Some(w) if ["0", "off", "false", "no"].iter().any(|off| off.eq_ignore_ascii_case(w)) => Live::Off,
+        Some("upscalers") => Live::Upscalers,
+        _ => Live::All,
+    }
+}
+
+fn live_mode() -> Live {
+    static MODE: OnceLock<Live> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_live(std::env::var_os("CLANCY_UPSCALER_LIVE").as_deref());
+        tracing::info!(
+            ?mode,
+            "upscaler: what a change while the title runs does (CLANCY_UPSCALER_LIVE): All, a change between DLSS, \
+             FSR and DittoSR at once and the others (the mode, to or from off) by the title's frame reset while it \
+             is steady; Upscalers, the others at the next start; Off, all at the next start"
+        );
+        mode
+    })
+}
+
+/// `CLANCY_UPSCALER_LIVE` (on unless `0`): a change between DLSS, FSR and
+/// DittoSR that keeps the render size is made by the layer while the title
+/// runs, without the title's frame reset (module comment). `0` leaves every
+/// change of the upscaler to the next start, as before. Read once.
+pub fn live_change() -> bool {
+    live_mode() != Live::Off
+}
+
+/// Whether the changes that take the title's frame reset (the render size,
+/// to or from the title's own upscaler) are made while it runs: by default
+/// (`CLANCY_UPSCALER_LIVE` unset or on), where the title's state can be
+/// read ([`reset_watched`]) and its pass callback is guarded
+/// ([`pass_states_guarded`]). The request is then raised only while the
+/// title is steady ([`render_frame_begins`]).
+pub fn reset_live() -> bool {
+    live_mode() == Live::All && WATCH.get().is_some() && PASS_GUARDED.load(Relaxed) && live()
+}
+
+/// Addresses in the title's image of what is said at each frame reset
+/// (`clancy_game::hooks::ResetWatch`): the reset loop's running and forced
+/// bytes and its blockers, and the render target, its made byte and the
+/// effect the reset's pass callback (`+0x577d3c0`) reads first.
+#[derive(Clone, Copy, Debug)]
+pub struct ResetWatch {
+    pub running: usize,
+    pub forced: usize,
+    pub blockers: usize,
+    pub target: usize,
+    pub target_made: usize,
+    pub effect: usize,
+}
+
+static WATCH: OnceLock<ResetWatch> = OnceLock::new();
+
+/// The title's state at its frame reset can be read: said
+/// ([`say_reset_state`]) and checked before the request is raised
+/// ([`unsteady`]).
+pub fn reset_watched(watch: ResetWatch) {
+    let _ = WATCH.set(watch);
+}
+
+/// The thread that last raised the title's reset request
+/// ([`render_frame_begins`]), and the what-is-asked it was raised for, said
+/// once each.
+static RAISED_BY: AtomicU32 = AtomicU32::new(0);
+static RAISED_FOR: AtomicU64 = AtomicU64::new(NOT_TAKEN);
+/// A reset ran since the render thread's last frame begin.
+static AFTER_RESET: AtomicBool = AtomicBool::new(false);
+
+fn thread_id() -> u32 {
+    // SAFETY: no arguments.
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
+}
+
+/// The title's state around its frame reset, as read from [`ResetWatch`]'s
+/// addresses ([`read_state`]), and whether it is in play ([`in_play`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TitleState {
+    running: u8,
+    forced: u8,
+    blockers: u32,
+    target: usize,
+    target_made: u8,
+    effect: usize,
+    /// Whether the title has been in play for a while ([`in_play`]); `None`
+    /// where its in-game tick is not hooked, which then tells nothing.
+    in_play: Option<bool>,
+}
+
+/// The title's state, read now; `None` without the addresses.
+fn read_state() -> Option<TitleState> {
+    let w = WATCH.get()?;
+    // SAFETY: bytes, a u32 and two pointer-sized words of the title's
+    // mapped image (its data), aligned; read only, never followed.
+    let s = unsafe {
+        TitleState {
+            running: (w.running as *const u8).read_volatile(),
+            forced: (w.forced as *const u8).read_volatile(),
+            blockers: (w.blockers as *const u32).read_volatile(),
+            target: (w.target as *const usize).read_volatile(),
+            target_made: (w.target_made as *const u8).read_volatile(),
+            effect: (w.effect as *const usize).read_volatile(),
+            in_play: None,
+        }
+    };
+    let play = TICK_HOOKED
+        .load(Relaxed)
+        .then(|| in_play(now_ms(), LAST_TICK_MS.load(Relaxed), PLAY_SINCE_MS.load(Relaxed)));
+    Some(TitleState { in_play: play, ..s })
+}
+
+/// Says the title's state around its frame reset ([`ResetWatch`]), the
+/// first 600 times: which thread, whether the reset loop runs and how
+/// (forced, its blockers), and the render target and effect the reset's
+/// pass callback reads first, which a crash there found invalid.
+fn say_reset_state(when: &str) {
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if WATCH.get().is_none() || SAID.fetch_add(1, Relaxed) >= 600 {
+        return;
+    }
+    let Some(s) = read_state() else { return };
+    tracing::info!(
+        when,
+        thread = thread_id(),
+        raised_by = RAISED_BY.load(Relaxed),
+        running = s.running,
+        forced = s.forced,
+        blockers = s.blockers,
+        target = format_args!("{:#x}", s.target),
+        target_made = s.target_made,
+        effect = format_args!("{:#x}", s.effect),
+        in_play = ?s.in_play,
+        "upscaler: the title's frame reset state (its pass callback +0x577d3c0 reads the target, then the effect)"
+    );
+}
+
+/// Why the title is not steady enough to be asked for its frame reset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+enum Unsteady {
+    /// The reset loop runs now (its running byte).
+    Running = 1,
+    /// The title forced a reset, which runs its callbacks without the
+    /// loop's lock (its forced byte).
+    Forced,
+    /// Something of the title's holds its resets off (the loop's blockers).
+    Blocked,
+    /// The pass's render target was never made (its made byte), or is not
+    /// there now: the reset's 18th callback would not make it again.
+    NoTarget,
+    /// The pass's effect is not there.
+    NoEffect,
+    /// The title's in-game tick has not run for [`PLAY_GAP_MS`], or not for
+    /// [`PLAY_SETTLE_MS`] since such a gap: a loading screen, a menu of the
+    /// title's or its start.
+    NotInPlay,
+}
+
+impl Unsteady {
+    fn says(self) -> &'static str {
+        match self {
+            Unsteady::Running => "the title's reset loop is running",
+            Unsteady::Forced => "the title forced a reset of its own (run without its lock)",
+            Unsteady::Blocked => "the title holds its resets off (blockers)",
+            Unsteady::NoTarget => "the pass's render target is not made",
+            Unsteady::NoEffect => "the pass's effect is not there",
+            Unsteady::NotInPlay => "the title is not in play (a loading screen or a menu of its own)",
+        }
+    }
+}
+
+/// Why the title in state `s` is not steady enough for the layer to raise
+/// its frame reset request; `None` when it is. The pass callback the reset
+/// runs (`+0x577d3c0`) reads the render target and the effect, which a
+/// reset in the wrong moment found invalid: the request is raised only with
+/// no reset running or forced, none held off, the target made once (the
+/// reset's 18th callback makes it again only then) and there, the effect
+/// there, and the title in play.
+fn unsteady(s: &TitleState) -> Option<Unsteady> {
+    if s.running != 0 {
+        Some(Unsteady::Running)
+    } else if s.forced != 0 {
+        Some(Unsteady::Forced)
+    } else if s.blockers != 0 {
+        Some(Unsteady::Blocked)
+    } else if s.target_made != 1 || s.target == 0 {
+        Some(Unsteady::NoTarget)
+    } else if s.effect == 0 {
+        Some(Unsteady::NoEffect)
+    } else if s.in_play == Some(false) {
+        Some(Unsteady::NotInPlay)
+    } else {
+        None
+    }
+}
+
+/// The title's in-game tick is hooked ([`title_ticks`] is called from it).
+static TICK_HOOKED: AtomicBool = AtomicBool::new(false);
+/// [`now_ms`] at the last in-game tick, and at the first of the ticks since
+/// the last gap of more than [`PLAY_GAP_MS`]; 0 for none yet.
+static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
+static PLAY_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+/// The longest time between two in-game ticks that is still play: the
+/// loading screen does not tick, nor do the title's start and menus.
+const PLAY_GAP_MS: u64 = 250;
+/// How long the title has ticked without such a gap before it is asked for
+/// its frame reset: past the loading screen's end, the first frames that
+/// make their objects.
+const PLAY_SETTLE_MS: u64 = 2000;
+
+/// Milliseconds since the first call, at least 1.
+fn now_ms() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// The title's in-game tick is hooked ([`title_ticks`]).
+pub fn tick_hooked() {
+    TICK_HOOKED.store(true, Relaxed);
+}
+
+/// The title's in-game tick runs (one frame of the game in play, on its
+/// update thread; the loading screen does not come through it).
+pub fn title_ticks() {
+    let now = now_ms();
+    let last = LAST_TICK_MS.swap(now, Relaxed);
+    if last == 0 || now.saturating_sub(last) > PLAY_GAP_MS {
+        PLAY_SINCE_MS.store(now, Relaxed);
+    }
+}
+
+/// Whether the title is in play at `now`: its last in-game tick at `last`
+/// no more than [`PLAY_GAP_MS`] ago, and ticking without such a gap since
+/// `since`, [`PLAY_SETTLE_MS`] or more ago.
+fn in_play(now: u64, last: u64, since: u64) -> bool {
+    last != 0 && since != 0 && now.saturating_sub(last) <= PLAY_GAP_MS && now.saturating_sub(since) >= PLAY_SETTLE_MS
+}
+
+/// The pass callback of the title's frame reset (`+0x577d3c0`) is guarded
+/// ([`pass_states_may_remake`] is called at its entry).
+static PASS_GUARDED: AtomicBool = AtomicBool::new(false);
+/// Times the pass callback was not run.
+static PASS_SKIPPED: AtomicU32 = AtomicU32::new(0);
+
+/// The pass callback of the title's frame reset is guarded
+/// ([`pass_states_may_remake`]).
+pub fn pass_states_guarded() {
+    PASS_GUARDED.store(true, Relaxed);
+}
+
+/// At the entry of the title's pass callback (`+0x577d3c0`, the 40th of its
+/// frame reset, also called once at its renderer's init): whether it may
+/// run. It makes the pass's four states (`[+0x87598e0]` to `[+0x87598f8]`)
+/// and one object (`[+0x8616008]`) from the format and the MSAA of the
+/// render target (`[+0x7b97610]`) and from the effect (`[+0x8615fe8]`),
+/// reading through both. With either null it would read through null and
+/// the title crash: it is not run at all (nothing of it half done), said in
+/// the log, and those stay what the last run made, for the same format and
+/// MSAA (the render size is not part of them).
+pub fn pass_states_may_remake() -> bool {
+    let Some(s) = read_state() else { return true };
+    if s.target != 0 && s.effect != 0 {
+        return true;
+    }
+    let skipped = PASS_SKIPPED.fetch_add(1, Relaxed) + 1;
+    if skipped <= 100 {
+        tracing::warn!(
+            skipped,
+            thread = thread_id(),
+            running = s.running,
+            forced = s.forced,
+            blockers = s.blockers,
+            target = format_args!("{:#x}", s.target),
+            target_made = s.target_made,
+            effect = format_args!("{:#x}", s.effect),
+            "upscaler: the title's pass callback +0x577d3c0 not run: its render target or its effect is null, \
+             which it would read through; the pass keeps the states of the reset before"
+        );
+    }
+    false
+}
+
+/// Whether a change of what the title is answered with, from `taken` to
+/// `asked` (each an upscaler above a scale, as [`TAKEN`] holds them), can
+/// be made without the title's frame reset: the render size stays and both
+/// are the layer's upscalers, whose contexts follow it at their next
+/// dispatch. A change to or from the title's own upscaler takes another
+/// path of the title's, and a change of size other targets: both take the
+/// reset.
+fn in_place(taken: u64, asked: u64) -> bool {
+    let layer = |u: u32| matches!(u, DLSS | FSR | DITTO);
+    taken != NOT_TAKEN
+        && taken as u32 == asked as u32
+        && layer(upscaler_of(taken))
+        && layer(upscaler_of(asked))
+}
+
+/// Whether asking for `which` ([`ask_upscaler`]'s number, `None` for the
+/// default) while the title runs is taken at once, without the title's frame
+/// reset ([`in_place`]): the layer answers the title's upscaler now and
+/// would answer it with `which` too. For the settings menu.
+pub fn changes_live(which: Option<u32>) -> bool {
+    if !live_change() || !wanted() || NOT_USED.get().is_some() || !RENDER_THREAD.load(Relaxed) {
+        return false;
+    }
+    let to = resolve(which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO)).unwrap_or(DEFAULT));
+    let now = match TAKEN.load(Relaxed) {
+        NOT_TAKEN => asked_for(),
+        taken => taken,
+    };
+    in_place(now, u64::from(now as u32) | u64::from(to) << UPSCALER_SHIFT)
+}
+
+/// The upscaler a context could not make while the title ran ([`Context::follow`]):
+/// the one before it went on. Zero for none.
+static CHANGE_REFUSED: AtomicU32 = AtomicU32::new(0);
 
 fn asked_for() -> u64 {
     u64::from(ASKED_SCALE.load(Relaxed)) | u64::from(asked_upscaler()) << UPSCALER_SHIFT
@@ -237,9 +596,20 @@ pub fn status() -> String {
             .unwrap_or_else(|| clancy_core::i18n::text("status.not_readied"));
         said.push(clancy_core::i18n::format("status.upscaler_missing", &[&name(asked), &why]));
     }
+    let refused = CHANGE_REFUSED.load(Relaxed);
+    if refused != 0 && refused == upscaler() {
+        said.push(clancy_core::i18n::format("status.upscaler_change_refused", &[&name(refused)]));
+    }
     match TAKEN.load(Relaxed) {
-        taken if taken != NOT_TAKEN && taken != asked_for() => {
-            let key = if live() { "status.waits_frame_reset" } else { "status.taken_next_start" };
+        // (One the layer makes by itself is taken at the next frame's begin.)
+        taken if taken != NOT_TAKEN && taken != asked_for() && !(live_change() && in_place(taken, asked_for())) => {
+            let key = if !live() {
+                "status.taken_next_start"
+            } else if WAIT_FOR.load(Relaxed) == asked_for() {
+                "status.waits_title_steady"
+            } else {
+                "status.waits_frame_reset"
+            };
             said.push(clancy_core::i18n::text(key).to_owned());
         }
         taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
@@ -273,14 +643,93 @@ fn taken() -> u64 {
 /// raised, here and on this thread so that the frame's end finds it at its
 /// first test (module comment), and at every frame until the reset has
 /// taken it.
+///
+/// A change the layer makes by itself ([`in_place`]) is taken here instead,
+/// and no reset is asked for it.
 pub fn render_frame_begins() {
-    let request = RESET_REQUEST.load(Relaxed);
+    if AFTER_RESET.swap(false, Relaxed) {
+        say_reset_state("the render thread's first frame after the reset");
+    }
     let taken = TAKEN.load(Relaxed);
-    if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
+    if taken == NOT_TAKEN {
+        return;
+    }
+    let asked = asked_for();
+    if taken == asked {
+        return;
+    }
+    if live_change() && in_place(taken, asked) {
+        if TAKEN.compare_exchange(taken, asked, Relaxed, Relaxed).is_ok() {
+            LIVE_CHANGES.fetch_add(1, Relaxed);
+            tracing::info!(
+                from = name(upscaler_of(taken)),
+                to = name(upscaler_of(asked)),
+                scale = f32::from_bits(asked as u32),
+                "upscaler: changed while the title runs, without its frame reset; its context takes the new one at \
+                 its next dispatch (CLANCY_UPSCALER_LIVE)"
+            );
+        }
+        return;
+    }
+    let request = RESET_REQUEST.load(Relaxed);
+    if request != 0 {
+        if let Some(why) = read_state().and_then(|s| unsteady(&s)) {
+            waits(asked, why);
+            return;
+        }
+        waited(asked);
+        if RAISED_FOR.swap(asked, Relaxed) != asked {
+            RAISED_BY.store(thread_id(), Relaxed);
+            say_reset_state("the reset request raised");
+        }
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
         unsafe { (request as *mut u8).write_volatile(1) };
+    }
+}
+
+/// What is asked that waits for the title to be steady before its frame
+/// reset is asked for ([`unsteady`]), [`NOT_TAKEN`] for nothing; why (an
+/// [`Unsteady`]), and for how many of the render thread's frames.
+static WAIT_FOR: AtomicU64 = AtomicU64::new(NOT_TAKEN);
+static WAIT_WHY: AtomicU32 = AtomicU32::new(0);
+static WAIT_FRAMES: AtomicU32 = AtomicU32::new(0);
+/// Lines said of waits, the most [`WAITS_SAID_MOST`].
+static WAITS_SAID: AtomicU32 = AtomicU32::new(0);
+const WAITS_SAID_MOST: u32 = 400;
+
+/// The frame reset for `asked` is not asked for at this frame: the title is
+/// not steady (`why`). Tried again at the next frame; said when the wait
+/// begins and when its reason changes.
+fn waits(asked: u64, why: Unsteady) {
+    let frames = WAIT_FRAMES.fetch_add(1, Relaxed) + 1;
+    let new_wait = WAIT_FOR.swap(asked, Relaxed) != asked;
+    let new_why = WAIT_WHY.swap(why as u32, Relaxed) != why as u32;
+    if (new_wait || new_why) && WAITS_SAID.fetch_add(1, Relaxed) < WAITS_SAID_MOST {
+        tracing::info!(
+            upscaler = name(upscaler_of(asked)),
+            scale = f32::from_bits(asked as u32),
+            frames,
+            why = why.says(),
+            "upscaler: the title's frame reset waits for the title to be steady; tried again at each frame"
+        );
+        say_reset_state("the reset request waits");
+    }
+}
+
+/// The title is steady and the frame reset for `asked` is asked for: said
+/// if it waited.
+fn waited(asked: u64) {
+    let frames = WAIT_FRAMES.swap(0, Relaxed);
+    WAIT_WHY.store(0, Relaxed);
+    if WAIT_FOR.swap(NOT_TAKEN, Relaxed) != NOT_TAKEN && frames > 0 && WAITS_SAID.fetch_add(1, Relaxed) < WAITS_SAID_MOST {
+        tracing::info!(
+            upscaler = name(upscaler_of(asked)),
+            scale = f32::from_bits(asked as u32),
+            frames,
+            "upscaler: the title is steady; its frame reset asked for after the wait"
+        );
     }
 }
 
@@ -318,6 +767,8 @@ pub(crate) fn on() -> bool {
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
+    say_reset_state("the reset runs (its second callback)");
+    AFTER_RESET.store(true, Relaxed);
     crate::slotfree::frame_reset();
     crate::cardmem::frame_reset();
     let asked = asked_for();
@@ -1370,8 +1821,18 @@ struct Context {
     /// and output size, auto exposure): not tried again as long as the
     /// title asks the same.
     refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
-    /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
-    fsr: Option<crate::fsr::Context>,
+    /// What the title described at the context's making, for the FSR side
+    /// of a change while it runs ([`Context::follow`]).
+    made: crate::fsr::Made,
+    /// The upscaler that answers this context's dispatches now: [`DLSS`],
+    /// [`FSR`] or [`DITTO`].
+    upscaler: AtomicU32,
+    /// An upscaler whose side could not be made for a change while the
+    /// title runs: not tried again on this context. Zero for none.
+    refused_change: AtomicU32,
+    /// For FSR or DittoSR: the runtime's side ([`crate::fsr`]); none, for
+    /// DLSS. Taken by a copy for each query and dispatch ([`Context::fsr`]).
+    fsr: Mutex<Option<crate::fsr::Context>>,
     /// Optional DLSS Ray Reconstruction feature (`CLANCY_DLSS_RR=1`).
     rr_feature: Mutex<Option<Arc<crate::dlssd::Feature>>>,
     /// Last refused RR create request `(render, output, auto_exposure)`.
@@ -1386,6 +1847,95 @@ struct Context {
     sr_has_feature: AtomicBool,
     /// Consecutive successful DLSS-RR evaluations (hysteresis before releasing idle SR).
     rr_streak: AtomicU32,
+}
+
+/// Changes of upscaler made while the title ran, without its frame reset
+/// ([`render_frame_begins`]), and the contexts that followed one
+/// ([`Context::follow`]), since the start.
+static LIVE_CHANGES: AtomicU64 = AtomicU64::new(0);
+static FOLLOWED: AtomicU64 = AtomicU64::new(0);
+
+/// The FidelityFX runtime of `upscaler` ([`FSR`] or [`DITTO`]).
+fn library(upscaler: u32) -> crate::ffx::Library {
+    if upscaler == DITTO { crate::ffx::Library::Ditto } else { crate::ffx::Library::Amd }
+}
+
+impl Context {
+    /// The FSR side as it is now: a copy, which keeps the runtime's context
+    /// for the caller's use whatever a change does meanwhile.
+    fn fsr(&self) -> Option<crate::fsr::Context> {
+        self.fsr.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Before a dispatch: where what the title is answered with names
+    /// another of the layer's upscalers than the one this context runs (a
+    /// change while the title runs, [`render_frame_begins`]), that one's
+    /// side is made here and the old one's let go. What the old side
+    /// recorded keeps it alive until its lists have run (their holds). The
+    /// new side's history starts at its first dispatch: a DLSS feature is
+    /// made then with none, and an FSR or DittoSR context is made to
+    /// restart. A side that cannot be made leaves the old one, said, and is
+    /// not tried again on this context.
+    fn follow(&self) {
+        let want = match TAKEN.load(Relaxed) {
+            NOT_TAKEN => return,
+            taken => upscaler_of(taken),
+        };
+        let unchanged = |now: u32| {
+            want == now || !matches!(want, DLSS | FSR | DITTO) || self.refused_change.load(Relaxed) == want || !ready(want)
+        };
+        if unchanged(self.upscaler.load(Relaxed)) {
+            return;
+        }
+        let _zone = clancy_tracy::zone!("upscaler: change while the title runs");
+        let mut side = self.fsr.lock().unwrap_or_else(|e| e.into_inner());
+        // Under the lock: a dispatch of another thread may have followed first.
+        let now = self.upscaler.load(Relaxed);
+        if unchanged(now) {
+            return;
+        }
+        let old_side = match want {
+            FSR | DITTO => {
+                let (fsr, code) = crate::fsr::create(library(want), &self.made, true);
+                if code != FFX_OK {
+                    drop(side);
+                    self.refused_change.store(want, Relaxed);
+                    CHANGE_REFUSED.store(want, Relaxed);
+                    tracing::error!(
+                        from = name(now),
+                        to = name(want),
+                        result = code,
+                        "upscaler: the new upscaler's context could not be made while the title runs; the one before \
+                         it goes on until the next start"
+                    );
+                    return;
+                }
+                side.replace(fsr)
+            }
+            _ => side.take(),
+        };
+        // The old DLSS side: its features, released once their lists ran.
+        let (old_feature, old_rr) = if now == DLSS {
+            self.sr_has_feature.store(false, Relaxed);
+            self.rr_has_state.store(false, Relaxed);
+            self.last_was_rr.store(false, Relaxed);
+            self.rr_streak.store(0, Relaxed);
+            *self.refused.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.rr_refused.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            (
+                self.feature.lock().unwrap_or_else(|e| e.into_inner()).take(),
+                self.rr_feature.lock().unwrap_or_else(|e| e.into_inner()).take(),
+            )
+        } else {
+            (None, None)
+        };
+        self.upscaler.store(want, Relaxed);
+        drop(side);
+        // Let go outside the locks: a feature's drop takes the NGX lock.
+        drop((old_side, old_feature, old_rr));
+        FOLLOWED.fetch_add(1, Relaxed);
+        tracing::info!(from = name(now), to = name(want), "upscaler: the title's context runs the new upscaler from this dispatch on");
+    }
 }
 
 /// Since the start: features made and released, the detour's answers that
@@ -1503,10 +2053,10 @@ pub unsafe extern "system" fn create_context(context: *mut *mut c_void, desc: *c
         OWN => [DLSS, FSR, DITTO].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
         u => u,
     };
+    let made = crate::fsr::made_of(desc);
     let (fsr, code) = match upscaler {
         FSR | DITTO => {
-            let library = if upscaler == DITTO { crate::ffx::Library::Ditto } else { crate::ffx::Library::Amd };
-            let (fsr, code) = crate::fsr::create(library, desc);
+            let (fsr, code) = crate::fsr::create(library(upscaler), &made, false);
             (Some(fsr), code)
         }
         _ => (None, FFX_OK),
@@ -1518,7 +2068,10 @@ pub unsafe extern "system" fn create_context(context: *mut *mut c_void, desc: *c
         feature: Mutex::new(None),
         dispatches: AtomicU64::new(0),
         refused: Mutex::new(None),
-        fsr,
+        made,
+        upscaler: AtomicU32::new(upscaler),
+        refused_change: AtomicU32::new(0),
+        fsr: Mutex::new(fsr),
         rr_feature: Mutex::new(None),
         rr_refused: Mutex::new(None),
         rr_history: History::default(),
@@ -1592,8 +2145,8 @@ pub unsafe extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) ->
         // SAFETY: made by `create_context`, alive until the title destroys
         // it.
         let ctx = unsafe { &*ctx.cast::<Context>() };
-        if let Some(fsr) = &ctx.fsr
-            && let Some(code) = crate::fsr::query(fsr, desc)
+        if let Some(fsr) = ctx.fsr()
+            && let Some(code) = crate::fsr::query(&fsr, desc)
         {
             let i = match header_type(desc) {
                 QUERY_PHASE_COUNT => 0,
@@ -1769,6 +2322,7 @@ fn make_feature(
         return None;
     }
     CREATED.fetch_add(1, Relaxed);
+    crate::sessionwatch::made(crate::sessionwatch::Made::Upscaler, 0);
     tracing::info!(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
@@ -2136,6 +2690,8 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
     }
     // SAFETY: made by `create_context`, alive until the title destroys it.
     let ctx = unsafe { &*ctx.cast::<Context>() };
+    ctx.follow();
+    let fsr = ctx.fsr();
     let title_list = read::<usize>(desc, 0x10) as This;
     // `FfxApiResource`: the resource first, 0x30 bytes each.
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
@@ -2148,7 +2704,7 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
         resource(0x138),
     );
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
-    if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
+    if fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
     }
     let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
@@ -2158,7 +2714,7 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
     let pre_exposure: f32 = read(desc, 0x194);
     let reset = read::<u8>(desc, 0x198) != 0;
     let dispatch_flags: u32 = read(desc, 0x1AC);
-    if dispatch_flags != 0 && ctx.fsr.is_none() {
+    if dispatch_flags != 0 && fsr.is_none() {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             tracing::warn!(flags = format_args!("{dispatch_flags:#x}"), "DLSS: a dispatch has FidelityFX flags DLSS has no input for (said once)");
@@ -2184,7 +2740,7 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
                 pre_exposure,
                 reset,
                 exposure_given = !exposure.is_null(),
-                upscaler = if ctx.fsr.is_some() { "FSR" } else { "DLSS" },
+                upscaler = name(ctx.upscaler.load(Relaxed)),
                 "upscaler: the title's first upscaler dispatch"
             );
         }
@@ -2200,7 +2756,7 @@ pub unsafe extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u
         pre_exposure,
         frame_ms,
     );
-    if let Some(fsr) = &ctx.fsr {
+    if let Some(fsr) = &fsr {
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
@@ -2704,7 +3260,7 @@ pub(crate) fn report(frames: f64) {
          with nothing recorded (no host list or resource), {:.2} without an exposure texture; {fsr}; queries {:.2} \
          phase counts, {:.2} jitters, {:.2} memory, {:.2} other; jitter passed {jitter}; pre-exposure passed {pre}; \
          last render {}x{}, output {}x{}; since the start {} DLSS features made, {} released, {} mode picks answered \
-         with FidelityFX",
+         with FidelityFX, {} upscaler changes without a frame reset followed by {} contexts",
         per(&EVALUATED),
         per(&FAILED),
         per(&RESETS),
@@ -2721,7 +3277,115 @@ pub(crate) fn report(frames: f64) {
         CREATED.load(Relaxed),
         RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
+        LIVE_CHANGES.load(Relaxed),
+        FOLLOWED.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod live_change_tests {
+    use super::{
+        DITTO, DLSS, FSR, Live, NOT_TAKEN, OWN, PLAY_GAP_MS, PLAY_SETTLE_MS, TitleState, UPSCALER_SHIFT, Unsteady,
+        in_place, in_play, parse_live, unsteady,
+    };
+
+    #[test]
+    fn every_change_is_live_by_default_the_upscalers_alone_or_none_when_asked() {
+        let at = |v: &str| parse_live(Some(std::ffi::OsStr::new(v)));
+        assert_eq!(parse_live(None), Live::All);
+        for on in ["", "1", "on", " TRUE ", "yes", "what", "reset", " RESET "] {
+            assert_eq!(at(on), Live::All, "{on:?}");
+        }
+        for upscalers in ["upscalers", " Upscalers "] {
+            assert_eq!(at(upscalers), Live::Upscalers, "{upscalers:?}");
+        }
+        for off in ["0", "off", " Off ", "false", "no"] {
+            assert_eq!(at(off), Live::Off, "{off:?}");
+        }
+    }
+
+    /// A loaded title between resets, in play.
+    fn steady() -> TitleState {
+        TitleState {
+            running: 0,
+            forced: 0,
+            blockers: 0,
+            target: 0x2_0000_1000,
+            target_made: 1,
+            effect: 0x2_0000_2000,
+            in_play: Some(true),
+        }
+    }
+
+    #[test]
+    fn a_loaded_title_in_play_is_steady_also_where_its_tick_is_not_hooked() {
+        assert_eq!(unsteady(&steady()), None);
+        assert_eq!(unsteady(&TitleState { in_play: None, ..steady() }), None);
+    }
+
+    #[test]
+    fn a_reset_running_forced_or_held_off_waits() {
+        assert_eq!(unsteady(&TitleState { running: 1, ..steady() }), Some(Unsteady::Running));
+        assert_eq!(unsteady(&TitleState { forced: 1, ..steady() }), Some(Unsteady::Forced));
+        assert_eq!(unsteady(&TitleState { blockers: 1, ..steady() }), Some(Unsteady::Blocked));
+        assert_eq!(unsteady(&TitleState { blockers: 3, ..steady() }), Some(Unsteady::Blocked));
+        // The first found is said: the loop running before what it holds.
+        assert_eq!(unsteady(&TitleState { running: 1, forced: 1, blockers: 2, ..steady() }), Some(Unsteady::Running));
+    }
+
+    #[test]
+    fn a_pass_without_its_target_or_effect_waits() {
+        // Never made: the reset's 18th callback would not make it.
+        assert_eq!(unsteady(&TitleState { target_made: 0, ..steady() }), Some(Unsteady::NoTarget));
+        assert_eq!(unsteady(&TitleState { target_made: 2, ..steady() }), Some(Unsteady::NoTarget));
+        assert_eq!(unsteady(&TitleState { target: 0, ..steady() }), Some(Unsteady::NoTarget));
+        assert_eq!(unsteady(&TitleState { effect: 0, ..steady() }), Some(Unsteady::NoEffect));
+        // The title's start: nothing made yet.
+        let start = TitleState { target: 0, target_made: 0, effect: 0, in_play: Some(false), ..steady() };
+        assert_eq!(unsteady(&start), Some(Unsteady::NoTarget));
+    }
+
+    #[test]
+    fn a_title_out_of_play_waits() {
+        assert_eq!(unsteady(&TitleState { in_play: Some(false), ..steady() }), Some(Unsteady::NotInPlay));
+    }
+
+    #[test]
+    fn in_play_after_ticks_without_a_gap_for_the_settle_time() {
+        let since = 10_000;
+        // Never ticked.
+        assert!(!in_play(since, 0, 0));
+        // Ticking, but not yet for the settle time: just past a loading screen.
+        assert!(!in_play(since + PLAY_SETTLE_MS - 1, since + PLAY_SETTLE_MS - 17, since));
+        assert!(in_play(since + PLAY_SETTLE_MS, since + PLAY_SETTLE_MS - 16, since));
+        // The last tick too long ago: a loading screen or a menu of the title's.
+        assert!(in_play(since + 60_000, since + 60_000 - PLAY_GAP_MS, since));
+        assert!(!in_play(since + 60_000, since + 60_000 - PLAY_GAP_MS - 1, since));
+    }
+
+    fn at(upscaler: u32, scale: f32) -> u64 {
+        u64::from(scale.to_bits()) | u64::from(upscaler) << UPSCALER_SHIFT
+    }
+
+    #[test]
+    fn a_change_between_the_layers_upscalers_at_one_render_size_takes_no_reset() {
+        for (from, to) in [(FSR, DITTO), (DITTO, FSR), (DLSS, DITTO), (DITTO, DLSS), (DLSS, FSR), (FSR, DLSS)] {
+            for scale in [1.0, 0.77, 2.0 / 3.0, 0.58, 0.5, 1.0 / 3.0] {
+                assert!(in_place(at(from, scale), at(to, scale)), "{from} -> {to} at {scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_change_to_or_from_the_titles_own_or_of_the_render_size_takes_the_reset() {
+        assert!(!in_place(at(FSR, 0.5), at(OWN, 0.5)));
+        assert!(!in_place(at(OWN, 0.5), at(FSR, 0.5)));
+        assert!(!in_place(at(OWN, 0.5), at(DLSS, 0.5)));
+        assert!(!in_place(at(FSR, 0.5), at(DITTO, 2.0 / 3.0)));
+        assert!(!in_place(at(DLSS, 0.5), at(DLSS, 2.0 / 3.0)));
+        // Before the title first asked there is nothing to change in place.
+        assert!(!in_place(NOT_TAKEN, at(FSR, 0.5)));
+    }
 }
 
 #[cfg(test)]

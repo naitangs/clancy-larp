@@ -60,7 +60,9 @@
 //! - off: what waits of the last frame is caught up with, our lists are
 //!   waited for, and the presenting side, the feature, our pictures and
 //!   input copies are released; the title's presents go the plain way, as
-//!   in a run that never had frame generation;
+//!   in a run that never had frame generation. Lists of ours that have not
+//!   run after the wait keep the presenting side, and all they name, until
+//!   our fence says they have ([`release_parked`]);
 //! - from one count to another: the feature stays, since the count is
 //!   given to it with each evaluation (`DLSSG.MultiFrameCount`), not at its
 //!   making; our pictures are made again for the new count and its next
@@ -144,6 +146,16 @@ pub enum Generator {
 
 impl Generator {
     const ALL: [Generator; 4] = [Generator::Dlss, Generator::Fsr, Generator::Mvfg, Generator::Ditto];
+
+    /// The size its context is made for: MVFG scatters one key per motion
+    /// texel, so it takes the motion grid (with `grid`,
+    /// [`mvfg_motion_grid`]); the vendors' contexts take the depth grid.
+    fn input_size(self, render: [u32; 2], vectors_size: [u32; 2], grid: bool) -> [u32; 2] {
+        match self {
+            Generator::Mvfg if grid => vectors_size,
+            Generator::Dlss | Generator::Fsr | Generator::Mvfg | Generator::Ditto => render,
+        }
+    }
 
     fn index(self) -> usize {
         self as usize
@@ -933,6 +945,15 @@ struct InputCopies {
     made_for: [(u64, u32, i32); 2],
 }
 
+/// The part of the depth (`render`) and of the motion vectors (`vectors`)
+/// in use is not empty and inside our copies of them, made for `made_for`.
+fn input_sizes_fit(render: [u32; 2], vectors: [u32; 2], made_for: [(u64, u32, i32); 2]) -> bool {
+    [render, vectors]
+        .into_iter()
+        .zip(made_for)
+        .all(|(size, (width, height, _))| !size.contains(&0) && u64::from(size[0]) <= width && size[1] <= height)
+}
+
 /// A frame's inputs, from its dispatch to its present.
 struct Inputs {
     copies: Arc<InputCopies>,
@@ -1529,6 +1550,9 @@ struct Presenting {
     /// Every picture [`Self::show`] presents, from the title's present (the first generated
     /// one, and the title's own when generation fails) and from [`pacer`] (the rest).
     meter: ShownMeter,
+    /// A wait for our lists that gave up ([`wait_for_lists`]): the value it
+    /// waited for and how it ended, so the same value is only read again.
+    deferred: Option<(u64, Drained)>,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1540,6 +1564,177 @@ unsafe impl Send for NgxFeature {}
 unsafe impl Sync for NgxFeature {}
 
 static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
+
+/// A presenting side kept in [`PRESENTING`] after frame generation went
+/// off, because lists of ours had not run ([`release_parked`]).
+static PARKED: AtomicBool = AtomicBool::new(false);
+
+/// A fence's completed value is all bits set once its device was removed:
+/// never a value reached.
+fn fence_device_removed(completed: u64) -> bool {
+    completed == u64::MAX
+}
+
+/// The fence whose completed value is `completed` reached `target`; a
+/// removed device's fence reaches nothing ([`fence_device_removed`]).
+fn fence_reached(completed: u64, target: u64) -> bool {
+    !fence_device_removed(completed) && completed >= target
+}
+
+/// How a bounded wait for our lists ended ([`wait_for_lists`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+enum Drained {
+    Reached,
+    TimedOut,
+    DeviceRemoved,
+}
+
+/// Waits for our fence, read by `completed`, to reach `sent`, for as long
+/// as `keep_waiting` says (it sleeps between reads). Only the fence's
+/// reading lets what our lists name go. A wait that gave up on `sent` is
+/// noted in `deferred`, and a later call for the same value only reads the
+/// fence again, without waiting.
+fn wait_for_lists(
+    sent: u64,
+    deferred: &mut Option<(u64, Drained)>,
+    mut completed: impl FnMut() -> u64,
+    mut keep_waiting: impl FnMut() -> bool,
+) -> Drained {
+    let mut check = || {
+        let done = completed();
+        if fence_device_removed(done) {
+            Some(Drained::DeviceRemoved)
+        } else {
+            fence_reached(done, sent).then_some(Drained::Reached)
+        }
+    };
+    if let Some(outcome) = check() {
+        *deferred = None;
+        return outcome;
+    }
+    if let Some((target, outcome)) = *deferred
+        && target == sent
+    {
+        return outcome;
+    }
+    while keep_waiting() {
+        if let Some(outcome) = check() {
+            *deferred = None;
+            return outcome;
+        }
+    }
+    // Read once more at the limit.
+    if let Some(outcome) = check() {
+        *deferred = None;
+        return outcome;
+    }
+    *deferred = Some((sent, Drained::TimedOut));
+    Drained::TimedOut
+}
+
+/// The owner in `slot`, taken out once `wait` says our lists have run;
+/// Err (left in the slot, with all it holds) if they had not.
+fn take_drained<T>(slot: &mut Option<T>, wait: impl FnOnce(&mut T) -> Drained) -> Result<Option<T>, ()> {
+    let Some(owner) = slot.as_mut() else { return Ok(None) };
+    if wait(owner) != Drained::Reached {
+        return Err(());
+    }
+    Ok(slot.take())
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::{Drained, fence_reached, take_drained, wait_for_lists};
+    use std::sync::Arc;
+
+    #[test]
+    fn only_a_reached_fence_lets_the_owner_go() {
+        let resource = Arc::new(());
+        let live = Arc::downgrade(&resource);
+        let mut slot = Some((resource, None));
+        let mut waits = 0;
+        // The first wait gives up at the limit: the owner stays in the slot.
+        let first = take_drained(&mut slot, |(_, deferred)| {
+            wait_for_lists(
+                7,
+                deferred,
+                || 5,
+                || {
+                    waits += 1;
+                    waits < 3
+                },
+            )
+        });
+        assert!(first.is_err());
+        assert_eq!(waits, 3);
+        assert!(live.upgrade().is_some(), "kept while the lists may run");
+        // The same value again is only read, not waited for.
+        let again = take_drained(&mut slot, |(_, deferred)| {
+            wait_for_lists(7, deferred, || 6, || panic!("the same value is not waited for again"))
+        });
+        assert!(again.is_err());
+        assert!(live.upgrade().is_some());
+        let done = take_drained(&mut slot, |(_, deferred)| wait_for_lists(7, deferred, || 7, || unreachable!()));
+        drop(done.expect("reached").expect("the owner"));
+        assert!(live.upgrade().is_none(), "let go once the fence reached the value");
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn a_removed_device_never_lets_go() {
+        let mut slot = Some(42);
+        let mut reads = [4, u64::MAX].into_iter();
+        let result = take_drained(&mut slot, |_| {
+            let outcome = wait_for_lists(5, &mut None, || reads.next().unwrap(), || true);
+            assert_eq!(outcome, Drained::DeviceRemoved);
+            outcome
+        });
+        assert_eq!(result, Err(()));
+        assert_eq!(slot, Some(42));
+        assert_eq!(wait_for_lists(0, &mut None, || u64::MAX, || unreachable!()), Drained::DeviceRemoved);
+        assert!(!fence_reached(u64::MAX, 0));
+        assert!(fence_reached(6, 5));
+    }
+
+    #[test]
+    fn a_new_value_is_waited_for_and_a_reached_one_clears_the_note() {
+        // A note for an older value does not stop a wait for a newer one.
+        let mut deferred = Some((2, Drained::TimedOut));
+        let mut reads = [2, 3].into_iter();
+        assert_eq!(wait_for_lists(3, &mut deferred, || reads.next().unwrap(), || true), Drained::Reached);
+        assert_eq!(deferred, None);
+        // Reached at the limit's last read.
+        let mut reads = [1, 1, 3].into_iter();
+        let mut once = true;
+        let outcome = wait_for_lists(
+            3,
+            &mut deferred,
+            || reads.next().unwrap(),
+            || std::mem::replace(&mut once, false),
+        );
+        assert_eq!(outcome, Drained::Reached);
+        assert_eq!(deferred, None);
+        // Nothing to take.
+        assert_eq!(take_drained::<u8>(&mut None, |_| unreachable!()), Ok(None));
+    }
+}
+
+/// A presenting side kept after frame generation went off ([`PARKED`]):
+/// let go of once our fence says its lists have run. Read at each of the
+/// title's presents while off.
+fn release_parked() {
+    let mut presenting = held(&PRESENTING);
+    match take_drained(&mut *presenting, Presenting::wait) {
+        Ok(Some(mut p)) => {
+            p.land();
+            PARKED.store(false, Relaxed);
+            tracing::info!("frame generation: the lists of ours kept after it went off have run; what they name is let go");
+        }
+        Ok(None) => PARKED.store(false, Relaxed),
+        Err(()) => {}
+    }
+}
 
 /// Told when [`Presenting::waiting`] gains a picture.
 static WAITING: Condvar = Condvar::new();
@@ -1567,6 +1762,7 @@ impl Presenting {
             failures: 0,
             anchor: None,
             meter: ShownMeter::new(),
+            deferred: None,
         })
     }
 
@@ -1579,6 +1775,9 @@ impl Presenting {
         }
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
+        if fence_device_removed(finished) {
+            return;
+        }
         for place in ran_in_order(self.lists.iter().map(|l| l.sent), finished) {
             self.lists[place].zones.landed();
         }
@@ -1597,6 +1796,10 @@ impl Presenting {
     ) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
+        if fence_device_removed(finished) {
+            // Neither what is retiring nor a list's allocator can be reused.
+            return false;
+        }
         self.retiring.retain(|(value, _)| *value > finished);
         // (Behind the fence's reading: the list taken below has landed.)
         self.land();
@@ -1780,14 +1983,37 @@ impl Presenting {
         }
     }
 
-    /// Waits until every list of ours has run (bounded: a removed device
-    /// never signals).
-    fn wait(&self) {
+    /// Waits until every list of ours has run, for 2 s at most (a removed
+    /// device never signals); only [`Drained::Reached`] lets what they name
+    /// go. A value given up on once is only read again ([`wait_for_lists`]).
+    fn wait(&mut self) -> Drained {
         let until = Instant::now() + Duration::from_secs(2);
-        // SAFETY: our fence.
-        while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
-            std::thread::sleep(Duration::from_micros(200));
+        let fence = &self.fence;
+        let outcome = wait_for_lists(
+            self.sent,
+            &mut self.deferred,
+            // SAFETY: our fence.
+            || unsafe { fence.GetCompletedValue() },
+            || {
+                let more = Instant::now() < until;
+                if more {
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                more
+            },
+        );
+        if outcome != Drained::Reached {
+            static ONCE: Once = Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    ?outcome,
+                    target = self.sent,
+                    "frame generation: our lists had not run after 2 s; what they name is kept and our fence read again \
+                     later (said once)"
+                );
+            });
         }
+        outcome
     }
 
     /// Our pictures for a frame of this size and format, with `count`
@@ -1880,6 +2106,14 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
     memory("right after the frame generation feature is made");
     let of = of?;
     FEATURES[made.generator.index()].fetch_add(1, Relaxed);
+    crate::sessionwatch::made(
+        crate::sessionwatch::Made::FrameGeneration,
+        match &of {
+            Of::Ngx(_) => 0,
+            Of::Fsr(context) => context.memory,
+            Of::Mvfg(context) => context.memory(),
+        },
+    );
     match &of {
         Of::Ngx(_) => tracing::info!(
             picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
@@ -1901,13 +2135,9 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
                 made.generator.name()
             );
         }
-        Of::Mvfg(context) => tracing::info!(
-            picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
-            render = format_args!("{}x{}", render[0], render[1]),
-            card_memory_mb = context.memory / (1 << 20),
-            generated_each = generated_each(),
-            "MVFG frame generation: context made"
-        ),
+        // MVFG may make its depth at the motion grid at its first
+        // generation: its memory is said after the list is recorded.
+        Of::Mvfg(_) => {}
     }
     Some(Feature { of, made_for: made })
 }
@@ -2344,12 +2574,17 @@ fn switch(
         return current;
     }
     if wanted == 0 {
-        if let Some(mut p) = presenting.take() {
-            // The last frame's own picture before the caller presents this
-            // one; then nothing of ours runs when all of it is released.
+        // The last frame's own picture before the caller presents this
+        // one; then nothing of ours runs when all of it is released. If
+        // our lists have not run, the presenting side stays, with all
+        // they name, until they have ([`release_parked`]).
+        if let Some(p) = presenting.as_mut() {
             p.catch_up(host);
-            p.wait();
-            p.land();
+        }
+        match take_drained(presenting, Presenting::wait) {
+            Ok(Some(mut p)) => p.land(),
+            Ok(None) => {}
+            Err(()) => PARKED.store(true, Relaxed),
         }
         forget_inputs();
         GENERATED_EACH.store(0, Relaxed);
@@ -2359,6 +2594,9 @@ fn switch(
     }
     match presenting {
         Some(p) => {
+            // Also one kept after going off ([`PARKED`]): what it names
+            // still goes only behind our fence.
+            PARKED.store(false, Relaxed);
             p.anew = true;
             p.earlier = None;
             p.failures = 0;
@@ -2414,7 +2652,10 @@ pub(crate) fn present(
     }
     let target = wanted();
     if target.1 == 0 && generated_each() == 0 {
-        // Off, and nothing of ours is left.
+        // Off: nothing of ours is left, or what is waits for our fence.
+        if PARKED.load(Relaxed) {
+            release_parked();
+        }
         return false;
     }
     let mut presenting = held(&PRESENTING);
@@ -2458,6 +2699,9 @@ pub(crate) fn present(
         return aside(p, &HELD_AT_START);
     }
     let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
+    if generator == Generator::Mvfg && !input_sizes_fit(inputs.render, inputs.vectors_size, inputs.copies.made_for) {
+        return aside(p, &NO_INPUTS);
+    }
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -2490,10 +2734,13 @@ pub(crate) fn present(
     }
     let failed = &FAILED[generator.index()];
     let picture = (size[0], size[1], format.0);
+    // Only for MVFG (no other generator makes its passes), and only with its
+    // depth pass made: without it, sized by the depth as before.
+    let grid = generator == Generator::Mvfg && mvfg_motion_grid() && crate::mvfg::depth_pass_ready();
     let wanted = Made {
         generator,
         picture,
-        render: inputs.render,
+        render: generator.input_size(inputs.render, inputs.vectors_size, grid),
         flags: match generator {
             Generator::Dlss | Generator::Mvfg => 0,
             Generator::Fsr | Generator::Ditto => {
@@ -2523,6 +2770,8 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
+    // Our copies of the frame before that MVFG made again this frame.
+    let mut replaced_history = None;
     let ran = p.run(host, CARD_KEPT, |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -2643,13 +2892,20 @@ pub(crate) fn present(
                             outputs: &pictures.generated,
                             size,
                             format,
-                            render: inputs.vectors_size,
+                            // The motion grid and the part of the depth in
+                            // use; the depth is taken to the grid where they
+                            // differ. Without `grid`, both the vectors' size.
+                            render: if grid { feature.made_for.render } else { inputs.vectors_size },
+                            depth_size: if grid { inputs.render } else { inputs.vectors_size },
                             vectors_scale: inputs.vectors_scale,
                             planes: inputs.planes,
                             depth_inverted: inputs.depth_inverted,
                             reset,
                         };
-                        failure = context.generate(list, &frame).err();
+                        match context.generate(list, &frame) {
+                            Ok(old) => replaced_history = old,
+                            Err(why) => failure = Some(why),
+                        }
                     }
                 }
                 let to_show: Vec<_> = pictures
@@ -2671,8 +2927,22 @@ pub(crate) fn present(
     });
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    // Lists before this one can still name MVFG's copies it made again.
+    if let Some(old) = replaced_history {
+        p.retire(Box::new(old));
+    }
     match made {
         Some(Some(new)) => {
+            if let Of::Mvfg(context) = &new.of {
+                let [w, h] = new.made_for.render;
+                tracing::info!(
+                    picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
+                    render = format_args!("{w}x{h}"),
+                    card_memory_mb = context.memory() / (1 << 20),
+                    generated_each = generated_each(),
+                    "MVFG frame generation: context made"
+                );
+            }
             if let Some(old) = p.feature.replace(new) {
                 p.retire(Box::new(old));
             }
@@ -2761,15 +3031,18 @@ pub(crate) fn present(
 
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
-pub(crate) fn before_resize() {
+/// False if one may (it had not run after the wait, or the device was
+/// removed): the caller leaves the buffers as they are and tries again at
+/// the next present.
+pub(crate) fn before_resize() -> bool {
     let mut presenting = held(&PRESENTING);
-    let Some(p) = presenting.as_mut() else { return };
+    let Some(p) = presenting.as_mut() else { return true };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
     p.anchor = None;
     p.anew = true;
     p.earlier = None;
-    p.wait();
+    p.wait() == Drained::Reached
 }
 
 /// Whether a frame the generator was told to start over at (`reset`) shows
@@ -2778,6 +3051,53 @@ pub(crate) fn before_resize() {
 /// (`proxied`), which the layer cannot choose.
 fn kept_at_reset(reset: bool, proxied: bool, on: bool) -> bool {
     reset && on && !proxied
+}
+
+/// `CLANCY_MVFG_MOTION_GRID` (on unless an off word): MVFG's context is made
+/// for the motion vectors' grid, and the depth is taken to that grid where
+/// the vectors are at the display's size ([`Generator::input_size`]); not
+/// where MVFG's depth pass could not be made ([`crate::mvfg::depth_pass_ready`]).
+/// Off: sized by the depth, as before. The step aside of a frame whose sizes
+/// do not fit our copies ([`input_sizes_fit`]) holds either way. Read once.
+fn mvfg_motion_grid() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = mvfg_motion_grid_for(std::env::var_os("CLANCY_MVFG_MOTION_GRID").as_deref());
+        tracing::info!(on, "MVFG frame generation: sized by the motion vectors' grid (CLANCY_MVFG_MOTION_GRID)");
+        on
+    })
+}
+
+/// [`mvfg_motion_grid`] for the variable's value `value`.
+fn mvfg_motion_grid_for(value: Option<&std::ffi::OsStr>) -> bool {
+    const WORDS: [&str; 8] = ["0", "off", "false", "no", "1", "on", "true", "yes"];
+    !matches!(
+        clancy_core::switch::word_in("CLANCY_MVFG_MOTION_GRID", value, &WORDS),
+        Some(w) if WORDS[..4].contains(&w)
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn mvfg_context_matches_the_motion_grid_for_both_vector_resolutions() {
+    use std::ffi::OsStr;
+    let render = [1280, 720];
+    let display = [1920, 1080];
+    assert_eq!(Generator::Mvfg.input_size(render, render, true), render);
+    assert_eq!(Generator::Mvfg.input_size(render, display, true), display);
+    assert_eq!(Generator::Mvfg.input_size(render, display, false), render);
+    for generator in [Generator::Dlss, Generator::Fsr, Generator::Ditto] {
+        assert_eq!(generator.input_size(render, display, true), render);
+    }
+    let copies = [(1280, 720, 0), (1920, 1080, 0)];
+    assert!(input_sizes_fit(render, display, copies));
+    assert!(!input_sizes_fit(display, display, copies));
+    assert!(!input_sizes_fit(render, [1920, 1081], copies));
+    assert!(!input_sizes_fit(render, [0, 1080], copies));
+    assert!(mvfg_motion_grid_for(None));
+    assert!(mvfg_motion_grid_for(Some(OsStr::new("1"))));
+    assert!(!mvfg_motion_grid_for(Some(OsStr::new("0"))));
+    assert!(!mvfg_motion_grid_for(Some(OsStr::new("OFF"))));
 }
 
 /// `CLANCY_FG_RESET_KEPT` (on unless `0`): the layer's own frame generation
@@ -3019,7 +3339,7 @@ fn pacer() {
             && let Some((value, since)) = p.anchor
         {
             // SAFETY: our fence.
-            let made = unsafe { p.fence.GetCompletedValue() } >= value;
+            let made = fence_reached(unsafe { p.fence.GetCompletedValue() }, value);
             let took = since.elapsed();
             let each = (p.waiting.len() as u32).max(generated_each()).max(1);
             let most = anchor_wait_cap(p.interval, each);
@@ -3312,10 +3632,8 @@ fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
     if !enabled {
         return None;
     }
-    for (size, (width, height, _)) in [inputs.render, inputs.vectors_size].into_iter().zip(inputs.copies.made_for) {
-        if size.contains(&0) || u64::from(size[0]) > width || size[1] > height {
-            return None;
-        }
+    if !input_sizes_fit(inputs.render, inputs.vectors_size, inputs.copies.made_for) {
+        return None;
     }
     if !inputs.jitter.iter().chain(&inputs.vectors_scale).all(|v| v.is_finite()) {
         return None;

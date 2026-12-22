@@ -36,7 +36,7 @@
 //!   the tail.
 //! - **A large buffer's memory** is where its pieces lie. The buffer is a
 //!   reserved one (`crate::sparse`, class `Geometry`), its memory mapped in
-//!   chunks of [`CHUNK`]: a piece holds the chunks it lies on from its
+//!   chunks of [`CHUNK`] ([`chunk`]): a piece holds the chunks it lies on from its
 //!   making until its space is free again, and a chunk no piece holds is
 //!   unmapped after the reserved buffers' idle time. So the card holds the
 //!   pieces' bytes on [`CHUNK`], not [`LARGE`] bytes a buffer: a drive as a
@@ -132,8 +132,65 @@ const OWN: u64 = LARGE / 2;
 /// that the pieces made and released each frame map and unmap few of them
 /// (a mapping is an operation on the graphics queue, which the copy queue
 /// then waits for: `Host::copies_behind_tiles`), small against what a
-/// buffer holds.
+/// buffer holds. The default of [`chunk`].
 const CHUNK: u64 = 4 << 20;
+
+/// The bytes of a large buffer that get their memory together: [`CHUNK`], or the MB
+/// `CLANCY_GEOMETRY_CHUNK_MB` names (`1`, `2` or `4`; off, that is 4, unless set). A chunk no
+/// longer held by any piece is unmapped, but one a single small piece still holds keeps all of
+/// its memory: smaller chunks give more of the memory of released pieces back, for more mapping
+/// operations on the graphics queue. For cards of 8 GB, where streamed geometry is the second
+/// largest pool past the budget (700-800 MB of the card's 7.4-7.6 GB in a run at their limits);
+/// not yet measured. Read once, at the first large buffer.
+fn chunk() -> u64 {
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let asked = std::env::var("CLANCY_GEOMETRY_CHUNK_MB").ok();
+        let bytes = chunk_for(asked.as_deref());
+        match asked.as_deref().map(str::trim) {
+            None => {}
+            Some(_) if bytes != CHUNK || asked.as_deref().map(str::trim) == Some("4") => tracing::info!(
+                chunk_mb = bytes >> 20,
+                "pieces: streamed geometry's buffers get their memory in chunks of this size (CLANCY_GEOMETRY_CHUNK_MB)"
+            ),
+            Some(other) => tracing::warn!(
+                asked = other,
+                "pieces: CLANCY_GEOMETRY_CHUNK_MB takes 1, 2 or 4: chunks of 4 MB as by default"
+            ),
+        }
+        bytes
+    })
+}
+
+/// [`chunk`] for the value of `CLANCY_GEOMETRY_CHUNK_MB`.
+fn chunk_for(var: Option<&str>) -> u64 {
+    match var.map(str::trim) {
+        Some("1") => 1 << 20,
+        Some("2") => 2 << 20,
+        _ => CHUNK,
+    }
+}
+
+#[cfg(test)]
+mod chunk_tests {
+    use super::{CHUNK, LARGE, chunk_for};
+
+    #[test]
+    fn geometry_chunks_are_4_mb_unless_1_or_2_are_asked() {
+        assert_eq!(chunk_for(None), 4 << 20);
+        assert_eq!(CHUNK, 4 << 20);
+        assert_eq!(chunk_for(Some("2")), 2 << 20);
+        assert_eq!(chunk_for(Some(" 1 ")), 1 << 20);
+        for other in ["4", "", "3", "8", "0", "2MB"] {
+            assert_eq!(chunk_for(Some(other)), CHUNK, "{other:?}");
+        }
+        // Each a whole number of tiles that divides a large buffer.
+        for asked in [None, Some("1"), Some("2")] {
+            let chunk = chunk_for(asked);
+            assert!(chunk.is_multiple_of(64 << 10) && LARGE.is_multiple_of(chunk), "{asked:?}");
+        }
+    }
+}
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -456,7 +513,7 @@ impl State {
         let sparse = if large {
             let sparse = crate::sparse::Sparse::new(
                 size,
-                CHUNK,
+                chunk(),
                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
                 crate::sparse::Class::Geometry,
             );

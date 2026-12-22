@@ -98,6 +98,14 @@ pub(crate) struct Pending {
     /// Its pixel program is one of the title's culling passes, by its name
     /// ([`Pending::draws_cull_chain`]); found at the first look.
     cull: OnceLock<bool>,
+    /// A draw or dispatch with it was dropped as it will never have a host
+    /// pipeline, and that was looked at ([`said_unmade`]).
+    unmade_said: AtomicBool,
+    /// When its making began ([`now_us`]; 0: not yet), and the driver's
+    /// creation call in it (`super::blobs::last_driver_call`): what a long
+    /// wait for it says ([`wait_for`]).
+    began_us: AtomicU64,
+    driver: AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -155,6 +163,9 @@ impl Pending {
             first: AtomicBool::new(false),
             shadow: OnceLock::new(),
             cull: OnceLock::new(),
+            unmade_said: AtomicBool::new(false),
+            began_us: AtomicU64::new(0),
+            driver: AtomicU64::new(0),
         }
     }
 
@@ -180,6 +191,9 @@ impl Pending {
             first: AtomicBool::new(false),
             shadow: OnceLock::new(),
             cull: OnceLock::new(),
+            unmade_said: AtomicBool::new(false),
+            began_us: AtomicU64::new(0),
+            driver: AtomicU64::new(0),
         }
     }
 
@@ -202,6 +216,12 @@ impl Pending {
     /// with the pipeline never answered, and every thread that waited for
     /// it (a title thread at a draw among them) waited for good.
     fn make(&self) {
+        if self.made.get().is_none() {
+            self.began_us.store(now_us(), Ordering::Relaxed);
+            // A making again does not show the call of the one before.
+            self.driver.store(0, Ordering::Relaxed);
+            super::blobs::last_driver_call();
+        }
         self.guarded(|| self.make_unguarded());
     }
 
@@ -233,9 +253,14 @@ impl Pending {
         // The driver's compiler crashed on this pipeline before: never made,
         // without waking a worker. Ported from RedHex, from eikkapine/jaxe
         // amd 09023980 (clancy #208: amdxc64.dll+0x861b9f).
-        if is_bad_key(&self.key) {
+        if let Some(by_removal) = bad_entry(&self.key) {
             SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(pipeline = %self.key, shaders = ?self.shaders, "pipeline: not made, the driver's compiler crashed on it before (CLANCY_WARM_BAD=0: the list is unread)");
+            if by_removal {
+                left_out_by_removal(&self.key);
+                tracing::warn!(pipeline = %self.key, shaders = ?self.shaders, "pipeline: not made, it was being made when the device was removed in two runs (warm-bad.txt; CLANCY_WARM_BAD=0: the list is unread)");
+            } else {
+                tracing::warn!(pipeline = %self.key, shaders = ?self.shaders, "pipeline: not made, the driver's compiler crashed on it before (CLANCY_WARM_BAD=0: the list is unread)");
+            }
             let _ = self.made.set(None);
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -250,18 +275,23 @@ impl Pending {
             done.notify_all();
             return;
         }
-        super::blobs::pipeline_key(&self.key);
-        let host = || match &self.base {
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
-            Some(base) => {
-                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
-                if let Some(p) = &made {
-                    tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
-                    #[cfg(feature = "diagnostics")]
-                    crate::draw::quad_variant_made(p.quad_stage);
+        let _key = super::blobs::pipeline_key_while(&self.key);
+        let host = || {
+            let made = match &self.base {
+                None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+                Some(base) => {
+                    let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
+                    if let Some(p) = &made {
+                        tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
+                        #[cfg(feature = "diagnostics")]
+                        crate::draw::quad_variant_made(p.quad_stage);
+                    }
+                    made
                 }
-                made
-            }
+            };
+            // Before it is answered, so a waiter woken by the answer finds it.
+            self.driver.store(super::blobs::last_driver_call(), Ordering::Relaxed);
+            made
         };
         // A graphics pipeline nothing has asked for is made only for its
         // blob (released below), so not at all when its blob is there
@@ -477,9 +507,7 @@ impl Pending {
             .get_or_init(|| self.shaders.iter().any(|s| s.stage == "pixel" && cull_chain_named(&s.container)))
     }
 
-    /// Its shaders with the title's names for them, from their containers
-    /// (diagnostics).
-    #[cfg(feature = "diagnostics")]
+    /// Its shaders with the title's names for them, from their containers.
     fn named(&self) -> String {
         let named: Vec<String> = self
             .shaders
@@ -712,6 +740,62 @@ pub(crate) fn note_dropped(p: &Pending) {
     );
 }
 
+/// Why a pipeline answered as not made has no host pipeline, for the line of
+/// [`said_unmade`]: the driver's compiler crashed on it in an earlier run
+/// (`warm-bad.txt`), a rule leaves it out (`left_out`), programs of it that do
+/// not translate; else the host refused it or its making panicked (each said
+/// at the time with a warning or an error).
+fn unmade_reason(warm_bad: bool, left_out: Option<&str>, untranslated: &[String]) -> String {
+    if warm_bad {
+        "the driver's compiler crashed on it before (warm-bad.txt)".to_owned()
+    } else if let Some(why) = left_out {
+        format!("left out: {why}")
+    } else if !untranslated.is_empty() {
+        format!("does not translate: {}", untranslated.join(" + "))
+    } else {
+        "the host refused it, or its making panicked".to_owned()
+    }
+}
+
+/// Whether `key` is said for the first time: the title may create one
+/// pipeline (one key) as many objects, each with its own [`Pending`].
+fn first_of_key(said: &Mutex<BTreeSet<String>>, key: &str) -> bool {
+    let mut said = said.lock().unwrap_or_else(|e| e.into_inner());
+    !said.contains(key) && said.insert(key.to_owned())
+}
+
+/// A draw or dispatch with `p` was dropped as it has no host pipeline. Where
+/// that is for good (answered as not made: a later frame changes nothing),
+/// the first such drop of each pipeline is said at info, with its programs
+/// and why, so a log names the pipelines behind the frame line's "dropped per
+/// frame" count. Not said while it is being made (`ready` waits for it, or
+/// the wait budget's own lines say it). After the first, one atomic load.
+pub(crate) fn said_unmade(p: &Pending) {
+    if !matches!(p.made.get(), Some(None))
+        || p.unmade_said.load(Ordering::Relaxed)
+        || p.unmade_said.swap(true, Ordering::Relaxed)
+    {
+        return;
+    }
+    static SAID: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    if !first_of_key(&SAID, &p.key) {
+        return;
+    }
+    let untranslated: Vec<String> = p
+        .shaders
+        .iter()
+        .filter(|s| matches!(s.translated.get(), Some(None)))
+        .map(|s| format!("{} {}", s.stage, s.hash))
+        .collect();
+    let reason = unmade_reason(is_bad_key(&p.key), left_out(&p.shaders), &untranslated);
+    tracing::info!(
+        pipeline = %p.key,
+        shaders = %p.named(),
+        reason,
+        "pipeline: its draws and dispatches are dropped, it has no host pipeline (the first drop, said once a pipeline)"
+    );
+}
+
 /// Why a pipeline has no host pipeline (diagnostics): its shaders that do
 /// not translate, else "refused" or "being made"; `None` if it has one.
 #[cfg(feature = "diagnostics")]
@@ -750,6 +834,23 @@ const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 static GUARDED_BUILDS: AtomicU64 = AtomicU64::new(0);
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
 static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
+/// Set when the commit guard pauses retention ([`refresh_drawn_commit_guard`]),
+/// and again at each of the progress thread's 30-second samples that finds
+/// the headroom still low ([`low_sample_releases_code`]): the progress
+/// thread then lets go of the translations' host code
+/// (`super::release_code`), what was had again since too. Not done where
+/// the pause is seen, which can be the title's thread or a worker making a
+/// pipeline. Relaxed: a request only, it publishes no data.
+static CODE_RELEASE_ASKED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the progress thread's 30-second commit sample, with `headroom`
+/// bytes left to commit, asks for the translations' code to be let go: with
+/// the drawn pipelines kept (`keep_drawn`, the guard's own condition) and the
+/// headroom under the guard's floor. The guard, once paused, stays paused;
+/// this asks again only while the headroom is low.
+fn low_sample_releases_code(keep_drawn: bool, headroom: u64) -> bool {
+    keep_drawn && drawn_commit_headroom_low(headroom)
+}
 
 /// On unless asked off (`0`, `off`, `false`, `no`), as upstream has it:
 /// measured here on 06/12 (an 18-minute session against a 15-minute one
@@ -799,6 +900,7 @@ fn refresh_drawn_commit_guard() {
         && drawn_commit_headroom_low(commit.headroom())
     {
         DRAWN_COMMIT_LOW.store(true, Ordering::Relaxed);
+        CODE_RELEASE_ASKED.store(true, Ordering::Relaxed);
         if !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
             tracing::warn!(
                 used_mib = commit.used >> 20,
@@ -1414,6 +1516,40 @@ fn blocked_ms() -> f64 {
     BLOCKED_US.load(Ordering::Relaxed) as f64 / 1e3
 }
 
+/// [`BLOCKED_US`] and the pipelines created so far ([`made_so_far`]): the
+/// metrics line's and the hitch line's part of a frame.
+pub(crate) fn waited_and_made() -> (u64, u64) {
+    (BLOCKED_US.load(Ordering::Relaxed), made_so_far())
+}
+
+/// Microseconds since the first call, plus one (0 stands for "not yet" in
+/// [`Pending::began_us`]).
+fn now_us() -> u64 {
+    static BASE: OnceLock<Instant> = OnceLock::new();
+    BASE.get_or_init(Instant::now).elapsed().as_micros() as u64 + 1
+}
+
+/// What a wait for `p` that began at `wait_began_us` ([`now_us`]) says of
+/// its making: how long its maker had been at it when the wait began
+/// (negative: it began after), how long the making took until `now`, and
+/// the driver's creation call (`load` from the blob, `make` without one,
+/// `none` before or without one) with its time. 0 for times not known.
+fn making_of(began_us: u64, wait_began_us: u64, now: u64, driver: u64) -> (f64, f64, &'static str, f64) {
+    let ms = |us: u64| us as f64 / 1e3;
+    let (before, making) = if began_us == 0 {
+        (0.0, 0.0)
+    } else {
+        let before = if began_us <= wait_began_us { ms(wait_began_us - began_us) } else { -ms(began_us - wait_began_us) };
+        (before, ms(now.saturating_sub(began_us)))
+    };
+    let call = match driver & 3 {
+        1 => "load",
+        2 => "make",
+        _ => "none",
+    };
+    (before, making, call, ms(driver >> 2))
+}
+
 /// Waits for `p` until it is made: on this thread if no worker has taken
 /// it, else until the worker is done. The watchdog is fed meanwhile
 /// ([`feeder`]).
@@ -1449,6 +1585,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
+    // The queue then: the pipelines asked for and not made yet, those being
+    // made among them.
+    let (began_us, being_made_then) = (now_us(), waiting());
     let here = claim(p);
     if here {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
@@ -1484,9 +1623,18 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         let nth = SAID.fetch_add(1, Ordering::Relaxed) + 1;
         if nth <= 16 || nth.is_power_of_two() {
             let (from_blob, compiled) = super::blobs::in_play_counts();
+            // Its own making: the in-play counts below are only the title
+            // threads' creations, not a worker's.
+            let (maker_began_ms_before, making_ms, driver_call, driver_ms) =
+                making_of(p.began_us.load(Ordering::Relaxed), began_us, now_us(), p.driver.load(Ordering::Relaxed));
             tracing::info!(
                 ms = waited.as_millis() as u64,
                 made_by_this_thread = here,
+                maker_began_ms_before = format_args!("{maker_began_ms_before:.1}"),
+                making_ms = format_args!("{making_ms:.1}"),
+                driver_call,
+                driver_ms = format_args!("{driver_ms:.1}"),
+                being_made_then,
                 compute = p.computes(),
                 lasting = p.lasting(),
                 shaders = ?p.shaders,
@@ -2310,6 +2458,11 @@ const HOLD_STUCK: Duration = Duration::from_secs(180);
 /// its creations from then are in play.
 static PHASES_DONE: AtomicBool = AtomicBool::new(false);
 
+/// Whether the title's render phases are built ([`PHASES_DONE`]): the world's load is over.
+pub(crate) fn world_phases_built() -> bool {
+    PHASES_DONE.load(Ordering::Relaxed)
+}
+
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
@@ -2549,10 +2702,17 @@ fn progress() {
                         }
                         commit_warning_active = low;
                     }
-                    if keep_drawn_pipelines_enabled() && drawn_commit_headroom_low(commit.headroom()) {
+                    if low_sample_releases_code(keep_drawn_pipelines_enabled(), commit.headroom()) {
                         refresh_drawn_commit_guard();
+                        CODE_RELEASE_ASKED.store(true, Ordering::Relaxed);
                     }
                 }
+            }
+            // The next slice of a release of the translations' code under way, a slice a turn.
+            super::release_some();
+            // The pause seen here or by a pipeline's maker ([`CODE_RELEASE_ASKED`]).
+            if CODE_RELEASE_ASKED.swap(false, Ordering::Relaxed) {
+                super::release_code("Windows commit headroom under 4 GiB");
             }
             if let Some((since, from)) = background
                 && WAITING.load(Ordering::Relaxed) == 0
@@ -2565,6 +2725,8 @@ fn progress() {
                     "pipelines: the rest is made, in the background since the title got its input \
                      (CLANCY_PIPELINE_HOLD=drawn)"
                 );
+                // The start's translations' code is read again only by a pipeline made later.
+                super::release_code("the pipelines queued at the start are made");
             }
             let waiting = counted.load(Ordering::Relaxed);
             let made = done.load(Ordering::Relaxed).saturating_sub(batch_from);
@@ -2668,6 +2830,11 @@ fn progress() {
                     }
                     if preload_asked(std::env::var("CLANCY_PRELOAD").ok().as_deref()) {
                         preload_done(made);
+                    }
+                    // The start's translations' code is read again only by a pipeline made later.
+                    // After a `drawn` hold the rest is still made: let go once it is (above).
+                    if !drawn {
+                        super::release_code("the pipelines queued at the start are made");
                     }
                 }
                 if !HOLD.load(Ordering::Relaxed) {
@@ -3657,6 +3824,7 @@ fn say_drained() {
     use super::blobs::{LOADED, MADE};
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
         let (from_blob, compiled) = super::blobs::in_play_counts();
+        let (code_again, code_refused, code_again_ms, code_again_longest_ms) = super::code_again();
         tracing::debug!(
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
@@ -3689,6 +3857,10 @@ fn say_drained() {
             translating_s = super::TRANSLATION_NS[0].load(Ordering::Relaxed) / 1_000_000_000,
             waiting_for_translations_s =
                 super::TRANSLATION_NS[1].load(Ordering::Relaxed) / 1_000_000_000,
+            code_translated_again = code_again,
+            code_translated_again_ms = format_args!("{code_again_ms:.1}"),
+            code_translated_again_longest_ms = format_args!("{code_again_longest_ms:.2}"),
+            code_refused = code_refused,
             "host pipelines: all made"
         );
     }
@@ -3748,6 +3920,51 @@ fn the_lens_prepass_is_left_out_on_amd_only_unless_kept() {
     assert!(!lens_prepass_left_out(true, Some(" off ")));
     assert!(!lens_prepass_left_out(false, None));
     assert!(!lens_prepass_left_out(false, Some("1")));
+}
+
+#[test]
+fn an_unmade_pipeline_is_said_with_its_first_reason() {
+    let untranslated = ["pixel 3f1c61d954b46f31".to_owned()];
+    let lens = Some("the lamp lens prepass on AMD (CLANCY_AMD_SKIP_LENS_PREPASS=0 keeps it)");
+    assert_eq!(
+        unmade_reason(true, lens, &untranslated),
+        "the driver's compiler crashed on it before (warm-bad.txt)"
+    );
+    assert_eq!(
+        unmade_reason(false, lens, &untranslated),
+        "left out: the lamp lens prepass on AMD (CLANCY_AMD_SKIP_LENS_PREPASS=0 keeps it)"
+    );
+    let two = ["mesh c7ede3ef60c9fa72".to_owned(), "pixel 3f1c61d954b46f31".to_owned()];
+    assert_eq!(
+        unmade_reason(false, None, &two),
+        "does not translate: mesh c7ede3ef60c9fa72 + pixel 3f1c61d954b46f31"
+    );
+    assert_eq!(unmade_reason(false, None, &[]), "the host refused it, or its making panicked");
+}
+
+#[test]
+fn an_unmade_pipeline_is_said_once_a_key() {
+    let said = Mutex::new(BTreeSet::new());
+    assert!(first_of_key(&said, "919459c43c2153de14fcc8cbe937c454"));
+    assert!(!first_of_key(&said, "919459c43c2153de14fcc8cbe937c454"), "a second object of the same pipeline");
+    assert!(first_of_key(&said, "285d4058e632adb4e682dba0ad82ab97"));
+    assert_eq!(said.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn an_unmade_pipeline_is_looked_at_once_an_object() {
+    let p = Pending::with_key(Vec::new(), None, "said-unmade-test".to_owned());
+    // Still being made: nothing said, and a later drop looks again.
+    said_unmade(&p);
+    assert!(!p.unmade_said.load(Ordering::Relaxed));
+    let _ = p.made.set(None);
+    said_unmade(&p);
+    assert!(p.unmade_said.load(Ordering::Relaxed));
+    // Said: its key is taken, another object of it says nothing.
+    let q = Pending::with_key(Vec::new(), None, "said-unmade-test".to_owned());
+    let _ = q.made.set(None);
+    said_unmade(&q);
+    assert!(q.unmade_said.load(Ordering::Relaxed));
 }
 
 fn amd_lens_left_out(shaders: &[Arc<Shader>]) -> bool {
@@ -3847,9 +4064,18 @@ static SKIPPED_BAD: AtomicU64 = AtomicU64::new(0);
 /// Workers the driver's compiler crashed under and `lost` replaced.
 static GUARD_CAUGHT: AtomicU64 = AtomicU64::new(0);
 
-/// The keys of the pipelines the driver's compiler crashed or hung on.
-/// Loaded on first use; `CLANCY_WARM_BAD=0` leaves the file unread.
-static BAD_KEYS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+/// The keys of the pipelines the driver's compiler crashed or hung on, or that were being made
+/// at device removals in two runs. Loaded on first use; `CLANCY_WARM_BAD=0` leaves the file unread.
+static BAD_KEYS: Mutex<Option<BadList>> = Mutex::new(None);
+
+/// The pipelines this run left out for removal entries alone ([`BadList::by_removal`]), for
+/// [`removed_while_making`]: if the device is removed all the same, leaving them out did not
+/// keep it.
+static LEFT_OUT_BY_REMOVAL: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+fn left_out_by_removal(key: &str) {
+    LEFT_OUT_BY_REMOVAL.lock().unwrap_or_else(|e| e.into_inner()).insert(key.to_owned());
+}
 
 /// Whether `warm-bad.txt` is ignored (`CLANCY_WARM_BAD=0`).
 fn warm_bad_disabled() -> bool {
@@ -3916,17 +4142,50 @@ fn format_bad_entry(key: &str, fingerprint: &str, reason: &str) -> String {
 
 /// Pipeline keys from `warm-bad.txt` that apply to `fingerprint`.
 ///
-/// Blank lines and `#` comments are ignored. Entries tagged with a
+/// Blank lines and `#` comments are ignored, but for retry lines
+/// ([`parse_bad_list`], [`retry_line`]). Entries tagged with a
 /// fingerprint (`<key> fp=<16-hex-fingerprint> ...`, or
 /// `<16-hex-fingerprint> <32-hex-key> ...`) apply only when their
 /// fingerprint matches `fingerprint`, so a translator update
 /// automatically retries them. Legacy or manually added bare-key lines
 /// (`<key> ...`) continue to apply regardless of fingerprint.
+#[cfg(test)]
 fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
-    let mut keys = HashSet::new();
+    parse_bad_list(text, fingerprint, warm_bad_retry()).keys
+}
+
+/// What `warm-bad.txt` leaves out under one fingerprint ([`parse_bad_list`]).
+#[derive(Debug, Default)]
+struct BadList {
+    /// The keys left out.
+    keys: HashSet<String>,
+    /// Of `keys`, those whose entries under the fingerprint are all of device removals in two
+    /// runs ([`Ended::Removal`]): no crash of the compiler, no fault of the driver, no line
+    /// written by hand. Only these can be tried again ([`retry_line`]).
+    by_removal: HashSet<String>,
+}
+
+/// [`parse_bad_keys`], with each key's kind. With `retry`, a `# retry <key> fp=<fp>` line takes
+/// back the removal entries of `key` above it ([`retry_line`]), the first one for a key only:
+/// a pipeline tried again and left out once more by two later removals stays out under that
+/// fingerprint. Entries of other kinds are never taken back.
+fn parse_bad_list(text: &str, fingerprint: &str, retry: bool) -> BadList {
+    let (_, removal_entry) = Ended::Removal.words();
+    let mut other = HashSet::new();
+    let mut by_removal = HashSet::new();
+    let mut retried = HashSet::new();
     for line in text.lines() {
         let line = line.trim_start();
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('#') {
+            if retry
+                && let Some(key) = tagged(line, "# retry ", fingerprint)
+                && retried.insert(key.to_owned())
+            {
+                by_removal.remove(key);
+            }
             continue;
         }
         let mut parts = line.split_whitespace();
@@ -3938,20 +4197,59 @@ fn parse_bad_keys(text: &str, fingerprint: &str) -> HashSet<String> {
                 && is_hex(fp, 16)
             {
                 if fp == fingerprint {
-                    keys.insert(first.to_owned());
+                    let reason = line[first.len()..].trim_start()[second.len()..].trim_start();
+                    if reason.starts_with(removal_entry) {
+                        by_removal.insert(first.to_owned());
+                    } else {
+                        other.insert(first.to_owned());
+                    }
                 }
                 continue;
             }
             if is_hex(first, 16) && is_hex(second, 32) {
                 if first == fingerprint {
-                    keys.insert(second.to_owned());
+                    other.insert(second.to_owned());
                 }
                 continue;
             }
         }
-        keys.insert(first.to_owned());
+        other.insert(first.to_owned());
     }
-    keys
+    let only_removal: HashSet<String> = by_removal.difference(&other).cloned().collect();
+    other.extend(by_removal);
+    BadList { keys: other, by_removal: only_removal }
+}
+
+/// The key of a `<prefix><key> fp=<fingerprint> ...` line, if `line` is one under `fingerprint`.
+fn tagged<'a>(line: &'a str, prefix: &str, fingerprint: &str) -> Option<&'a str> {
+    let mut parts = line.trim_start().strip_prefix(prefix)?.split_whitespace();
+    let key = parts.next()?;
+    (parts.next()?.strip_prefix("fp=")? == fingerprint).then_some(key)
+}
+
+/// Whether `warm-bad.txt`'s pipelines left out after device removals are tried again when a
+/// later removal shows that leaving them out did not keep the device ([`retry_line`];
+/// `CLANCY_WARM_BAD_RETRY=0`: not, and the retry lines already written are not read). Read once.
+fn warm_bad_retry() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("CLANCY_WARM_BAD_RETRY").is_none() || clancy_core::switch::on("CLANCY_WARM_BAD_RETRY");
+        tracing::info!(
+            on,
+            "pipelines: warm-bad.txt's pipelines left out after device removals are tried again once when a removal \
+             comes without them (CLANCY_WARM_BAD_RETRY)"
+        );
+        on
+    })
+}
+
+/// The line that gives `key`'s pipeline, left out after device removals in two runs, another
+/// chance under `fingerprint` (`why`: the removal that came with it left out, in words): its
+/// removal entries and strikes above are read as gone ([`parse_bad_list`], [`has_strike`]), once
+/// per key and fingerprint. A comment line: older builds and readers with
+/// `CLANCY_WARM_BAD_RETRY=0` skip it.
+fn retry_line(key: &str, fingerprint: &str, why: &str) -> String {
+    format!("# retry {key} fp={fingerprint} left out after device removals, and the device was removed with it left out: {why}")
 }
 
 /// A first crash of `key`'s pipeline under `fingerprint` (`once`: what ended it, in words,
@@ -3961,13 +4259,27 @@ fn strike_line(key: &str, fingerprint: &str, once: &str, shaders: &str) -> Strin
     format!("# strike {key} fp={fingerprint} {once}: {shaders}")
 }
 
-/// Whether `listed` holds a strike for `key` under `fingerprint`.
+/// Whether `listed` holds a strike for `key` under `fingerprint`, below the first retry line of
+/// `key` ([`retry_line`]; above it with `CLANCY_WARM_BAD_RETRY=0`).
 fn has_strike(listed: &str, key: &str, fingerprint: &str) -> bool {
-    let tag = format!("fp={fingerprint}");
-    listed.lines().any(|line| {
-        let mut parts = line.trim_start().strip_prefix("# strike ").into_iter().flat_map(str::split_whitespace);
-        parts.next() == Some(key) && parts.next() == Some(tag.as_str())
-    })
+    has_strike_in(listed, key, fingerprint, warm_bad_retry())
+}
+
+fn has_strike_in(listed: &str, key: &str, fingerprint: &str, retry: bool) -> bool {
+    let (mut struck, mut retried) = (false, false);
+    for line in listed.lines() {
+        if tagged(line, "# strike ", fingerprint) == Some(key) {
+            struck = true;
+        } else if retry && !retried && tagged(line, "# retry ", fingerprint) == Some(key) {
+            (struck, retried) = (false, true);
+        }
+    }
+    struck
+}
+
+/// Whether `listed` already gave `key` its one retry under `fingerprint` ([`retry_line`]).
+fn retried_before(listed: &str, key: &str, fingerprint: &str) -> bool {
+    listed.lines().any(|line| tagged(line, "# retry ", fingerprint) == Some(key))
 }
 
 /// What a pipeline was in the middle of when a run was cut short, for [`note_bad_pipeline`].
@@ -4027,38 +4339,202 @@ fn note_bad_pipeline(key: &str, shaders: &str, what: Ended) {
 /// B580's driver removes the device while it compiles a mesh pipeline (#1151, #1154: eight or
 /// nine of them in the driver, two of them the same in both reports); a strike for each, and a
 /// second removal with the same one in the making leaves it out from the run after, which is
-/// what lets the run get past the load. A pipeline made by a title thread is not among them
-/// (only the workers' are noted).
+/// what lets the run get past the load. Those title threads make (in play) are noted as the
+/// workers' are: what each creation call is for is kept with the call (`super::blobs`). Before,
+/// the workers' jobs were read under a lock tried once, which the workers that the removal failed
+/// all take as they end their jobs: #1345 (B580, twelve mesh pipelines on twelve workers in the
+/// driver at the removal) noted none.
+///
+/// Where the driver faulted inside one of those creation calls (its compiler crashed on that
+/// thread, `super::blobs::driver_faults`), that pipeline alone is noted, and left out from the
+/// next run on at once ([`fault_line`]); the others in the making are not struck. #1343 (Arc B580,
+/// 1.9.9): `igc-default64.dll` faulted on one of four threads making pipelines, the device was
+/// removed 60 ms later, and the four were struck; six removals in two minutes, each striking the
+/// pipelines that happened to be in the making with the one that crashed.
+///
+/// A strike needs the removal to be possibly the creation's: where the device-removed data shows
+/// the card stopped inside a list of ours, the pipelines in the making take none
+/// ([`Removal::spares_strikes`]). And where a removal comes although this run left out pipelines
+/// for removal entries alone, with nothing to tie it to a creation, those get one more chance
+/// ([`retry_left_out`]): leaving them out did not keep the device.
 pub(crate) fn removed_while_making() {
     if warm_bad_disabled() || !guard_on() {
         return;
     }
-    let creating = super::blobs::creating_threads();
-    // Not waited for: the lock is held for a moment by a worker as it begins or ends a pipeline.
-    let jobs = match ACTIVE_JOBS.try_lock() {
-        Ok(jobs) => jobs,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => return,
-    };
-    let making: Vec<Arc<Pending>> = jobs
-        .iter()
-        .enumerate()
-        .filter_map(|(slot, job)| {
-            let thread = ACTIVE_THREADS.get(slot)?.load(Ordering::Relaxed);
-            job.as_ref().filter(|_| thread != 0 && creating.contains(&thread)).cloned()
-        })
-        .collect();
-    drop(jobs);
-    for p in &making {
-        note_bad_pipeline(&p.key, &format!("{:?}", p.shaders), Ended::Removal);
+    if removed_after_driver_fault() {
+        return;
     }
-    if !making.is_empty() {
+    let making = super::blobs::creating_pipelines();
+    let removal = Removal {
+        making: making.len(),
+        card_stopped: crate::host::card_stopped_in_a_list(),
+        lost_in_creation: super::blobs::lost_in_creation_within(FAULT_BEFORE_REMOVAL_US),
+    };
+    let spared = removal.spares_strikes(strike_stopped_list());
+    if let Some(why) = &spared {
+        let keys: Vec<&str> = making.iter().map(|(key, _)| key.as_str()).collect();
         tracing::error!(
             pipelines = making.len(),
-            "pipelines: the device was removed with these inside the driver's creation call, noted in {WARM_BAD_FILE} \
-             (one that is in it in two runs is left out from the next run on)"
+            ?keys,
+            "pipelines: the device was removed with these inside the driver's creation call, and not struck: {why} \
+             (CLANCY_STRIKE_STOPPED_LIST=1: struck as before)"
         );
+    } else {
+        for (key, what) in &making {
+            note_bad_pipeline(key, what, Ended::Removal);
+        }
+        if !making.is_empty() {
+            tracing::error!(
+                pipelines = making.len(),
+                "pipelines: the device was removed with these inside the driver's creation call, noted in {WARM_BAD_FILE} \
+                 (one that is in it in two runs is left out from the next run on)"
+            );
+        }
     }
+    if warm_bad_retry()
+        && let Some(why) = removal.came_anyway()
+    {
+        retry_left_out(&why);
+    }
+}
+
+/// What was going on at a device removal, for [`removed_while_making`] (no driver fault noted).
+struct Removal {
+    /// Title pipelines inside a creation call when the removal was found.
+    making: usize,
+    /// The list the card stopped inside, by the breadcrumbs ([`crate::host::card_stopped_in_a_list`]).
+    card_stopped: Option<String>,
+    /// Whether a creation came back failed for the lost device just before
+    /// ([`super::blobs::lost_in_creation_within`]): it was in the driver when the device went.
+    lost_in_creation: bool,
+}
+
+impl Removal {
+    /// Why the pipelines in the making take no strike (`strike_anyway`:
+    /// `CLANCY_STRIKE_STOPPED_LIST=1`), if they take none: the card stopped inside a list of
+    /// ours, and a pipeline in a creation call is in no list the card runs. #1389 (Arc B570, DRED
+    /// on): the card stopped at command 124 of 179, a dispatch, during the load, and three mesh
+    /// pipelines that had been in the driver for 340 to 500 ms were struck.
+    fn spares_strikes(&self, strike_anyway: bool) -> Option<String> {
+        let at = self.card_stopped.as_deref().filter(|_| !strike_anyway && self.making > 0)?;
+        Some(format!(
+            "the card stopped inside a list of ours ({at}, by the device-removed data), and a pipeline in the \
+             making is in no list the card runs"
+        ))
+    }
+
+    /// Why this removal says nothing against the pipelines left out of this run for removals
+    /// alone, if it says nothing: it came with them left out, and the card stopped inside a list,
+    /// or no title pipeline was in the driver (none in a creation call, none come back failed for
+    /// the lost device). #1400 (Arc B580): three pipelines left out after removals in earlier runs,
+    /// and the device removed with no creation running.
+    fn came_anyway(&self) -> Option<String> {
+        if let Some(at) = &self.card_stopped {
+            return Some(format!("the card stopped inside a list of ours ({at})"));
+        }
+        (self.making == 0 && !self.lost_in_creation).then(|| "no pipeline was being made".to_owned())
+    }
+}
+
+/// Whether the pipelines in the making at a removal are struck even when the card stopped inside
+/// a list of ours (`CLANCY_STRIKE_STOPPED_LIST=1`, as before 1.10). Read once.
+fn strike_stopped_list() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = clancy_core::switch::on("CLANCY_STRIKE_STOPPED_LIST");
+        tracing::info!(
+            on,
+            "pipelines: those in the making at a device removal are struck even when the card stopped inside a \
+             list of ours (CLANCY_STRIKE_STOPPED_LIST)"
+        );
+        on
+    })
+}
+
+/// The device was removed although this run left out pipelines for removal entries alone, and
+/// nothing ties the removal to the pipelines in the making (`why`, [`Removal::came_anyway`]):
+/// each gets its one retry under the fingerprint ([`retry_line`]), and is made again from the
+/// next run on. One retried before stays out.
+fn retry_left_out(why: &str) {
+    let left_out: Vec<String> = std::mem::take(&mut *LEFT_OUT_BY_REMOVAL.lock().unwrap_or_else(|e| e.into_inner()))
+        .into_iter()
+        .collect();
+    if left_out.is_empty() {
+        return;
+    }
+    let Some(dir) = super::blobs::dir() else {
+        return;
+    };
+    let path = dir.join(WARM_BAD_FILE);
+    let listed = std::fs::read_to_string(&path).unwrap_or_default();
+    let fingerprint = warm_fingerprint();
+    let (again, kept): (Vec<&String>, Vec<&String>) =
+        left_out.iter().partition(|key| !retried_before(&listed, key, &fingerprint));
+    for key in &again {
+        if let Err(e) = append_line(&path, &retry_line(key, &fingerprint, why)) {
+            tracing::warn!(error = %e, path = %path.display(), "pipelines: the retry could not be noted for later runs");
+        }
+    }
+    tracing::error!(
+        retried = ?again,
+        kept_out = ?kept,
+        "pipelines: the device was removed with these left out for earlier removals ({why}): those retried are \
+         made again from the next run on, those retried once before stay out (CLANCY_WARM_BAD_RETRY=0: none retried)"
+    );
+}
+
+/// How long before a removal is found a creation call the driver faulted in may have ended and
+/// still be taken for its cause ([`removed_after_driver_fault`]): #1343 found the removal 60 ms
+/// after the fault.
+const FAULT_BEFORE_REMOVAL_US: u64 = 5_000_000;
+
+/// For [`removed_while_making`]: the pipelines whose creation the driver faulted in shortly
+/// before the removal was found are noted in `warm-bad.txt`, each left out from the next run on;
+/// true if there was one (the others in the making are then not struck).
+fn removed_after_driver_fault() -> bool {
+    let faults = super::blobs::driver_faults(FAULT_BEFORE_REMOVAL_US);
+    if faults.is_empty() {
+        return false;
+    }
+    let fingerprint = warm_fingerprint();
+    let dir = super::blobs::dir();
+    let mut noted = 0usize;
+    for f in &faults {
+        tracing::error!(
+            thread = f.thread,
+            at = %f.at,
+            pipeline = %f.key,
+            creation = %f.name,
+            "pipelines: the driver faulted inside this pipeline's creation call before the device was removed"
+        );
+        if f.key.is_empty() {
+            continue;
+        }
+        bad_keys(|keys| keys.insert(f.key.clone()));
+        if let Some(dir) = dir {
+            let path = dir.join(WARM_BAD_FILE);
+            if let Err(e) = append_line(&path, &fault_line(&f.key, &fingerprint, &f.at, &f.name)) {
+                tracing::warn!(error = %e, path = %path.display(), "pipelines: the crash could not be noted for later runs");
+            }
+        }
+        noted += 1;
+    }
+    if noted == 0 {
+        return false;
+    }
+    tracing::error!(
+        pipelines = noted,
+        "pipelines: the device was removed after the driver faulted making these; noted in {WARM_BAD_FILE} and \
+         left out from the next run on (the others in the making are not struck; CLANCY_COMPILER_GUARD=0: not noted)"
+    );
+    true
+}
+
+/// The `warm-bad.txt` entry of `key`'s pipeline, whose creation the driver faulted in (`at`,
+/// module+offset; `what`: its blob's name and shaders) before the device was removed: an entry at
+/// once, not a strike ([`bad_line`]): the fault was on the thread making it.
+fn fault_line(key: &str, fingerprint: &str, at: &str, what: &str) -> String {
+    format_bad_entry(key, fingerprint, &format!("the driver faulted making it at {at}: {what}"))
 }
 
 /// Appends `line` to the list at `path` on a line of its own, in one write. A run that ended
@@ -4090,8 +4566,12 @@ fn a_line_cut_off_before_its_end_keeps_the_next_entry_on_its_own() {
 }
 
 fn bad_keys<R>(f: impl FnOnce(&mut HashSet<String>) -> R) -> R {
-    let mut keys = BAD_KEYS.lock().unwrap_or_else(|e| e.into_inner());
-    let keys = keys.get_or_insert_with(|| {
+    bad_list(|list| f(&mut list.keys))
+}
+
+fn bad_list<R>(f: impl FnOnce(&mut BadList) -> R) -> R {
+    let mut list = BAD_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    let list = list.get_or_insert_with(|| {
         if warm_bad_disabled() {
             return Default::default();
         }
@@ -4101,9 +4581,15 @@ fn bad_keys<R>(f: impl FnOnce(&mut HashSet<String>) -> R) -> R {
         if listed.is_empty() {
             return Default::default();
         }
-        parse_bad_keys(&listed, &warm_fingerprint())
+        parse_bad_list(&listed, &warm_fingerprint(), warm_bad_retry())
     });
-    f(keys)
+    f(list)
+}
+
+/// Whether `key`'s pipeline is left out by `warm-bad.txt`, and then whether for removal entries
+/// alone ([`BadList::by_removal`]).
+fn bad_entry(key: &str) -> Option<bool> {
+    bad_list(|list| list.keys.contains(key).then(|| list.by_removal.contains(key)))
 }
 
 fn is_bad_key(key: &str) -> bool {
@@ -4112,7 +4598,7 @@ fn is_bad_key(key: &str) -> bool {
 
 /// Whether the driver's compiler crashes are caught
 /// (`CLANCY_COMPILER_GUARD=0`: not).
-fn guard_on() -> bool {
+pub(super) fn guard_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("CLANCY_COMPILER_GUARD").map_or(true, |v| v.trim() != "0"))
 }
@@ -4134,9 +4620,6 @@ static CRASHED: [AtomicBool; MAX_SLOTS] = [const { AtomicBool::new(false) }; MAX
 static FAULT_ADDR: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
 static FAULT_RIP: [AtomicU64; MAX_SLOTS] = [const { AtomicU64::new(0) }; MAX_SLOTS];
 static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
-/// Per worker slot: the Windows id of the thread that is making a pipeline there now (0: none),
-/// to tell which of them are inside the driver's creation call ([`removed_while_making`]).
-static ACTIVE_THREADS: [std::sync::atomic::AtomicU32; MAX_SLOTS] = [const { std::sync::atomic::AtomicU32::new(0) }; MAX_SLOTS];
 /// The event the handler signals (a Win32 handle).
 static CRASH_EVENT: AtomicUsize = AtomicUsize::new(0);
 /// What each slot's worker is making. Never locked by the handler.
@@ -4162,7 +4645,6 @@ impl Compile {
                 jobs.resize(MAX_SLOTS, None);
             }
             jobs[slot] = Some(p.clone());
-            ACTIVE_THREADS[slot].store(crate::host::thread_id(), Ordering::Relaxed);
             COMPILING.set(true);
         }
         Compile { slot }
@@ -4172,7 +4654,6 @@ impl Compile {
 impl Drop for Compile {
     fn drop(&mut self) {
         if COMPILING.replace(false) && self.slot < MAX_SLOTS {
-            ACTIVE_THREADS[self.slot].store(0, Ordering::Relaxed);
             let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(job) = jobs.get_mut(self.slot) {
                 *job = None;
@@ -5255,6 +5736,17 @@ mod tests {
     }
 
     #[test]
+    fn a_long_wait_says_its_pipelines_making() {
+        // A worker that began 40 ms before the wait and loaded the blob in 12.5 ms,
+        // the wait ending 1,040 ms after the making began.
+        assert_eq!(making_of(1_000, 41_000, 1_041_000, (12_500 << 2) | 1), (40.0, 1040.0, "load", 12.5));
+        // Made by the waiting thread itself, begun 0.5 ms after the wait, compiled.
+        assert_eq!(making_of(41_500, 41_000, 241_500, (200_000 << 2) | 2), (-0.5, 200.0, "make", 200.0));
+        // Not begun (answered without a making) and no driver call.
+        assert_eq!(making_of(0, 41_000, 90_000, 0), (0.0, 0.0, "none", 0.0));
+    }
+
+    #[test]
     fn workers_are_raised_only_while_the_title_is_held_and_only_if_asked() {
         assert!(raised_now(true, true));
         assert!(!raised_now(false, true));
@@ -5298,6 +5790,17 @@ mod tests {
         assert!(drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1));
         assert!(!drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES));
         assert!(!drawn_commit_headroom_low(16 << 30));
+    }
+
+    #[test]
+    fn a_low_commit_sample_lets_go_of_the_translations_code_only_under_the_guard() {
+        // Each 30-second sample under the floor asks again, so code had again since goes too.
+        assert!(low_sample_releases_code(true, DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1));
+        assert!(low_sample_releases_code(true, 0));
+        // Headroom back over the floor: the guard stays paused, nothing more is let go.
+        assert!(!low_sample_releases_code(true, DRAWN_LOW_COMMIT_HEADROOM_BYTES));
+        // Drawn pipelines not kept: no guard, no release by commit.
+        assert!(!low_sample_releases_code(false, 0));
     }
 
     #[test]
@@ -5415,6 +5918,127 @@ mod tests {
         assert_eq!(crash, format!("# strike {key} fp={fp} ended the compiler once: {shaders}"));
         let twice = bad_line(&format!("{crash}\n"), key, fp, shaders, Ended::Compiler);
         assert_eq!(twice, format!("{key} fp={fp} ended the compiler in two runs: {shaders}"));
+    }
+
+    /// #1343: the driver's compiler faulted on the thread making one of four pipelines; that one
+    /// is an entry at once (left out from the next run on), with no strike before it.
+    #[test]
+    fn a_pipeline_the_driver_faulted_making_is_left_out_at_once() {
+        let key = "4bcf1876a1e6ad513b11de8b495e6abc";
+        let fp = "8899aabbccddeeff";
+        let line = fault_line(
+            key,
+            fp,
+            "igc-default64.dll+0x79341f",
+            "4bcf1876a1e6ad51 [vertex 0260409b066ffdbe, pixel 3035313d3adefa69]",
+        );
+        assert!(!line.starts_with('#'), "{line}");
+        assert_eq!(line.split(' ').next(), Some(key));
+        assert!(line.contains("the driver faulted making it at igc-default64.dll+0x79341f"), "{line}");
+        assert_eq!(parse_bad_keys(&format!("{line}\n"), fp), HashSet::from([key.to_owned()]));
+        // A translator or driver update tries it again.
+        assert!(parse_bad_keys(&line, "0011223344556677").is_empty());
+    }
+
+    /// #1389 (Arc B570, DRED on): the card stopped at command 124 of 179 (a dispatch) with three
+    /// mesh pipelines in the driver; none is struck. With nothing in the breadcrumbs (DRED off,
+    /// or every list ran to its end, as in #1292 and #1341), the strike stays.
+    #[test]
+    fn a_card_stopped_inside_a_list_strikes_none_of_the_pipelines_in_the_making() {
+        let b570 = Removal { making: 3, card_stopped: Some("command 124 of 179 (op 6)".to_owned()), lost_in_creation: true };
+        let why = b570.spares_strikes(false).expect("spared");
+        assert!(why.contains("command 124 of 179 (op 6)"), "{why}");
+        // CLANCY_STRIKE_STOPPED_LIST=1: struck as before.
+        assert_eq!(b570.spares_strikes(true), None);
+        // No breadcrumbs to say where the card was: struck as before.
+        let blind = Removal { making: 3, card_stopped: None, lost_in_creation: false };
+        assert_eq!(blind.spares_strikes(false), None);
+        // Nothing in the making: nothing to spare.
+        let none = Removal { making: 0, card_stopped: Some("command 124 of 179 (op 6)".to_owned()), lost_in_creation: false };
+        assert_eq!(none.spares_strikes(false), None);
+    }
+
+    /// When a removal says nothing against the pipelines left out for earlier removals.
+    #[test]
+    fn a_removal_with_nothing_in_the_driver_or_a_card_stopped_in_a_list_came_anyway() {
+        // #1400 (Arc B580): "pipelines: no creation running", three left out.
+        let b580 = Removal { making: 0, card_stopped: None, lost_in_creation: false };
+        assert_eq!(b580.came_anyway().as_deref(), Some("no pipeline was being made"));
+        // A creation came back failed for the lost device: it was in the driver as the device went.
+        let found_by_creation = Removal { making: 0, card_stopped: None, lost_in_creation: true };
+        assert_eq!(found_by_creation.came_anyway(), None);
+        // Pipelines in the making, no breadcrumbs: they may be the cause.
+        let making = Removal { making: 2, card_stopped: None, lost_in_creation: false };
+        assert_eq!(making.came_anyway(), None);
+        // The card stopped inside a list: whatever was in the making.
+        let stopped = Removal { making: 2, card_stopped: Some("command 124 of 179 (op 6)".to_owned()), lost_in_creation: true };
+        assert!(stopped.came_anyway().is_some_and(|w| w.contains("command 124 of 179")));
+    }
+
+    /// #1400: a pipeline left out after removals in two runs is tried again once the device is
+    /// removed with it left out; struck in two later runs, it is out again, and a second retry
+    /// line does not take it back. Entries of the compiler, of a driver fault and bare keys are
+    /// never taken back.
+    #[test]
+    fn a_pipeline_left_out_for_removals_alone_gets_one_retry() {
+        let key = "553d9728ed48e498a39311cdf0f6efac";
+        let fp = "8899aabbccddeeff";
+        let shaders = "[mesh da22b2adfd4f76d3, pixel d4f7cbbbf181e452]";
+        let mut file = String::new();
+        for _ in 0..2 {
+            let line = bad_line(&file, key, fp, shaders, Ended::Removal);
+            file.push_str(&format!("{line}\n"));
+        }
+        let list = parse_bad_list(&file, fp, true);
+        assert_eq!(list.keys, HashSet::from([key.to_owned()]));
+        assert_eq!(list.by_removal, HashSet::from([key.to_owned()]));
+        assert!(!retried_before(&file, key, fp));
+
+        // The removal with it left out: retried, made again, its strikes forgotten.
+        file.push_str(&format!("{}\n", retry_line(key, fp, "no pipeline was being made")));
+        assert!(retried_before(&file, key, fp));
+        assert!(parse_bad_list(&file, fp, true).keys.is_empty());
+        assert!(!has_strike_in(&file, key, fp, true));
+        // CLANCY_WARM_BAD_RETRY=0: the retry line is not read.
+        assert_eq!(parse_bad_list(&file, fp, false).keys, HashSet::from([key.to_owned()]));
+        assert!(has_strike_in(&file, key, fp, false));
+        // Another fingerprint's retry line takes nothing back.
+        let other_fp = format!("{}{}\n", file.replace(&retry_line(key, fp, "no pipeline was being made"), ""), retry_line(key, "0011223344556677", "x"));
+        assert_eq!(parse_bad_list(&other_fp, fp, true).keys, HashSet::from([key.to_owned()]));
+
+        // In the making at a removal again: a strike first (the old ones are gone), then the entry.
+        let first = bad_line(&file, key, fp, shaders, Ended::Removal);
+        assert!(first.starts_with("# strike "), "{first}");
+        file.push_str(&format!("{first}\n"));
+        let second = bad_line(&file, key, fp, shaders, Ended::Removal);
+        assert!(!second.starts_with('#'), "{second}");
+        file.push_str(&format!("{second}\n"));
+        // A second retry line is not read: it stays out under this fingerprint.
+        file.push_str(&format!("{}\n", retry_line(key, fp, "no pipeline was being made")));
+        assert_eq!(parse_bad_list(&file, fp, true).keys, HashSet::from([key.to_owned()]));
+
+        // Other kinds of entries are not taken back, nor counted as removal ones.
+        let compiler = "0123456789abcdef0123456789abcdef";
+        let faulted = "4bcf1876a1e6ad513b11de8b495e6abc";
+        let both = "10837189576e9c64bb0020eada6c0bd9";
+        let text = [
+            format_bad_entry(compiler, fp, &format!("ended the compiler in two runs: {shaders}")),
+            fault_line(faulted, fp, "igc-default64.dll+0x79341f", shaders),
+            format_bad_entry(both, fp, &format!("was being made when the device was removed, in two runs: {shaders}")),
+            format_bad_entry(both, fp, &format!("ended the compiler in two runs: {shaders}")),
+            "manual-skip-key reason".to_owned(),
+            retry_line(compiler, fp, "x"),
+            retry_line(faulted, fp, "x"),
+            retry_line(both, fp, "x"),
+            retry_line("manual-skip-key", fp, "x"),
+        ]
+        .join("\n");
+        let list = parse_bad_list(&text, fp, true);
+        assert_eq!(
+            list.keys,
+            HashSet::from([compiler.to_owned(), faulted.to_owned(), both.to_owned(), "manual-skip-key".to_owned()])
+        );
+        assert!(list.by_removal.is_empty());
     }
 
     #[test]

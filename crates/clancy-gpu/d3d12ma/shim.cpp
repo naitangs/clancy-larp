@@ -538,11 +538,15 @@ extern "C" UINT64 clancy_d3d12ma_oldest_empty_ms(Heaps* heaps) {
 
 // Gives empty heaps back to the driver until the pools together hold `max_bytes` of them or
 // fewer, the one empty the longest first, whichever pool holds it. Cheap while they hold no more.
-extern "C" void clancy_d3d12ma_keep_empty(Heaps* heaps, UINT64 max_bytes) {
+// A heap empty for less than `min_age_ms` stays (over the ceiling) until a later call: then so do
+// all the others, which emptied after it. 0: any age goes.
+extern "C" void clancy_d3d12ma_keep_empty(Heaps* heaps, UINT64 max_bytes, UINT64 min_age_ms) {
     while (clancy_d3d12ma_empty_bytes(heaps) > max_bytes) {
         UINT64 since = 0;
         D3D12MA::Pool* oldest = oldest_empty(heaps, &since);
-        if (oldest == nullptr || !oldest->ReleaseOldestEmptyBlock()) break;
+        if (oldest == nullptr) break;
+        if (min_age_ms != 0 && GetTickCount64() - since < min_age_ms) break;
+        if (!oldest->ReleaseOldestEmptyBlock()) break;
     }
 }
 

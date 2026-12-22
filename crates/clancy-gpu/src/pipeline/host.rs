@@ -590,6 +590,12 @@ impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
         stage_translation(&self.shader, self.quad, self.unreplaced).expect("host pipelines are made from translated shaders")
     }
+
+    /// Its host code (DXIL), translated again if `super::release_code` let it
+    /// go ([`Shader::dxil`]). Hold the `Arc` while a description points at it.
+    pub(crate) fn dxil(&self) -> Result<Arc<[u8]>, String> {
+        self.shader.dxil(self.translated(), self.quad)
+    }
 }
 
 /// What a stage runs of `s`: its quad mask variant, its own translation in
@@ -1138,6 +1144,15 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        // Each stage's code, held until the pipeline is made: `super::release_code` may let its
+        // translation's copy go meanwhile.
+        let codes = match bound.iter().map(Stage::dxil).collect::<Result<Vec<_>, _>>() {
+            Ok(codes) => codes,
+            Err(e) => {
+                tracing::info!(error = %e, ?shaders, "host pipeline: not made, a stage's code could not be had again");
+                return None;
+            }
+        };
         let root_stages = RootStages {
             compute: compute.is_some(),
             mesh: mesh.is_some(),
@@ -1156,17 +1171,14 @@ impl HostPipeline {
         // Only names the cached blobs from here on.
         root_blob.extend(places);
         let code = |i: usize| {
-            bound.get(i).map(Stage::translated).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                },
-            )
+            codes.get(i).map_or(D3D12_SHADER_BYTECODE::default(), |c| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: c.as_ptr().cast(),
+                BytecodeLength: c.len(),
+            })
         };
         // The same code as bytes for the pipeline's name on disk, borrowed
         // (a stage's DXIL runs to hundreds of kilobytes).
-        let dxil = |i: usize| code_slice(bound.get(i).map(Stage::translated));
+        let dxil = |i: usize| code_slice(codes.get(i));
         if compute.is_some() {
             let wants_omm = crate::rt_hw::omm_pipelines()
                 && (bound[0].plan.structures || bound[0].heap_structures);
@@ -1313,9 +1325,7 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = bound.get(1).map(Stage::translated);
-            let vs = &bound[0].translated().host.dxil;
-            match clancy_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            match clancy_shader::emit::rect_list_gs(&codes[0], codes.get(1).map(|c| &c[..])) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
@@ -1703,11 +1713,11 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of a stage's shader code, borrowed from its translation (none
-/// for an absent stage): what [`HostPipeline::new`]'s `code` points the
-/// description at.
-fn code_slice(t: Option<&Translated>) -> &[u8] {
-    t.map_or(&[], |t| &t.host.dxil[..])
+/// The bytes of a stage's shader code, borrowed from what [`Stage::dxil`]
+/// gave (none for an absent stage): what [`HostPipeline::new`]'s `code`
+/// points the description at.
+fn code_slice(code: Option<&Arc<[u8]>>) -> &[u8] {
+    code.map_or(&[], |c| &c[..])
 }
 
 /// The stages a pipeline runs, for its root signature's flags ([`root_flags`]).
@@ -2039,23 +2049,25 @@ mod unreplaced_tests {
     use std::sync::{Arc, OnceLock};
 
     fn translated(tag: u8, replaced: bool) -> Translated {
+        let mut host = clancy_shader::emit::HostShader {
+            stage: clancy_shader::HwStage::Ps,
+            dxil: vec![0x44, 0x58, 0x42, 0x43, tag],
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        };
         Translated {
-            host: clancy_shader::emit::HostShader {
-                stage: clancy_shader::HwStage::Ps,
-                dxil: vec![0x44, 0x58, 0x42, 0x43, tag],
-                user_data: Vec::new(),
-                samplers: Vec::new(),
-                static_samplers: Vec::new(),
-                root_cbvs: Vec::new(),
-                root_srvs: Vec::new(),
-                root_uavs: Vec::new(),
-                root_indexed_views: Vec::new(),
-                half_views: Vec::new(),
-                half_accesses: 0,
-                lds_meetings: [0, 0],
-                constant_reads: Vec::new(),
-                slot_views: Vec::new(),
-            },
+            code: super::super::Code::take(&mut host),
+            host,
             used: Vec::new(),
             stores: false,
             stores_by_address: false,
@@ -2096,8 +2108,9 @@ mod unreplaced_tests {
     #[test]
     fn a_stage_without_its_replacement_runs_its_own_translation() {
         let s = shader(translated(1, true), Some(translated(2, false)));
-        assert_eq!(stage_translation(&s, false, false).unwrap().host.dxil[4], 1);
-        assert_eq!(stage_translation(&s, false, true).unwrap().host.dxil[4], 2);
+        let code = |unreplaced| stage_translation(&s, false, unreplaced).unwrap().code.resident().unwrap()[4];
+        assert_eq!(code(false), 1);
+        assert_eq!(code(true), 2);
         let stage = Stage {
             shader: s.clone(),
             user_data: None,
@@ -2112,6 +2125,9 @@ mod unreplaced_tests {
         };
         assert!(!stage.translated().replaced);
         assert!(std::ptr::eq(stage.translated(), s.unreplaced().unwrap()));
+        // What draws read keeps no code; the stage's code is the translation's own.
+        assert!(stage.translated().host.dxil.is_empty());
+        assert_eq!(stage.dxil().unwrap()[4], 2);
     }
 
     #[test]

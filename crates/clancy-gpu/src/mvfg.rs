@@ -13,7 +13,7 @@
 //! depth and motion vectors, copied at the end of each generation into textures of its own. The first frame after it
 //! is made, or after a reset, has no frame before: the generated frames are the title's picture.
 //!
-//! The passes are recorded on [`crate::dlssfg`]'s list, with a root signature, pipelines and a shader-visible heap of
+//! The passes are recorded on [`crate::dlssfg`]'s list, with root signatures, pipelines and a shader-visible heap of
 //! their own; the shaders are compiled by `D3DCompile` when the first context is made (`crate::host::compile`,
 //! cs_5_1). A failure there makes no context, and [`crate::dlssfg`] says why.
 //!
@@ -41,7 +41,8 @@ const LEVELS: usize = 6;
 const TABLE: u32 = 16;
 const SRVS: u32 = 6;
 
-/// Tables in our heap, used as a ring: each lasts until its list has run.
+/// Tables per ring. A depth pass uses the corresponding slot in the second ring so that
+/// adding one never shortens the lifetime of a generated frame's descriptors.
 const TABLES: u32 = 96;
 
 /// The constants' 32-bit values (`Constants` in the shader).
@@ -56,7 +57,32 @@ const DOWN: usize = 4;
 const UP: usize = 5;
 const RESOLVE: usize = 6;
 const INTERFACE: usize = 7;
+/// Made apart from the others, with its own root signature: one that fails leaves it out alone ([`Shared::scale`]).
+const SCALE_DEPTH: usize = 8;
 const PASSES: usize = 8;
+
+// DISPLAY_RESOLUTION_MV changes only the motion grid. MVFG loads depth and motion at the same
+// integer coordinates, so map depth to that grid once, before both generation and the history copy.
+// Point sampling preserves depth discontinuities. The active rectangle can be smaller than the texture.
+const SCALE_DEPTH_SOURCE: &str = r#"
+cbuffer Sizes : register(b0) { uint2 grid; uint2 depthSize; };
+Texture2D<float> depth : register(t0);
+RWTexture2D<float> scaled : register(u0);
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= grid)) return;
+    uint2 q = ((2u * id.xy + 1u) * depthSize) / (2u * grid);
+    scaled[id.xy] = depth.Load(int3(q, 0));
+}
+"#;
+
+#[cfg(test)]
+#[test]
+fn display_motion_depth_pass_compiles() {
+    let code = crate::host::compile(SCALE_DEPTH_SOURCE, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+        .expect("the depth pass must compile for cs_5_1");
+    assert!(!code.is_empty());
+}
 
 // The shader's flags.
 const F_DEPTH_INVERTED: u32 = 1;
@@ -118,8 +144,9 @@ pub(crate) struct Frame<'a> {
     pub outputs: &'a [ID3D12Resource],
     pub size: [u32; 2],
     pub format: DXGI_FORMAT,
-    /// The part of the depth and motion vectors in use, and the vectors' scale to its pixels.
+    /// The motion grid and the active depth rectangle, equal unless the vectors are at display resolution.
     pub render: [u32; 2],
+    pub depth_size: [u32; 2],
     pub vectors_scale: [f32; 2],
     /// The two plane distances, in the title's order.
     pub planes: [f32; 2],
@@ -127,9 +154,12 @@ pub(crate) struct Frame<'a> {
     pub reset: bool,
 }
 
-/// The root signature, the pipelines and the heap, made once for the run.
+/// The root signatures, the pipelines and the heap, made once for the run.
 struct Shared {
     root: ID3D12RootSignature,
+    /// The depth pass's root signature and pipeline ([`SCALE_DEPTH`]); None if either could not be made, and then the
+    /// depth is never taken to the motion grid ([`depth_pass_ready`]).
+    scale: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
     pipelines: Vec<ID3D12PipelineState>,
     views: ID3D12DescriptorHeap,
     cpu: usize,
@@ -148,32 +178,133 @@ fn shared(device: &ID3D12Device) -> Result<&'static Shared, String> {
     SHARED.get_or_init(|| Shared::new(device)).as_ref().map_err(Clone::clone)
 }
 
+/// Compiles `source` (cs_5_1) and makes its pipeline with `root`; Err names pass `pass`.
+fn pipeline(device: &ID3D12Device, source: &str, root: &ID3D12RootSignature, pass: usize) -> Result<ID3D12PipelineState, String> {
+    let code = crate::host::compile(source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+        .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
+    // SAFETY: the description points at the live code and root signature through the call.
+    unsafe {
+        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        })
+    }
+    .map_err(|e| format!("its pass {pass}'s pipeline ({e})"))
+}
+
+/// The depth pass, if it could be made: one that could not is said and left out, and the other passes (MVFG's and
+/// the interface's) stay.
+fn optional_pass<T>(made: Result<T, String>) -> Option<T> {
+    match made {
+        Ok(pass) => Some(pass),
+        Err(why) => {
+            tracing::warn!(
+                "MVFG frame generation: the depth pass to the motion grid could not be made ({why}); sized by the depth, \
+                 as with CLANCY_MVFG_MOTION_GRID=0"
+            );
+            None
+        }
+    }
+}
+
+/// Whether the depth can be taken to the motion grid: MVFG's passes made, the depth pass among them. Makes them if
+/// they are not yet (as the first context does).
+pub(crate) fn depth_pass_ready() -> bool {
+    crate::host::host().is_some_and(|host| shared(&host.device).is_ok_and(|s| s.scale.is_some()))
+}
+
+/// Whether a frame's depth of `depth_size` is taken to the motion grid `grid` first: where they differ, which needs
+/// the depth pass (`ready`); Err if it is needed and missing.
+fn scales_depth(depth_size: [u32; 2], grid: [u32; 2], ready: bool) -> Result<bool, String> {
+    match (depth_size != grid, ready) {
+        (false, _) => Ok(false),
+        (true, true) => Ok(true),
+        (true, false) => Err(format!(
+            "the depth ({}x{}) is not at the motion grid ({}x{}) and there is no depth pass",
+            depth_size[0], depth_size[1], grid[0], grid[1]
+        )),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_missing_depth_pass_is_left_out_alone() {
+    assert_eq!(optional_pass(Ok(7)), Some(7));
+    assert_eq!(optional_pass::<u32>(Err("no pipeline".into())), None);
+    // Without the pass only a depth already at the grid is taken.
+    assert_eq!(scales_depth([1920, 1080], [1920, 1080], false), Ok(false));
+    assert_eq!(scales_depth([1280, 720], [1920, 1080], true), Ok(true));
+    assert!(scales_depth([1280, 720], [1920, 1080], false).unwrap_err().contains("no depth pass"));
+}
+
+const fn ranges(srvs: u32, uavs: u32) -> [D3D12_DESCRIPTOR_RANGE; 2] {
+    let srv = D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: srvs,
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: 0,
+    };
+    let uav = D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+        NumDescriptors: uavs,
+        OffsetInDescriptorsFromTableStart: srvs,
+        ..srv
+    };
+    [srv, uav]
+}
+
+const FRAME_RANGES: [D3D12_DESCRIPTOR_RANGE; 2] = ranges(SRVS, TABLE - SRVS);
+// Tier 1 requires every covered view to be populated, Tier 2 every covered UAV.
+static DEPTH_RANGES: [D3D12_DESCRIPTOR_RANGE; 2] = ranges(1, 1);
+const DEPTH_TABLE: u32 = DEPTH_RANGES[0].NumDescriptors + DEPTH_RANGES[1].NumDescriptors;
+const DEPTH_CONSTANTS: u32 = 4;
+
+fn root_params(ranges: &'static [D3D12_DESCRIPTOR_RANGE; 2], constants: u32) -> [D3D12_ROOT_PARAMETER; 2] {
+    [
+        crate::host::root_param_constants(0, constants),
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: ranges.len() as u32,
+                    pDescriptorRanges: ranges.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ]
+}
+
+fn depth_params() -> [D3D12_ROOT_PARAMETER; 2] {
+    root_params(&DEPTH_RANGES, DEPTH_CONSTANTS)
+}
+
+#[cfg(test)]
+#[test]
+fn scale_depth_table_covers_only_the_two_written_views() {
+    // The point load reads t0 and writes u0, with no gaps or unused entries on any binding tier.
+    let [sizes, views] = depth_params();
+    assert_eq!(sizes.ParameterType, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
+    assert_eq!(views.ParameterType, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE);
+    // SAFETY: the tags above select these union members. root_params takes static ranges.
+    let (constants, table) = unsafe { (sizes.Anonymous.Constants, views.Anonymous.DescriptorTable) };
+    assert_eq!((constants.ShaderRegister, constants.RegisterSpace, constants.Num32BitValues), (0, 0, 4));
+    assert_eq!(table.NumDescriptorRanges, 2);
+    assert_eq!(DEPTH_TABLE, 2);
+    assert_eq!(table.pDescriptorRanges, DEPTH_RANGES.as_ptr());
+    let [srv, uav] = DEPTH_RANGES;
+    for (range, kind, slot) in [(srv, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0), (uav, D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1)] {
+        assert_eq!(range.RangeType, kind);
+        assert_eq!((range.RegisterSpace, range.BaseShaderRegister), (0, 0));
+        assert_eq!((range.OffsetInDescriptorsFromTableStart, range.NumDescriptors), (slot, 1));
+    }
+}
+
 impl Shared {
     fn new(device: &ID3D12Device) -> Result<Shared, String> {
-        let range = |kind, count, at| D3D12_DESCRIPTOR_RANGE {
-            RangeType: kind,
-            NumDescriptors: count,
-            BaseShaderRegister: 0,
-            RegisterSpace: 0,
-            OffsetInDescriptorsFromTableStart: at,
-        };
-        let ranges = [
-            range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, SRVS, 0),
-            range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, TABLE - SRVS, SRVS),
-        ];
-        let params = [
-            crate::host::root_param_constants(0, CONSTANTS),
-            D3D12_ROOT_PARAMETER {
-                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-                Anonymous: D3D12_ROOT_PARAMETER_0 {
-                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
-                        NumDescriptorRanges: ranges.len() as u32,
-                        pDescriptorRanges: ranges.as_ptr(),
-                    },
-                },
-                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-            },
-        ];
+        let params = root_params(&FRAME_RANGES, CONSTANTS);
         let sampler = D3D12_STATIC_SAMPLER_DESC {
             Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
             AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
@@ -207,7 +338,7 @@ impl Shared {
             let views: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
-                    NumDescriptors: TABLE * TABLES,
+                    NumDescriptors: (TABLE + DEPTH_TABLE) * TABLES,
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                     NodeMask: 0,
                 })
@@ -217,21 +348,21 @@ impl Shared {
         let started = std::time::Instant::now();
         let mut pipelines = Vec::with_capacity(PASSES);
         for pass in 0..PASSES {
-            let source = format!("#define PASS {pass}\n{SOURCE}");
-            let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
-                .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
-            // SAFETY: the description points at the live code and root signature through the call.
-            let pso = unsafe {
-                device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::transmute_copy(&root),
-                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
-                    ..Default::default()
-                })
-            }
-            .map_err(|e| format!("its pass {pass}'s pipeline ({e})"))?;
-            pipelines.push(pso);
+            pipelines.push(pipeline(device, &format!("#define PASS {pass}\n{SOURCE}"), &root, pass)?);
         }
-        tracing::info!(ms = started.elapsed().as_millis() as u64, "MVFG frame generation: {PASSES} passes compiled");
+        let scale = optional_pass(
+            crate::host::root_signature_from_params(device, &depth_params())
+                .map_err(|e| format!("its depth root signature ({e})"))
+                .and_then(|depth_root| {
+                    let pso = pipeline(device, SCALE_DEPTH_SOURCE, &depth_root, SCALE_DEPTH)?;
+                    Ok((depth_root, pso))
+                }),
+        );
+        tracing::info!(
+            ms = started.elapsed().as_millis() as u64,
+            depth_pass = scale.is_some(),
+            "MVFG frame generation: {PASSES} passes compiled"
+        );
         // SAFETY: plain queries of a live heap and device.
         unsafe {
             Ok(Shared {
@@ -240,6 +371,7 @@ impl Shared {
                 step: device.GetDescriptorHandleIncrementSize(kind),
                 views,
                 root,
+                scale,
                 pipelines,
                 next: AtomicU32::new(0),
             })
@@ -249,13 +381,197 @@ impl Shared {
 
 /// The frame before: our copies of its picture, depth and motion vectors, the part of the latter in use and their
 /// scale; `valid` once a generation has copied them.
-struct History {
-    picture: ID3D12Resource,
-    depth: Option<ID3D12Resource>,
-    vectors: Option<ID3D12Resource>,
+struct History<T = ID3D12Resource> {
+    picture: T,
+    inputs: Option<[T; 2]>,
     render: [u32; 2],
     vectors_scale: [f32; 2],
     valid: bool,
+}
+
+impl<T> History<T> {
+    fn prepare_inputs(
+        &mut self,
+        [depth, vectors]: [D3D12_RESOURCE_DESC; 2],
+        reset: bool,
+        describe: impl Fn(&T) -> D3D12_RESOURCE_DESC,
+        mut make: impl FnMut(&D3D12_RESOURCE_DESC, &str) -> Result<T, String>,
+    ) -> Result<(Option<[T; 2]>, bool), String> {
+        let like = |mut d: D3D12_RESOURCE_DESC| {
+            d.Alignment = 0;
+            d.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+            d
+        };
+        // CopyResource copies all subresources even though the shader reads only mip zero.
+        // The copies deliberately omit the source's allocation alignment and usage flags.
+        let fits = |ours: &T, source: D3D12_RESOURCE_DESC| {
+            let copy = describe(ours);
+            copy.Dimension == source.Dimension
+                && copy.Width == source.Width
+                && copy.Height == source.Height
+                && copy.DepthOrArraySize == source.DepthOrArraySize
+                && copy.MipLevels == source.MipLevels
+                && copy.Format == source.Format
+                && copy.SampleDesc == source.SampleDesc
+        };
+        let replaced = if self.inputs.as_ref().is_some_and(|[d, v]| fits(d, depth) && fits(v, vectors)) {
+            None
+        } else {
+            self.replace_inputs(
+                make(&like(depth), "the depth before")?,
+                make(&like(vectors), "the motion vectors before")?,
+            )
+        };
+        // A reset skips reading the previous frame, but still copies both inputs for the next one.
+        Ok((replaced, !self.valid || reset))
+    }
+
+    fn replace_inputs(&mut self, depth: T, vectors: T) -> Option<[T; 2]> {
+        self.valid = false;
+        self.inputs.replace([depth, vectors])
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn replaced_inputs_live_until_the_list_retires() {
+    use std::sync::Arc;
+    let depth = Arc::new(1);
+    let vectors = Arc::new(2);
+    let old = [Arc::downgrade(&depth), Arc::downgrade(&vectors)];
+    let mut history = History {
+        picture: Arc::new(0),
+        inputs: Some([depth, vectors]),
+        render: [1280, 720],
+        vectors_scale: [1.0; 2],
+        valid: true,
+    };
+    let retired = history.replace_inputs(Arc::new(3), Arc::new(4));
+    assert!(!history.valid);
+    assert!(old.iter().all(|r| r.upgrade().is_some()));
+    drop(retired);
+    assert!(old.iter().all(|r| r.upgrade().is_none()));
+    assert_eq!(history.inputs.map(|pair| pair.map(|r| *r)), Some([3, 4]));
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    const GRID: [u32; 2] = [1920, 1080];
+
+    fn inputs(mips: u16) -> [D3D12_RESOURCE_DESC; 2] {
+        let mut depth = texture_desc(GRID, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+        depth.MipLevels = mips;
+        [depth, texture_desc(GRID, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE)]
+    }
+
+    fn previous(mips: u16) -> History<Arc<D3D12_RESOURCE_DESC>> {
+        History {
+            picture: Arc::new(texture_desc(GRID, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE)),
+            inputs: Some(inputs(mips).map(Arc::new)),
+            render: GRID,
+            vectors_scale: [1.0; 2],
+            valid: true,
+        }
+    }
+
+    fn transition_to(old_mips: u16, new_mips: u16, reset: bool) {
+        let mut history = previous(old_mips);
+        let old = history.inputs.as_ref().unwrap().each_ref().map(Arc::downgrade);
+        let mut sources = inputs(new_mips);
+        if new_mips == 1 {
+            // Scaling the active depth rectangle to the unchanged motion grid produces a one-mip UAV.
+            sources[0] = texture_desc(GRID, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        }
+        let (retired, show_b) = history.prepare_inputs(sources, reset, |r| **r, |d, _| Ok(Arc::new(*d))).unwrap();
+        let copies = history.inputs.as_ref().unwrap();
+        assert_eq!((sources[0].MipLevels, copies[0].MipLevels), (new_mips, new_mips));
+        assert_eq!(*copies[1], sources[1]);
+        let changed = old_mips != new_mips;
+        assert_eq!(show_b, reset || changed);
+        assert_eq!(history.valid, !changed);
+        assert_eq!(retired.is_some(), changed);
+        for (weak, resource) in old.iter().zip(retired.as_ref().unwrap_or(copies)) {
+            assert!(Arc::ptr_eq(&weak.upgrade().unwrap(), resource));
+        }
+        drop(retired);
+        assert!(old.iter().all(|r| r.upgrade().is_none() == changed));
+    }
+
+    #[test]
+    fn depth_mips_2_to_1() {
+        transition_to(2, 1, false);
+    }
+
+    #[test]
+    fn depth_mips_2_to_1_on_reset() {
+        transition_to(2, 1, true);
+    }
+
+    #[test]
+    fn depth_mips_1_to_2() {
+        transition_to(1, 2, false);
+    }
+
+    #[test]
+    fn depth_mips_1_to_2_on_reset() {
+        transition_to(1, 2, true);
+    }
+
+    #[test]
+    fn depth_mips_1_to_1_reuses_both_copies() {
+        transition_to(1, 1, false);
+        transition_to(1, 1, true);
+    }
+
+    #[test]
+    fn vector_layout_change_replaces_the_pair() {
+        let [depth, vectors] = inputs(1);
+        for source in [
+            D3D12_RESOURCE_DESC { MipLevels: 2, ..vectors },
+            D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..vectors },
+            D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 2, Quality: 0 }, ..vectors },
+        ] {
+            let mut history = previous(1);
+            let (retired, show_b) = history.prepare_inputs([depth, source], false, |r| **r, |d, _| Ok(Arc::new(*d))).unwrap();
+            assert!(retired.is_some() && show_b);
+            assert_eq!(*history.inputs.unwrap()[1], source);
+        }
+    }
+
+    #[test]
+    fn failed_vector_allocation_keeps_both_old_copies() {
+        let mut history = previous(2);
+        let old = history.inputs.clone().unwrap();
+        let mut allocations = 0;
+        let result = history.prepare_inputs(inputs(1), true, |r| **r, |d, _| {
+            allocations += 1;
+            if allocations == 2 { Err("allocation failed".into()) } else { Ok(Arc::new(*d)) }
+        });
+        assert!(result.unwrap_err().contains("allocation"));
+        assert!(history.valid);
+        assert!(history.inputs.unwrap().iter().zip(&old).all(|(a, b)| Arc::ptr_eq(a, b)));
+    }
+}
+
+fn scaled_depth<T>(slot: &OnceLock<T>, make: impl FnOnce() -> Result<T, String>) -> Result<&T, String> {
+    if let Some(depth) = slot.get() {
+        return Ok(depth);
+    }
+    // Allocate before taking the initialization lock. Only publish a success, so the next frame can retry.
+    let depth = make()?;
+    Ok(slot.get_or_init(|| depth))
+}
+
+#[cfg(test)]
+#[test]
+fn scaled_depth_retries_after_allocation_failure_and_reuses_success() {
+    let slot = OnceLock::new();
+    assert!(scaled_depth(&slot, || Err("out of memory".into())).unwrap_err().contains("memory"));
+    assert_eq!(scaled_depth(&slot, || Ok(42)), Ok(&42));
+    assert_eq!(scaled_depth(&slot, || panic!("already allocated")), Ok(&42));
 }
 
 /// A frame generation context: for pictures of one size and format, and inputs of one render size at most.
@@ -263,13 +579,13 @@ pub(crate) struct Context {
     size: [u32; 2],
     format: DXGI_FORMAT,
     render: [u32; 2],
+    scaled_depth: OnceLock<ID3D12Resource>,
     dilated: ID3D12Resource,
     keys: ID3D12Resource,
     levels: Vec<ID3D12Resource>,
     level_size: Vec<[u32; 2]>,
     history: Mutex<History>,
-    /// The card memory it took, in bytes.
-    pub(crate) memory: u64,
+    base_memory: u64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the history is behind its lock.
@@ -375,25 +691,42 @@ impl Context {
             size,
             format,
             render,
+            scaled_depth: OnceLock::new(),
             dilated,
             keys,
             levels,
             level_size,
             history: Mutex::new(History {
                 picture,
-                depth: None,
-                vectors: None,
+                inputs: None,
                 render: [0, 0],
                 vectors_scale: [0.0, 0.0],
                 valid: false,
             }),
-            memory,
+            base_memory: memory,
         })
     }
 
+    /// Estimated card memory in bytes, including the optional R32_FLOAT texture once allocated.
+    pub(crate) fn memory(&self) -> u64 {
+        self.base_memory + if self.scaled_depth.get().is_some() { self.scaled_depth_bytes() } else { 0 }
+    }
+
+    /// The bytes of the depth at the motion grid (R32_FLOAT), once made.
+    fn scaled_depth_bytes(&self) -> u64 {
+        let [w, h] = self.render;
+        4 * u64::from(w) * u64::from(h)
+    }
+
     /// Records the generation of `f.outputs.len()` frames between the frame before and `f`'s picture on `list`,
-    /// at even steps; Err: what failed.
-    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
+    /// at even steps. The caller retires any replaced depth and motion copies with the list.
+    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<Option<[ID3D12Resource; 2]>, String> {
+        if f.render.contains(&0) || f.depth_size.contains(&0) {
+            return Err(format!(
+                "motion {}x{} and depth {}x{} must have non-zero dimensions",
+                f.render[0], f.render[1], f.depth_size[0], f.depth_size[1]
+            ));
+        }
         let host = crate::host::host().ok_or("no host device")?;
         let device = &host.device;
         let shared = shared(device)?;
@@ -405,34 +738,32 @@ impl Context {
         }
         let count = f.outputs.len().min(MOST as usize);
         if count == 0 {
-            return Ok(());
+            return Ok(None);
         }
+        let scale_depth = scales_depth(f.depth_size, f.render, shared.scale.is_some())?;
+        let depth = if scale_depth {
+            scaled_depth(&self.scaled_depth, || {
+                let desc = texture_desc(self.render, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+                let made = make_resource(&desc, HISTORY_REST, "the depth at motion resolution")?;
+                // Counted with the frame generation's memory, as its context's is (`crate::dlssfg`).
+                crate::sessionwatch::grew(crate::sessionwatch::Made::FrameGeneration, self.scaled_depth_bytes());
+                Ok(made)
+            })?
+        } else {
+            f.depth
+        };
         let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
-        // Our copies of the frame's depth and motion vectors for the next generation: like the inputs, made again
-        // when theirs change.
-        let like = |r: &ID3D12Resource| {
-            // SAFETY: a live resource.
-            let mut d = unsafe { r.GetDesc() };
-            d.Alignment = 0;
-            d.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-            d
-        };
-        let fits = |ours: &Option<ID3D12Resource>, theirs: &ID3D12Resource| {
-            ours.as_ref().is_some_and(|o| {
-                // SAFETY: live resources.
-                let (a, b) = unsafe { (o.GetDesc(), theirs.GetDesc()) };
-                (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
-            })
-        };
-        if !fits(&history.depth, f.depth) || !fits(&history.vectors, f.vectors) {
-            history.depth = Some(make_resource(&like(f.depth), HISTORY_REST, "the depth before")?);
-            history.vectors = Some(make_resource(&like(f.vectors), HISTORY_REST, "the motion vectors before")?);
-            history.valid = false;
-        }
-        let (Some(depth_a), Some(vectors_a)) = (history.depth.clone(), history.vectors.clone()) else {
+        // SAFETY: the frame and context keep the resources alive throughout generation.
+        let describe = |r: &ID3D12Resource| unsafe { r.GetDesc() };
+        let (replaced, show_b) = history.prepare_inputs(
+            [describe(depth), describe(f.vectors)],
+            f.reset,
+            describe,
+            |desc, what| make_resource(desc, HISTORY_REST, what),
+        )?;
+        let Some([depth_a, vectors_a]) = history.inputs.as_ref() else {
             return Err("no copies of the frame before".to_owned());
         };
-        let show_b = !history.valid || f.reset;
         let mut flags = switches();
         if f.depth_inverted {
             flags |= F_DEPTH_INVERTED;
@@ -446,8 +777,8 @@ impl Context {
         let a_render = if history.valid { history.render } else { f.render };
         let a_scale = if history.valid { history.vectors_scale } else { f.vectors_scale };
         let base = Constants {
-            rsz: [f.render[0].max(1), f.render[1].max(1)],
-            rsz_a: [a_render[0].max(1), a_render[1].max(1)],
+            rsz: f.render,
+            rsz_a: a_render,
             osz: f.size,
             vscale: f.vectors_scale,
             vscale_a: a_scale,
@@ -486,16 +817,18 @@ impl Context {
             // SAFETY: a live resource.
             unsafe { r.GetDesc() }.Format
         };
+        let cpu_at = |slot: u32, at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
+        let gpu_at = |slot: u32| D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) };
         let mut tables = Vec::with_capacity(count);
         for k in 0..count {
-            let slot = (first + k as u32) % TABLES * TABLE;
-            let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: shared.cpu + ((slot + at) * shared.step) as usize };
+            let slot = first.wrapping_add(k as u32) % TABLES * TABLE;
+            let cpu = |at| cpu_at(slot, at);
             srv(&history.picture, f.format, cpu(0));
             srv(f.picture, f.format, cpu(1));
-            srv(f.depth, format_of(f.depth), cpu(2));
+            srv(depth, format_of(depth), cpu(2));
             srv(f.vectors, format_of(f.vectors), cpu(3));
-            srv(&depth_a, format_of(&depth_a), cpu(4));
-            srv(&vectors_a, format_of(&vectors_a), cpu(5));
+            srv(depth_a, format_of(depth_a), cpu(4));
+            srv(vectors_a, format_of(vectors_a), cpu(5));
             uav_tex(&self.dilated, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(6));
             let keys = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_UINT,
@@ -514,7 +847,7 @@ impl Context {
                 uav_tex(level, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(8 + l as u32));
             }
             uav_tex(&f.outputs[k], write_format(f.format), cpu(15));
-            tables.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
+            tables.push(gpu_at(slot));
         }
 
         let groups = |s: [u32; 2]| (s[0].div_ceil(8), s[1].div_ceil(8));
@@ -538,6 +871,22 @@ impl Context {
                 list.ResourceBarrier(std::slice::from_ref(&all_uav));
             };
             list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
+            if let (true, Some((depth_root, depth_pass))) = (scale_depth, &shared.scale) {
+                let slot = TABLES * TABLE + first % TABLES * DEPTH_TABLE;
+                let [input, output] = DEPTH_RANGES;
+                srv(f.depth, format_of(f.depth), cpu_at(slot, input.OffsetInDescriptorsFromTableStart));
+                uav_tex(depth, DXGI_FORMAT_R32_FLOAT, cpu_at(slot, output.OffsetInDescriptorsFromTableStart));
+                let sizes = [f.render, f.depth_size];
+                let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                list.ResourceBarrier(&[transition(depth, HISTORY_REST, write)]);
+                list.SetComputeRootSignature(depth_root);
+                list.SetPipelineState(depth_pass);
+                list.SetComputeRoot32BitConstants(0, DEPTH_CONSTANTS, sizes.as_ptr().cast(), 0);
+                list.SetComputeRootDescriptorTable(1, gpu_at(slot));
+                let (x, y) = groups(f.render);
+                list.Dispatch(x, y, 1);
+                list.ResourceBarrier(&[transition(depth, write, HISTORY_REST)]);
+            }
             list.SetComputeRootSignature(&shared.root);
             if !show_b {
                 dispatch(PREP, tables[0], &base, f.render);
@@ -574,13 +923,13 @@ impl Context {
                 ]);
             };
             copy(f.picture, &history.picture);
-            copy(f.depth, &depth_a);
-            copy(f.vectors, &vectors_a);
+            copy(depth, depth_a);
+            copy(f.vectors, vectors_a);
         }
         history.render = f.render;
         history.vectors_scale = f.vectors_scale;
         history.valid = true;
-        Ok(())
+        Ok(replaced)
     }
 }
 

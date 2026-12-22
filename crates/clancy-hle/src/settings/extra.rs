@@ -186,7 +186,11 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "display_mode",
         store: Store::Menu,
-        values: &[("windowed", "look.display.windowed"), ("borderless", "look.display.borderless")],
+        values: &[
+            ("windowed", "look.display.windowed"),
+            ("borderless", "look.display.borderless"),
+            ("fullscreen", "look.display.fullscreen"),
+        ],
         first: Some("CLANCY_DISPLAY_MODE"),
     },
     Start { key: "stretch", store: Store::Menu, values: OFF_ON, first: Some("CLANCY_STRETCH") },
@@ -250,6 +254,9 @@ impl Selection {
 /// Read the active value once for both the label and the chooser.
 pub(super) fn selection(s: &State, i: usize) -> Selection {
     let o = &STARTS[i];
+    if o.key == super::display::ROW {
+        return Selection { index: display_index(s, i), custom: None };
+    }
     if fixed(i)
         && let Some(raw) = o.first.and_then(first_raw)
         && let Some(index) = match_first_value(o, &raw)
@@ -278,6 +285,45 @@ pub(super) fn selection(s: &State, i: usize) -> Selection {
             .unwrap_or_else(|| default_of(o)),
     };
     Selection { index, custom: None }
+}
+
+/// The display-mode row's index ([`super::display`]): what the window shown
+/// in is, once there is one; before, the mode it starts in.
+fn display_index(s: &State, i: usize) -> usize {
+    let o = &STARTS[i];
+    let at = |value: &str| o.values.iter().position(|(v, _)| *v == value);
+    let start = if fixed(i) {
+        o.first.and_then(first_raw).and_then(|raw| match_first_value(o, &raw))
+    } else {
+        menu::value(s, o.key).and_then(|k| at(&k))
+    }
+    .unwrap_or_else(|| default_of(o));
+    let over = *OVER.lock().unwrap_or_else(|e| e.into_inner());
+    at(shown_mode(clancy_gpu::shown_borderless(), o.values[start].0, over)).unwrap_or(start)
+}
+
+/// The display mode the row shows: `start`, the mode the window started in,
+/// until a window is shown; then what that window is (`borderless`, none
+/// before it is shown): windowed with its frame, and without it, full
+/// screen or borderless as last chosen in the row this run (`over`) or else
+/// as at the start (borderless where it started windowed).
+fn shown_mode(borderless: Option<bool>, start: &'static str, over: Option<&'static str>) -> &'static str {
+    match borderless {
+        None => start,
+        Some(false) => "windowed",
+        Some(true) => over.unwrap_or(if start == "fullscreen" { "fullscreen" } else { "borderless" }),
+    }
+}
+
+/// The name the row last gave a window over its monitor this run
+/// (`borderless` or `fullscreen`), shown while the window is so.
+static OVER: Mutex<Option<&'static str>> = Mutex::new(None);
+
+/// Whether a row cannot be changed in the menu: what goes first fixes it.
+/// The display-mode row can: what goes first then chooses only the start's
+/// mode, and the row switches the window for the run without keeping it.
+pub(super) fn locked(i: usize) -> bool {
+    STARTS[i].key != super::display::ROW && fixed(i)
 }
 
 /// The preset index used by menu navigation and settings import/export.
@@ -359,6 +405,7 @@ fn match_first_value(o: &Start, raw: &str) -> Option<usize> {
             "mnk" | "kbm" | "keyboard" | "kb" => find("keys"),
             _ => None,
         },
+        "display_mode" => super::display::mode_named(&lower).and_then(find),
         "panel_scale" | "panel_opacity" => find(lower.trim_end_matches('%').trim()),
         "panel_corner" => find(&lower.replace('_', "-")),
         "sensitivity" => {
@@ -443,6 +490,31 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         }
         return;
     }
+    if o.key == super::display::ROW {
+        // At once, as Alt+Enter does, and kept for the next start unless
+        // what goes first (`CLANCY_DISPLAY_MODE`) chooses it then.
+        let kept = !fixed(i);
+        if kept {
+            let explicit = to != default_of(o) || super::display::old_option_left(&s.file);
+            menu::set_value(s, o.key, explicit.then_some(value));
+        }
+        if value != "windowed" {
+            *OVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(value);
+        }
+        let now = clancy_gpu::set_borderless(value != "windowed");
+        let by = super::display::fixed_by();
+        println!(
+            "settings       menu: display_mode -> {}{}",
+            name(o.values[to].1),
+            match (now, kept) {
+                (true, true) => String::new(),
+                (true, false) => format!(" for this run ({by} chooses the next start's)"),
+                (false, true) => " at the next start".to_owned(),
+                (false, false) => format!(" not taken (no window yet, and {by} chooses the next start's)"),
+            }
+        );
+        return;
+    }
     menu::set_value(s, o.key, (to != default_of(o) && !value.is_empty()).then_some(value));
     if o.key == "prompts" {
         clancy_core::controller::set_live_prompts_choice(clancy_core::controller::PromptsChoice::parse(value));
@@ -453,12 +525,6 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         // At once: the panels read it at their next painting.
         clancy_gpu::overlay::panels::set(o.key, value);
         println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
-        return;
-    }
-    if o.key == "display_mode" {
-        // Also at once, as Alt+Enter does.
-        let now = clancy_gpu::set_borderless(value == "borderless");
-        println!("settings       menu: display_mode -> {}{}", name(o.values[to].1), if now { "" } else { " at the next start" });
         return;
     }
     if o.key == "ds_trigger_strength" {
@@ -496,19 +562,25 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
 /// environment or the command line fixes the option, as it goes first at the
 /// next start anyway.
 pub(super) fn alt_enter_switched(s: &mut State, borderless: bool) {
-    let Some(i) = STARTS.iter().position(|o| o.key == "display_mode") else {
+    let Some(i) = STARTS.iter().position(|o| o.key == super::display::ROW) else {
         return;
     };
     if fixed(i) {
         return;
     }
     let o = &STARTS[i];
-    let wanted = if borderless { "borderless" } else { "windowed" };
+    // Over the monitor: by the name the row shows for it (full screen or borderless).
+    let kept = menu::value(s, o.key);
+    let over = *OVER.lock().unwrap_or_else(|e| e.into_inner());
+    let wanted = if borderless { shown_mode(Some(true), kept.as_deref().and_then(super::display::mode_named).unwrap_or("windowed"), over) } else { "windowed" };
     let to = o.values.iter().position(|(v, _)| *v == wanted).unwrap_or(0);
-    if current(s, i) == to {
+    // A window kept explicitly while the settings file keeps the old option.
+    let explicit = to != 0 || super::display::old_option_left(&s.file);
+    let now_kept = kept.as_deref().and_then(super::display::mode_named);
+    if now_kept == Some(wanted) || (now_kept.is_none() && !explicit) {
         return;
     }
-    menu::set_value(s, o.key, (to != 0).then_some(o.values[to].0));
+    menu::set_value(s, o.key, explicit.then_some(o.values[to].0));
     println!("settings       Alt+Enter: display_mode -> {} (kept for the next start)", name(o.values[to].1));
 }
 
@@ -833,6 +905,107 @@ mod tests {
         assert!(!file_off.contains("display_mode"), "{file_off:?}");
     }
 
+    /// Alt+Enter back over the monitor keeps a full screen kept as full
+    /// screen (both are the same window), and back to a frame takes it out.
+    #[test]
+    fn alt_enter_keeps_a_full_screen_kept() {
+        if fixed(STARTS.iter().position(|o| o.key == "display_mode").expect("display_mode")) {
+            return; // CLANCY_DISPLAY_MODE set where the tests run: the option is fixed
+        }
+        let dir = std::env::temp_dir().join(format!("clancy-extra-alt-enter-full-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        menu::set_value(&mut s, "display_mode", Some("fullscreen"));
+        alt_enter_switched(&mut s, true);
+        let after_on = menu::value(&s, "display_mode");
+        alt_enter_switched(&mut s, false);
+        let after_off = menu::value(&s, "display_mode");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(after_on.as_deref(), Some("fullscreen"));
+        assert_eq!(after_off, None);
+    }
+
+    /// A settings file that kept the old option (it could not be written):
+    /// the row and Alt+Enter keep even a window explicitly, so the old
+    /// option never counts again at the next start.
+    #[test]
+    fn a_window_is_kept_explicitly_while_the_old_option_stays() {
+        let i = STARTS.iter().position(|o| o.key == "display_mode").expect("display_mode");
+        if fixed(i) {
+            return; // CLANCY_DISPLAY_MODE set where the tests run: the option is fixed
+        }
+        let dir = std::env::temp_dir().join(format!("clancy-extra-old-left-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let state = |text: &str| State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(text),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let _ = std::fs::remove_file(dir.join("menu_style.ini"));
+        let mut s = state("[picture]\nborderless = on\n");
+        alt_enter_switched(&mut s, false);
+        let key_back = menu::value(&s, "display_mode");
+        alt_enter_switched(&mut s, true);
+        set(&mut s, i, 0);
+        let row_back = menu::value(&s, "display_mode");
+        let next = super::super::display::decide(None, None, row_back.as_deref(), Some("on"));
+        // Without the old option, a window is the key taken out, as before.
+        let mut plain = state("[picture]\nhdr = on\n");
+        set(&mut plain, i, 0);
+        let plain_back = menu::value(&plain, "display_mode");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(key_back.as_deref(), Some("windowed"));
+        assert_eq!(row_back.as_deref(), Some("windowed"));
+        assert_eq!(next.mode, "windowed");
+        assert_eq!(plain_back, None);
+    }
+
+    /// The display-mode row shows what the window is: the start's mode
+    /// before a window is shown, then windowed with its frame, and without
+    /// it the name last chosen in the row, else the start's (borderless for
+    /// a start windowed: Alt+Enter or another switch took it over).
+    #[test]
+    fn the_display_row_shows_what_the_window_is() {
+        for start in ["windowed", "borderless", "fullscreen"] {
+            assert_eq!(shown_mode(None, start, None), start);
+            assert_eq!(shown_mode(None, start, Some("fullscreen")), start);
+            assert_eq!(shown_mode(Some(false), start, None), "windowed");
+            assert_eq!(shown_mode(Some(false), start, Some("fullscreen")), "windowed");
+            assert_eq!(shown_mode(Some(true), start, Some("borderless")), "borderless");
+            assert_eq!(shown_mode(Some(true), start, Some("fullscreen")), "fullscreen");
+        }
+        // The case reported: the .bat's borderless with the old option saved off; the
+        // window is borderless and the row says so (it said off before).
+        assert_eq!(shown_mode(Some(true), "borderless", None), "borderless");
+        assert_eq!(shown_mode(Some(true), "fullscreen", None), "fullscreen");
+        assert_eq!(shown_mode(Some(true), "windowed", None), "borderless");
+    }
+
+    /// The display-mode row can be changed in the menu while what goes
+    /// first fixes it (it then chooses only the start); the others cannot.
+    #[test]
+    fn only_the_display_row_is_left_open_when_fixed() {
+        for (i, o) in STARTS.iter().enumerate() {
+            if o.key == "display_mode" {
+                assert!(!locked(i));
+            } else {
+                assert_eq!(locked(i), fixed(i), "{}", o.key);
+            }
+        }
+    }
+
     #[test]
     fn every_start_option_has_a_default_first_and_distinct_values() {
         for o in STARTS {
@@ -884,6 +1057,11 @@ mod tests {
         assert_eq!(val("panel_corner", "top_right"), Some("top-right"));
         assert_eq!(val("sensitivity", "1.0"), Some("1"));
         assert_eq!(val("stream_budget", "4000"), Some("4000"));
+        assert_eq!(val("display_mode", "fullscreen"), Some("fullscreen"));
+        assert_eq!(val("display_mode", "exclusive"), Some("fullscreen"));
+        assert_eq!(val("display_mode", "Borderless_Fullscreen"), Some("borderless"));
+        assert_eq!(val("display_mode", "window"), Some("windowed"));
+        assert_eq!(val("display_mode", "on"), None);
 
         let args = |s: &[&str]| s.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
         assert_eq!(

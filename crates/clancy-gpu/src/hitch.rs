@@ -1,7 +1,8 @@
 //! A line in the log for a frame that took far longer than the frames before it (1.9): when a
 //! player says the game stutters, the log says when, how long, and what the card's memory and
-//! frame generation were at that moment. `CLANCY_HITCH_MS` is how long a frame must take to be
-//! told (65 ms unless set; 0: none told).
+//! frame generation were at that moment, and how long the title's threads stood at pipelines
+//! being made in it, with the pipelines made meanwhile (1.11). `CLANCY_HITCH_MS` is how long a
+//! frame must take to be told (65 ms unless set; 0: none told).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -32,8 +33,23 @@ pub(crate) fn hitch(gap: u32, before: &[u32], threshold_ms: u32) -> Option<u32> 
     (median * 2 < threshold_ms * 1000).then_some(median)
 }
 
+/// The pipelines' part of a frame: the title's threads' time at pipelines being made, for the
+/// waits that ended in it (a wait is counted whole in the frame it ends in; us, summed over
+/// threads), and the pipelines created meanwhile, by any thread.
+pub(crate) fn pipelines_part(waited_us: u64, made: u64) -> String {
+    if waited_us == 0 && made == 0 {
+        return "no pipeline waited for or made in it".to_owned();
+    }
+    format!("the title's threads stood {:.0} ms at pipelines being made in it, {made} made meanwhile", waited_us as f64 / 1e3)
+}
+
+/// Title threads' time at pipelines being made (us) and pipelines made, at the last present.
+static PIPES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Called with the time between presents just measured (the last of `times`, in microseconds).
 pub(crate) fn presented(times: &[u32]) {
+    let (waited, made) = crate::pipeline::waited_and_made();
+    let pipes = (waited.saturating_sub(PIPES[0].swap(waited, Relaxed)), made.saturating_sub(PIPES[1].swap(made, Relaxed)));
     let Some((&gap, rest)) = times.split_last() else { return };
     let before = &rest[rest.len().saturating_sub(BEFORE)..];
     let Some(median) = hitch(gap, before, threshold_ms()) else { return };
@@ -52,11 +68,12 @@ pub(crate) fn presented(times: &[u32]) {
     let generated = crate::dlssfg::generated_each();
     tracing::warn!(
         "hitch: a frame of {:.0} ms where the {} before ran at {:.1} ms (median); the card's memory {memory}; frame \
-         generation {}; frame {}{}",
+         generation {}; {}; frame {}{}",
         f64::from(gap) / 1e3,
         before.len(),
         f64::from(median) / 1e3,
         if generated == 0 { "off".to_owned() } else { format!("{generated} generated to each") },
+        pipelines_part(pipes.0, pipes.1),
         crate::frame::current(),
         if held > 0 { format!(" ({held} more since the last such line, not told)") } else { String::new() },
     );
@@ -64,7 +81,17 @@ pub(crate) fn presented(times: &[u32]) {
 
 #[cfg(test)]
 mod tests {
-    use super::hitch;
+    use super::{hitch, pipelines_part};
+
+    #[test]
+    fn a_hitch_says_its_pipeline_waits() {
+        assert_eq!(pipelines_part(0, 0), "no pipeline waited for or made in it");
+        assert_eq!(
+            pipelines_part(1_204_600, 37),
+            "the title's threads stood 1205 ms at pipelines being made in it, 37 made meanwhile"
+        );
+        assert_eq!(pipelines_part(0, 3), "the title's threads stood 0 ms at pipelines being made in it, 3 made meanwhile");
+    }
 
     #[test]
     fn only_a_long_frame_among_quick_ones_is_a_hitch() {

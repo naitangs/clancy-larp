@@ -716,3 +716,54 @@ fn cached_only_never_compiles() {
     assert_eq!(made.0.unwrap_err().code(), E_ABORT);
     assert!(made.1);
 }
+
+/// #1343: an access violation outside our image on a thread inside a creation call (the
+/// driver's compiler crashing under `CreatePipelineState`) names that call's title pipeline, while
+/// the call runs and after it ended; a thread outside a call notes nothing.
+#[test]
+fn a_driver_fault_inside_a_creation_call_names_its_pipeline() {
+    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+    use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_POINTERS, EXCEPTION_RECORD};
+    const KEY: &str = "4bcf1876a1e6ad513b11de8b495e6abc";
+    // SAFETY: plain data, zeroed; the handler only reads the record and this thread's cells.
+    let fault = || unsafe {
+        let mut record: EXCEPTION_RECORD = std::mem::zeroed();
+        record.ExceptionCode = EXCEPTION_ACCESS_VIOLATION as NTSTATUS;
+        record.NumberParameters = 2;
+        record.ExceptionInformation[1] = 8;
+        record.ExceptionAddress = 0x1000 as *mut std::ffi::c_void;
+        let mut context: Box<CONTEXT> = Box::new(std::mem::zeroed());
+        let mut pointers = EXCEPTION_POINTERS { ExceptionRecord: &mut record, ContextRecord: &mut *context };
+        driver_fault_seen(&mut pointers)
+    };
+    // Outside a creation call: nothing.
+    fault();
+    assert!(!driver_faults(u64::MAX).iter().any(|f| f.thread == crate::host::thread_id()));
+    let thread = crate::host::thread_id();
+    {
+        let _key = pipeline_key_while(KEY);
+        let made = call("make", "faulted-blob");
+        assert!(creating_pipelines().iter().any(|(k, what)| k == KEY && what.starts_with("faulted-blob")));
+        fault();
+        let running = driver_faults(0);
+        let f = running.iter().find(|f| f.thread == thread).expect("the running call is named");
+        assert_eq!((f.key.as_str(), f.when), (KEY, 0));
+        drop(made);
+    }
+    let ended = driver_faults(u64::MAX);
+    let f = ended.iter().find(|f| f.thread == thread && f.key == KEY).expect("the ended call is kept");
+    assert!(f.when != 0 && f.name.starts_with("faulted-blob"), "{f:?}");
+    assert!(!FAULT_THREADS.iter().any(|t| t.load(Relaxed) == thread), "its slot is freed when the call ends");
+    // The key is forgotten with its scope: a later creation of ours on this thread names none.
+    assert!(pipeline_key_now().is_empty());
+}
+
+#[test]
+fn compile_lanes_read_a_number_and_nothing_else_limits() {
+    assert_eq!(lanes_from(None), 0);
+    assert_eq!(lanes_from(Some("")), 0);
+    assert_eq!(lanes_from(Some("x")), 0);
+    assert_eq!(lanes_from(Some("0")), 0);
+    assert_eq!(lanes_from(Some(" 1 ")), 1);
+    assert_eq!(lanes_from(Some("2")), 2);
+}

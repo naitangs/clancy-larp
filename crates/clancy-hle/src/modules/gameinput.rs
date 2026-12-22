@@ -1204,6 +1204,7 @@ impl State {
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
         let capture = mapped && mouse::mouse_captured();
         let fallback = (!any_pad).then(PadState::default);
+        let mut aim = false;
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick
@@ -1212,8 +1213,14 @@ impl State {
             // start screen) never heard the keyboard.
             let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
             let pad = pad.map(|p| with_keys(p, &keys));
+            aim |= pad.is_some_and(|p| p.left_trigger > 0.5);
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
+        // The title's aim, for the measuring aid's `aim` column (`CLANCY_METRICS`):
+        // on foot only. In a seat the left trigger is the brake or reverse
+        // (the keyboard's move-down key presses it there) and in flight the
+        // throttle. The seat is read only while the trigger is held.
+        clancy_gpu::note_aim(aim && crate::vehicle::seat() == crate::vehicle::Seat::None);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
     }

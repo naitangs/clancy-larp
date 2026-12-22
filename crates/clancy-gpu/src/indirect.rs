@@ -429,6 +429,59 @@ mod guarded_tests {
     }
 }
 
+#[cfg(test)]
+mod over_tests {
+    use super::*;
+
+    /// The trail map pass and both in-scattering passes.
+    const TRAIL_AND_SCATTERING: [&str; 3] = ["0f303afc7d91c03a", "1a90e86251be0059", "731a39171b568298"];
+
+    #[test]
+    fn the_trail_map_and_in_scattering_passes_run_in_parts() {
+        // The trail map pass asks 65,536 groups in x at any size, the
+        // in-scattering pair more than 65,535 above a 2560x1440 render: past
+        // D3D12's limit for one dimension of a dispatch.
+        assert!(OVER.windows(2).all(|w| w[0] < w[1]), "in order for its search");
+        for hash in TRAIL_AND_SCATTERING {
+            assert!(OVER.binary_search(&hash).is_ok(), "{hash}");
+            assert_eq!(bounded(hash), None, "{hash}");
+        }
+    }
+
+    /// The groups an in-scattering pass asks at a render size: one for each
+    /// 8x8 pixels of a target 32 pixels wider.
+    fn scattering_groups(width: u32, height: u32) -> u32 {
+        (width + 32).div_ceil(8) * height.div_ceil(8)
+    }
+
+    #[test]
+    fn over_is_apart_from_the_other_tables() {
+        for hash in OVER {
+            assert_eq!(bounded(hash), None, "{hash}");
+            assert!(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).is_err(), "{hash}");
+            assert!(!guarded(hash), "{hash}");
+        }
+    }
+
+    #[test]
+    fn the_parts_hold_what_these_passes_ask() {
+        // The in-scattering pair: under the limit at a 2560x1440 render,
+        // past it at 3413x1440 and at 3840x2160.
+        assert_eq!(scattering_groups(2560, 1440), 58_320);
+        assert!(scattering_groups(3413, 1440) > PART);
+        assert_eq!(scattering_groups(3840, 2160), 130_680);
+        // Two parts at the least (`CLANCY_INDIRECT_PARTS=0`): the trail map's
+        // 65,536 and a 3840x2160 in-scattering.
+        const { assert!(65_536 > PART && 65_536 <= SPLIT * PART) };
+        assert!(scattering_groups(3840, 2160) <= SPLIT * PART);
+        // As many as the output needs: an in-scattering at the output size.
+        for (w, h) in [(1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160), (5120, 2160), (5120, 2880)] {
+            let most = u64::from(parts_for(Some((w, h)))) * u64::from(PART);
+            assert!(u64::from(scattering_groups(w, h)) <= most, "{w}x{h}");
+        }
+    }
+}
+
 /// The clamp compiled from `source`.
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     let mut code: Option<ID3DBlob> = None;
@@ -584,11 +637,14 @@ pub(crate) enum Bound {
 /// By hash, in order.
 const OVER: &[&str] = &[
     "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
+    "0f303afc7d91c03a", // TrailMapBlitBlurCombineFade_indirect: 65,536 at any size
+    "1a90e86251be0059", // IndirectApplyDiffusionInScattering: 58,320 at 2160p Quality, ~130,000 native
     "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
     "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
     "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
     "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
     "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
+    "731a39171b568298", // IndirectApplyDiffusionInScattering_HeatHaze: as 1a90e86251be0059
     "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p
     "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
     "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
@@ -948,7 +1004,139 @@ mod clamp_shader_tests {
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::{Interface, PCSTR, s};
 
-    use super::{IN_PARTS, SOURCE, SPLIT_LINE, make_for, record_clamp_at};
+    use super::{IN_PARTS, PART, PART_BYTES, SOURCE, SPLIT_LINE, make_for, parts, record_clamp_at};
+
+    /// A mapped buffer the CPU and the GPU share (CPU write-back, GPU
+    /// read/write), zeroed, and its words.
+    fn shared_buffer(device: &ID3D12Device, bytes: u64) -> (ID3D12Resource, *mut u32) {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buf: Option<ID3D12Resource> = None;
+        let mut ptr = std::ptr::null_mut();
+        // SAFETY: plain creation and mapping of a CPU-accessible UAV buffer.
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut buf,
+                )
+                .expect("CreateCommittedResource failed");
+            let b = buf.unwrap();
+            b.Map(0, None, Some(&mut ptr)).expect("Map failed");
+            std::ptr::write_bytes(ptr.cast::<u8>(), 0, bytes as usize);
+            (b, ptr.cast::<u32>())
+        }
+    }
+
+    /// Executes `list`, closed, on `queue` and waits for it.
+    fn run_and_wait(device: &ID3D12Device, queue: &ID3D12CommandQueue, list: &ID3D12GraphicsCommandList) {
+        // SAFETY: plain execution and fence wait.
+        unsafe {
+            list.Close().expect("Close");
+            crate::residency::gate(queue);
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
+            let event = CreateEventW(None, false, false, None).expect("CreateEventW");
+            queue.Signal(&fence, 1).expect("Signal");
+            fence.SetEventOnCompletion(1, event).expect("SetEventOnCompletion");
+            WaitForSingleObject(event, INFINITE);
+            let _ = CloseHandle(event);
+        }
+    }
+
+    #[test]
+    #[ignore = "creates a D3D12 device (WARP)"]
+    fn records_past_the_group_limit_are_cut_into_parts_on_warp() {
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+        // SAFETY: plain factory, adapter and device creation.
+        let device = unsafe {
+            let adapter: IDXGIAdapter = CreateDXGIFactory1::<IDXGIFactory4>()
+                .and_then(|f| f.EnumWarpAdapter())
+                .expect("WARP adapter");
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).expect("WARP device");
+            device.expect("D3D12 device")
+        };
+        let clamp = make_for(&device).expect("compile clamp pipeline");
+        let n = parts();
+        // The trail map's 65,536 (any size), the most of one part, and a
+        // native 3840x2160 in-scattering (484 x 270 groups).
+        let asked = [65_536u32, PART, 130_680];
+        let (src, src_p) = shared_buffer(&device, 256);
+        let (dst, dst_p) = shared_buffer(&device, asked.len() as u64 * u64::from(n) * PART_BYTES);
+        let (budget, budget_p) = shared_buffer(&device, 256);
+        // SAFETY: three 12-byte records in the 256-byte source.
+        unsafe {
+            for (i, x) in asked.iter().enumerate() {
+                *src_p.add(i * 3) = *x;
+                *src_p.add(i * 3 + 1) = 1;
+                *src_p.add(i * 3 + 2) = 1;
+            }
+        }
+        // SAFETY: plain D3D12 command queue/list creation and recording.
+        let (queue, list) = unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .expect("CreateCommandQueue");
+            let alloc: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .expect("CreateCommandAllocator");
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .expect("CreateCommandList");
+            // One clamp per dispatch, as `bound_split` records it, each into
+            // its own place of the scratch buffer.
+            for i in 0..asked.len() as u64 {
+                let budget_gpu = budget.GetGPUVirtualAddress();
+                let at = i * u64::from(n) * PART_BYTES;
+                let src = (&src, i * 12);
+                assert!(record_clamp_at(&clamp, &list, (&dst, at), budget_gpu, src, None, (2, 12, 1), IN_PARTS));
+            }
+            (queue, list)
+        };
+        run_and_wait(&device, &queue, &list);
+        for (i, &x) in asked.iter().enumerate() {
+            // SAFETY: `n` records of three words for each dispatch, inside `dst`.
+            let got: Vec<[u32; 3]> = (0..n as usize)
+                .map(|p| unsafe {
+                    let w = (i * n as usize + p) * 3;
+                    [*dst_p.add(w), *dst_p.add(w + 1), *dst_p.add(w + 2)]
+                })
+                .collect();
+            let want: Vec<[u32; 3]> =
+                (0..n).map(|p| [x.saturating_sub(p * PART).min(PART), 1, 1]).collect();
+            assert_eq!(got, want, "{x} groups in {n} parts");
+        }
+        // Every group charged once, none changed by the clamp.
+        // SAFETY: the budget's words, inside its buffer.
+        unsafe {
+            assert_eq!(*budget_p, asked.iter().sum::<u32>() * 64);
+            assert_eq!(*budget_p.add(5), 0);
+            assert_eq!(*budget_p.add(6), asked.len() as u32);
+        }
+    }
 
     #[test]
     fn clamp_shader_compiles_and_uses_group_aggregated_atomics() {
@@ -993,45 +1181,7 @@ mod clamp_shader_tests {
         let device = device.expect("D3D12 device");
         let clamp = make_for(&device).expect("compile clamp pipeline");
 
-        // Helper for a mapped shared UAV buffer (CPU write-back + GPU read/write).
-        let make_shared = |bytes: u64| -> (ID3D12Resource, *mut u32) {
-            let heap = D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_CUSTOM,
-                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
-                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
-                ..Default::default()
-            };
-            let desc = D3D12_RESOURCE_DESC {
-                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                Width: bytes,
-                Height: 1,
-                DepthOrArraySize: 1,
-                MipLevels: 1,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                ..Default::default()
-            };
-            let mut buf: Option<ID3D12Resource> = None;
-            let mut ptr = std::ptr::null_mut();
-            // SAFETY: plain creation and mapping of a CPU-accessible UAV buffer.
-            unsafe {
-                device
-                    .CreateCommittedResource(
-                        &heap,
-                        D3D12_HEAP_FLAG_NONE,
-                        &desc,
-                        D3D12_RESOURCE_STATE_COMMON,
-                        None,
-                        &mut buf,
-                    )
-                    .expect("CreateCommittedResource failed");
-                let b = buf.unwrap();
-                b.Map(0, None, Some(&mut ptr)).expect("Map failed");
-                std::ptr::write_bytes(ptr.cast::<u8>(), 0, bytes as usize);
-                (b, ptr.cast::<u32>())
-            }
-        };
+        let make_shared = |bytes: u64| shared_buffer(&device, bytes);
 
         // 1. Multi-group draw clamping fast path (70 records across 2 groups: 69 valid + 1 sentinel).
         let (src, src_p) = make_shared(4096);

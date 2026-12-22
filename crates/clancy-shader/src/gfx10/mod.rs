@@ -63,6 +63,16 @@ impl Instruction {
     }
 }
 
+/// The bits of HW_REG_MODE a SOPK hardware-register operand selects (`s_setreg_*`,
+/// `s_getreg_b32`); none for another register.
+pub(crate) fn mode_bits(imm: u16) -> Option<std::ops::Range<u16>> {
+    let first = imm >> 6 & 31;
+    (imm & 63 == 1).then_some(first..first + (imm >> 11) + 1)
+}
+
+/// MODE.IEEE: bit 9 of HW_REG_MODE, which the wave's scalar instructions set for all of it.
+pub(crate) const MODE_IEEE: u16 = 9;
+
 /// Decodes every instruction reachable from offset 0, sorted by offset.
 pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
     walk_code(code, |_, _| false)

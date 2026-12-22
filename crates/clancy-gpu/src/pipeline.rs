@@ -79,7 +79,9 @@ impl std::fmt::Debug for Shader {
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code. None of them is ever let go.
+/// kept and the bytes of their host code in memory. Containers and
+/// translations are never let go; the host code is ([`release_code`]),
+/// and counted in again when [`Shader::dxil`] has it again.
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// What the shader table keeps in memory: containers and their bytes,
@@ -123,7 +125,12 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
 
 /// A translated shader and the console resources its code reads.
 pub(crate) struct Translated {
+    /// What draws and the root signature read of the translation. Its
+    /// `dxil` is always empty: the code is in [`Translated::code`], read
+    /// through [`Shader::dxil`].
     pub(crate) host: clancy_shader::emit::HostShader,
+    /// The host code (DXIL), which [`release_code`] may let go.
+    pub(crate) code: Code,
     pub(crate) used: Vec<clancy_shader::UsedResource>,
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
@@ -143,7 +150,367 @@ pub(crate) struct Translated {
     pub(crate) kills: bool,
 }
 
+/// A translation's host code (DXIL), kept apart from the rest of its
+/// [`Translated`] so that it can be let go: draws read only the rest, and
+/// the code is read only to make a host pipeline (`host.rs`) or a quad mask
+/// stage ([`quad_mask_stage`]). [`release_code`] drops the bytes; the next
+/// reader has the program translated again (a hit in the shader cache) and
+/// keeps the bytes if their BLAKE3 is the one taken when they were let go,
+/// so a pipeline's code and its blob's name on disk are the same after as
+/// before; else only if the rest of the translation is the kept one, so
+/// the code still matches the bindings draws use.
+pub(crate) struct Code {
+    /// A leaf lock: nothing is translated, freed or locked while it is held.
+    state: Mutex<CodeState>,
+}
+
+struct CodeState {
+    /// The bytes, when in memory.
+    bytes: Option<Arc<[u8]>>,
+    /// Their length, in memory or not.
+    len: usize,
+    /// Their BLAKE3, taken when they are first let go (not before: a
+    /// translation never let go costs no hash).
+    digest: Option<[u8; 32]>,
+}
+
+/// Where [`Code::get_or_again`] has a translation again from, in this order
+/// ([`SOURCES`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Source {
+    /// The shader cache: a hit, read and decoded (a miss translates and keeps it there).
+    Cache,
+    /// The translator alone, as with no shader cache: for when the cache cannot give it (its
+    /// entry lost or cut short and the disk full, say). The same translator gives the same
+    /// bytes, so the pipeline comes out as it would have without the release.
+    Translator,
+}
+
+/// [`Source`]s in the order they are tried.
+const SOURCES: [Source; 2] = [Source::Cache, Source::Translator];
+
+/// How [`Code::get_or_again`] had the code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Had {
+    /// In memory.
+    Kept,
+    /// Translated again from this source, the same bytes.
+    Again(Source),
+    /// Translated again from this source, other bytes with the same bindings.
+    AgainOther(Source),
+    /// Translated again, while another reader had it again first: its bytes.
+    Raced,
+}
+
+/// Whether a translation had again is taken in place of the code let go: `Some(true)` for the
+/// same bytes (`same_bytes`, by their BLAKE3), `Some(false)` for other bytes whose translation
+/// binds what the kept one does (`same_bindings`, asked only then), `None` (refused) otherwise.
+fn takes_again(same_bytes: bool, same_bindings: impl FnOnce() -> bool) -> Option<bool> {
+    if same_bytes {
+        Some(true)
+    } else if same_bindings() {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+impl Code {
+    /// Moves `host`'s code out, leaving its `dxil` empty.
+    pub(crate) fn take(host: &mut clancy_shader::emit::HostShader) -> Self {
+        Self::from_bytes(std::mem::take(&mut host.dxil))
+    }
+
+    fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self {
+            state: Mutex::new(CodeState {
+                len: bytes.len(),
+                bytes: Some(Arc::from(bytes)),
+                digest: None,
+            }),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, CodeState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The code's length in bytes, in memory or not.
+    pub(crate) fn len(&self) -> usize {
+        self.state().len
+    }
+
+    /// The code if it is in memory.
+    pub(crate) fn resident(&self) -> Option<Arc<[u8]>> {
+        self.state().bytes.clone()
+    }
+
+    /// Takes the code out of memory, its digest taken first (outside the
+    /// lock) where it has none; the caller frees it with no lock held.
+    fn release(&self) -> Option<Arc<[u8]>> {
+        let (bytes, known) = {
+            let state = self.state();
+            (state.bytes.clone()?, state.digest.is_some())
+        };
+        let digest = (!known).then(|| *blake3::hash(&bytes).as_bytes());
+        let mut state = self.state();
+        // Had again meanwhile by another thread: those bytes, with their own digest, stay.
+        if !state.bytes.as_ref().is_some_and(|b| Arc::ptr_eq(b, &bytes)) {
+            return None;
+        }
+        if digest.is_some() {
+            state.digest = digest;
+        }
+        state.bytes.take()
+    }
+
+    /// The code, from memory, or else from `again` (the program translated
+    /// again from each of [`SOURCES`] in turn, until one is taken
+    /// ([`takes_again`]): its digest the one taken when it was let go, or the
+    /// rest of that translation `kept`, the translation's part draws read).
+    /// `again` runs with no lock held: two readers can both translate, and the
+    /// second keeps the first one's bytes.
+    fn get_or_again(
+        &self,
+        mut again: impl FnMut(Source) -> Result<clancy_shader::emit::HostShader, String>,
+        kept: &clancy_shader::emit::HostShader,
+    ) -> Result<(Arc<[u8]>, Had), String> {
+        if let Some(bytes) = self.resident() {
+            return Ok((bytes, Had::Kept));
+        }
+        let mut failed = Vec::new();
+        for source in SOURCES {
+            let mut fresh = match again(source) {
+                Ok(fresh) => fresh,
+                Err(e) => {
+                    failed.push(format!("{source:?}: {e}"));
+                    continue;
+                }
+            };
+            let bytes: Arc<[u8]> = Arc::from(std::mem::take(&mut fresh.dxil));
+            let digest = *blake3::hash(&bytes).as_bytes();
+            let (stored, len) = {
+                let state = self.state();
+                (state.digest, state.len)
+            };
+            let Some(same) = takes_again(stored == Some(digest), || fresh == *kept) else {
+                failed.push(format!(
+                    "{source:?}: it differs from the first translation, its bindings too ({len} bytes then, {} \
+                     bytes now)",
+                    bytes.len()
+                ));
+                continue;
+            };
+            let mut state = self.state();
+            if let Some(first) = state.bytes.as_ref() {
+                return Ok((Arc::clone(first), Had::Raced));
+            }
+            state.bytes = Some(Arc::clone(&bytes));
+            state.len = bytes.len();
+            state.digest = Some(digest);
+            drop(state);
+            KEPT[3].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            return Ok((bytes, if same { Had::Again(source) } else { Had::AgainOther(source) }));
+        }
+        Err(format!("translated again: {}", failed.join("; ")))
+    }
+}
+
+/// Translations whose code [`Shader::dxil`] had translated again after
+/// [`release_code`], those it could not, those of the first whose bytes
+/// were not the first translation's, and those of the first had without the
+/// shader cache ([`Source::Translator`]): for the release line.
+static AGAIN: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The time [`Shader::dxil`] spent translating code again, in all and the
+/// longest once, in ns.
+static AGAIN_NS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// For the "host pipelines: all made" line: the translations whose code was
+/// had again since the start, those refused, and the time it took in all and
+/// the longest once, in ms.
+pub(crate) fn code_again() -> (u64, u64, f64, f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ms = |ns: &std::sync::atomic::AtomicU64| ns.load(Relaxed) as f64 / 1e6;
+    (AGAIN[0].load(Relaxed), AGAIN[1].load(Relaxed), ms(&AGAIN_NS[0]), ms(&AGAIN_NS[1]))
+}
+
+/// Whether translations' host code is let go ([`release_code`]):
+/// `CLANCY_RELEASE_SHADER_CODE`, on unless asked off, and only with the
+/// shader cache in use (`crate::shader_cache::in_use`), from which a later
+/// pipeline has the code again cheaply. Read once, said once when off.
+fn release_shader_code() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        const NAME: &str = "CLANCY_RELEASE_SHADER_CODE";
+        let asked = crate::shader_cache::on_unless_off(NAME, std::env::var_os(NAME).as_deref());
+        let on = releases_code(asked, crate::shader_cache::in_use());
+        if !asked {
+            tracing::info!("shaders: the host code of translations is kept in memory (CLANCY_RELEASE_SHADER_CODE=0)");
+        } else if !on {
+            tracing::info!(
+                "shaders: the host code of translations is kept in memory, there is no shader cache to have it \
+                 again from (CLANCY_RELEASE_SHADER_CODE)"
+            );
+        }
+        on
+    })
+}
+
+/// [`release_shader_code`] for the switch's answer `asked` and whether the shader cache is in
+/// use.
+fn releases_code(asked: bool, cache: bool) -> bool {
+    asked && cache
+}
+
+/// A release under way ([`release_code`]), done a slice at a time ([`release_some`]).
+struct Releasing {
+    /// When it was asked, for the line.
+    why: &'static str,
+    /// The shaders not looked at yet.
+    left: Vec<Arc<Shader>>,
+    /// The translations let go so far, and their bytes.
+    slots: usize,
+    bytes: usize,
+}
+
+/// The release under way, if any. Taken only by [`release_code`] and [`release_some`], never
+/// with another lock held, and no other lock is taken with it held.
+static RELEASING: Mutex<Option<Releasing>> = Mutex::new(None);
+
+/// The code a slice of a release lets go of, about: its first release hashes it (BLAKE3, some
+/// tens of ms of one thread for this much), so a start's whole code (near 0.9 GB) is let go in
+/// slices over a few seconds of the progress thread's turns, not in one stretch.
+const RELEASE_SLICE: usize = 64 << 20;
+
+/// Lets go of the host code (DXIL) of every translation in the shader table
+/// (`why`: when, for the line): once the pipelines queued at the start are
+/// made, and while the commit guard pauses retention (`make.rs`). A start
+/// translates every program its pipelines use and kept all of their code
+/// for the whole run, though only making a host pipeline reads it again
+/// ([`Shader::dxil`]), which has it translated again from the shader cache.
+/// A replacement's code is kept: only `crate::shader_replace::apply` makes
+/// it. Lets go of a first slice here, the rest at the progress thread's next
+/// turns ([`release_some`]); one asked while another is under way starts it
+/// over on the whole table.
+///
+/// Lock order: [`SHADERS`] is held only to copy the table, [`RELEASING`] only
+/// to take a slice or count it, and each [`Code`]'s lock only to take its
+/// bytes; none is held while another is taken, and the bytes are freed with
+/// none held. A pipeline being made holds its own reference to its stages'
+/// code, so it is unaffected.
+pub(crate) fn release_code(why: &'static str) {
+    if !release_shader_code() {
+        return;
+    }
+    let shaders: Vec<Arc<Shader>> = SHADERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or_else(Vec::new, |shaders| shaders.values().cloned().collect());
+    {
+        let mut releasing = RELEASING.lock().unwrap_or_else(|e| e.into_inner());
+        match releasing.as_mut() {
+            Some(r) => {
+                r.why = why;
+                r.left = shaders;
+            }
+            None => *releasing = Some(Releasing { why, left: shaders, slots: 0, bytes: 0 }),
+        }
+    }
+    release_some();
+}
+
+/// A slice of the release under way ([`release_code`], about [`RELEASE_SLICE`] bytes), and
+/// its line once it is all done. Called by the progress thread at each of its turns
+/// (`make.rs`); nothing with no release under way.
+pub(crate) fn release_some() {
+    let slice = {
+        let mut releasing = RELEASING.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(r) = releasing.as_mut() else { return };
+        next_slice(&mut r.left, RELEASE_SLICE)
+    };
+    let (slots, bytes) = release_from(&slice);
+    drop(slice);
+    let done = {
+        let mut releasing = RELEASING.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(r) = releasing.as_mut() else { return };
+        r.slots += slots;
+        r.bytes += bytes;
+        if !r.left.is_empty() {
+            return;
+        }
+        releasing.take()
+    };
+    let Some(done) = done else { return };
+    if done.slots > 0 {
+        use std::sync::atomic::Ordering::Relaxed;
+        tracing::info!(
+            translations = done.slots,
+            freed_mb = format_args!("{:.1}", done.bytes as f64 / 1e6),
+            kept_mb = format_args!("{:.1}", KEPT[3].load(Relaxed) as f64 / 1e6),
+            translated_again_since_start = AGAIN[0].load(Relaxed),
+            translated_again_ms = format_args!("{:.1}", AGAIN_NS[0].load(Relaxed) as f64 / 1e6),
+            without_the_cache = AGAIN[3].load(Relaxed),
+            other_bytes_same_bindings = AGAIN[2].load(Relaxed),
+            refused_since_start = AGAIN[1].load(Relaxed),
+            "shaders: host code of translations let go from memory ({}); a pipeline made later has it translated \
+             again from the shader cache (CLANCY_RELEASE_SHADER_CODE=0 keeps it)",
+            done.why
+        );
+    }
+}
+
+/// Takes from the end of `left` the shaders whose code in memory adds up to `budget` bytes,
+/// at least one while any is left.
+fn next_slice(left: &mut Vec<Arc<Shader>>, budget: usize) -> Vec<Arc<Shader>> {
+    let (mut slice, mut taken) = (Vec::new(), 0);
+    while taken < budget {
+        let Some(shader) = left.pop() else { break };
+        taken += shader.code_in_memory();
+        slice.push(shader);
+    }
+    slice
+}
+
+/// [`release_code`] for `shaders`: the code of every translation, quad mask
+/// variant and unreplaced translation they keep, a replacement's aside.
+fn release_from(shaders: &[Arc<Shader>]) -> (usize, usize) {
+    let (mut slots, mut bytes) = (0, 0);
+    for shader in shaders {
+        for cell in [&shader.translated, &shader.quad, &shader.unreplaced] {
+            let Some(Some(t)) = cell.get() else { continue };
+            if t.replaced {
+                continue;
+            }
+            if let Some(code) = t.code.release() {
+                slots += 1;
+                bytes += code.len();
+                // Freed here, with no lock held (another holder keeps its own).
+                drop(code);
+            }
+        }
+    }
+    // Saturating: a test's own shaders were never counted in.
+    let _ = KEPT[3].fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |kept| {
+        Some(kept.saturating_sub(bytes as u64))
+    });
+    (slots, bytes)
+}
+
 impl Shader {
+    /// The bytes of host code its translations keep in memory that a release would let go
+    /// ([`release_from`]): a replacement's aside.
+    fn code_in_memory(&self) -> usize {
+        [&self.translated, &self.quad, &self.unreplaced]
+            .into_iter()
+            .filter_map(|cell| cell.get()?.as_ref())
+            .filter(|t| !t.replaced)
+            .filter_map(|t| t.code.resident())
+            .map(|code| code.len())
+            .sum()
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -175,8 +542,10 @@ impl Shader {
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
-                    if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                    if let Ok(t) = &done
+                        && let Some(code) = t.code.resident()
+                    {
+                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &code[..]);
                     }
                 }
                 // Our own code for the program in place of the translation's, its bindings the
@@ -186,6 +555,11 @@ impl Shader {
                     Ok(t) => {
                         let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
                         t.replaced = applied.is_some();
+                        // It put the replacement's code in `host`, where the translation's was
+                        // before `Code::take`: that code is the stage's now.
+                        if t.replaced {
+                            t.code = Code::take(&mut t.host);
+                        }
                         if without && applied.is_none() {
                             done = Err("it does not translate, and its replacement was refused".to_owned());
                         }
@@ -211,7 +585,7 @@ impl Shader {
                         );
                     }
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(t.code.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 match &done {
                     Ok(t) => tracing::trace!(
@@ -287,7 +661,7 @@ impl Shader {
             match done {
                 Ok(t) => {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(t.code.len() as u64, std::sync::atomic::Ordering::Relaxed);
                     Some(t)
                 }
                 Err(e) => {
@@ -339,6 +713,9 @@ impl Shader {
                         );
                         #[cfg(feature = "diagnostics")]
                         crate::draw::quad_variant_translated(first, stores);
+                        // Counted as the others are: `release_code` takes its code out of the count.
+                        KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        KEPT[3].fetch_add(t.code.len() as u64, std::sync::atomic::Ordering::Relaxed);
                         Some(t)
                     }
                     Err(e) => {
@@ -352,6 +729,96 @@ impl Shader {
                 }
             },
         )
+    }
+
+    /// The host code (DXIL) of `t`, one of this shader's translations (with
+    /// `quad`, its quad mask variant), translated again if [`release_code`]
+    /// let it go. Only a translation without a replacement is let go, and
+    /// that is the shader cache's translation of the program alone, so `quad`
+    /// says all of what to translate again. Hold the `Arc` for as long as a
+    /// pipeline's description points at it.
+    pub(crate) fn dxil(&self, t: &Translated, quad: bool) -> Result<Arc<[u8]>, String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let began = std::time::Instant::now();
+        let done = t.code.get_or_again(|source| self.translate_again(quad, source), &t.host);
+        if !matches!(done, Ok((_, Had::Kept))) {
+            let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            AGAIN_NS[0].fetch_add(ns, Relaxed);
+            AGAIN_NS[1].fetch_max(ns, Relaxed);
+        }
+        if let Ok((_, Had::Again(Source::Translator) | Had::AgainOther(Source::Translator))) = &done
+            && AGAIN[3].fetch_add(1, Relaxed) < 4
+        {
+            tracing::warn!(
+                stage = self.stage,
+                hash = %self.hash,
+                quad,
+                "shaders: the host code let go from memory could not be had from the shader cache, translated again \
+                 without it (said 4 times)"
+            );
+        }
+        match &done {
+            Ok((_, Had::Kept | Had::Raced)) => {}
+            Ok((_, Had::Again(_))) => {
+                AGAIN[0].fetch_add(1, Relaxed);
+            }
+            Ok((bytes, Had::AgainOther(_))) => {
+                AGAIN[0].fetch_add(1, Relaxed);
+                if AGAIN[2].fetch_add(1, Relaxed) < 4 {
+                    tracing::warn!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        quad,
+                        bytes = bytes.len(),
+                        "shaders: the host code let go from memory was translated again into other bytes with the \
+                         same bindings, used (its pipelines' blobs on disk are not found by name; said 4 times)"
+                    );
+                }
+            }
+            Err(error) => {
+                let refused = AGAIN[1].fetch_add(1, Relaxed) + 1;
+                tracing::warn!(
+                    stage = self.stage,
+                    hash = %self.hash,
+                    quad,
+                    refused_since_start = refused,
+                    %error,
+                    "shaders: the host code let go from memory could not be had again, the pipeline is not made \
+                     (CLANCY_RELEASE_SHADER_CODE=0 keeps it)"
+                );
+            }
+        }
+        done.map(|(bytes, _)| bytes)
+    }
+
+    /// The translation of this shader's program (`quad`: its quad mask
+    /// variant) made again for [`Shader::dxil`] from `source`: only what the
+    /// shader cache keeps, without the console program's own reading.
+    fn translate_again(&self, quad: bool, source: Source) -> Result<clancy_shader::emit::HostShader, String> {
+        let cache = match source {
+            Source::Cache => crate::shader_cache::cache(),
+            Source::Translator => None,
+        };
+        self.translate_again_in(quad, cache)
+    }
+
+    /// [`Shader::translate_again`] from `cache`, or from the translator alone with `None`.
+    fn translate_again_in(
+        &self,
+        quad: bool,
+        cache: Option<&clancy_pipeline::Cache>,
+    ) -> Result<clancy_shader::emit::HostShader, String> {
+        if self.container.is_empty() {
+            return Err("a made stage has no console program to translate again".to_owned());
+        }
+        let _zone = clancy_tracy::zone!("shader translation (code let go)", "{} {}", self.stage, self.hash);
+        // As `translate_unguarded`: the translation depends on it.
+        crate::descriptor::host::probe_view_limit();
+        let done = panic_as_error(|| crate::shader_cache::host_shader_in(cache, &self.container, quad));
+        // What the translation left for a first one's debug line ([`Shader::translated`]), said
+        // then already.
+        let _ = clancy_shader::emit::live_quads_fell_back();
+        done
     }
 }
 
@@ -407,7 +874,14 @@ fn depth_first(container: &[u8]) -> bool {
 /// ([`Shader::unreplaced`]), whose outputs may differ.
 pub(crate) fn quad_mask_stage(first: &Shader, unreplaced: bool) -> Option<Arc<Shader>> {
     let source = if unreplaced { first.unreplaced()? } else { first.translated()? };
-    let host = match clancy_shader::emit::quad_mask_ps(&source.host.dxil) {
+    let first_code = match first.dxil(source, false) {
+        Ok(code) => code,
+        Err(e) => {
+            tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
+            return None;
+        }
+    };
+    let mut host = match clancy_shader::emit::quad_mask_ps(&first_code) {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
@@ -415,7 +889,9 @@ pub(crate) fn quad_mask_stage(first: &Shader, unreplaced: bool) -> Option<Arc<Sh
         }
     };
     let translated = OnceLock::new();
+    // (Not in the shader table: never let go, nothing to translate again.)
     let _ = translated.set(Some(Translated {
+        code: Code::take(&mut host),
         host,
         used: Vec::new(),
         stores: false,
@@ -491,7 +967,7 @@ fn translate_unguarded(container: &[u8], quad_masked: bool) -> Result<Translated
 }
 
 /// [`Translated`] of `host` and the console programs of its container.
-fn native_half(host: clancy_shader::emit::HostShader, programs: Vec<clancy_shader::NativeProgram>) -> Translated {
+fn native_half(mut host: clancy_shader::emit::HostShader, programs: Vec<clancy_shader::NativeProgram>) -> Translated {
     use clancy_shader::HwStage;
     let (stores, stores_by_address, stores_images) = writes(programs.iter().map(|p| &p.code[..]));
     let kills = programs.iter().any(|p| {
@@ -511,7 +987,7 @@ fn native_half(host: clancy_shader::emit::HostShader, programs: Vec<clancy_shade
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, kills }
+    Translated { code: Code::take(&mut host), host, used, stores, stores_by_address, stores_images, threads, replaced: false, kills }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -736,6 +1212,14 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
 
 pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
+}
+
+/// A draw or dispatch of `this` dropped for want of a host pipeline: the
+/// first of each pipeline that will never have one is said (`make::said_unmade`).
+pub(crate) fn note_unmade(this: This) {
+    if !this.is_null() {
+        make::said_unmade(&pipeline(this).host);
+    }
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -1076,8 +1560,14 @@ pub fn stacks_at_stall(dump: fn()) {
     crate::stall::stacks_with(dump);
 }
 
+/// The title's threads' time at pipelines being made (us) and the host
+/// pipelines created, since the start (`make::waited_and_made`).
+pub(crate) fn waited_and_made() -> (u64, u64) {
+    make::waited_and_made()
+}
+
 pub use make::configure_graphics_pipeline_residency;
-pub(crate) use make::{CardWaitFeed, SystemCommit, card_stall_feeds_until, card_wait_feeds, total_ram_gib};
+pub(crate) use make::{CardWaitFeed, SystemCommit, card_stall_feeds_until, card_wait_feeds, total_ram_gib, world_phases_built};
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title
 /// creates, in `dir` (a folder of the cache) across runs.
@@ -1246,3 +1736,322 @@ mod stream_tests {
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
     }
 }
+
+#[cfg(test)]
+mod code_release_tests {
+    use super::*;
+
+    fn host(dxil: Vec<u8>, slot: u8) -> clancy_shader::emit::HostShader {
+        clancy_shader::emit::HostShader {
+            stage: clancy_shader::HwStage::Ps,
+            dxil,
+            user_data: (0..3)
+                .map(|i| clancy_shader::emit::UserData { index: i, root: clancy_shader::RootType::Table, slot, dword: i })
+                .collect(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: vec![7],
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    }
+
+    fn translated(dxil: Vec<u8>, replaced: bool) -> Translated {
+        let mut host = host(dxil, 0);
+        Translated {
+            code: Code::take(&mut host),
+            host,
+            used: Vec::new(),
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+            replaced,
+            kills: false,
+        }
+    }
+
+    /// A pixel shader with no console program (nothing to translate again), its translation
+    /// `first`, and its quad mask variant `quad` if given.
+    fn shader(hash: &str, first: Translated, quad: Option<Translated>) -> Arc<Shader> {
+        let (translated, quad_cell) = (OnceLock::new(), OnceLock::new());
+        let _ = translated.set(Some(first));
+        if let Some(quad) = quad {
+            let _ = quad_cell.set(Some(quad));
+        }
+        Arc::new(Shader {
+            stage: "pixel",
+            hash: hash.to_owned(),
+            container: Arc::from([]),
+            translated,
+            quad: quad_cell,
+            unreplaced: OnceLock::new(),
+        })
+    }
+
+    #[test]
+    fn the_code_is_let_go_only_with_the_switch_on_and_a_shader_cache() {
+        assert!(releases_code(true, true));
+        assert!(!releases_code(false, true), "CLANCY_RELEASE_SHADER_CODE=0");
+        assert!(!releases_code(true, false), "no shader cache: every reload would be a full translation");
+        assert!(!releases_code(false, false));
+    }
+
+    #[test]
+    fn a_release_lets_go_of_the_code_and_keeps_what_draws_read() {
+        let a = shader("0000000000000001", translated(vec![1; 100], false), Some(translated(vec![2; 40], false)));
+        // A replacement's code is made only by `shader_replace::apply`: kept.
+        let b = shader("0000000000000002", translated(vec![3; 30], true), None);
+        assert_eq!(release_from(&[a.clone(), b.clone()]), (2, 140));
+
+        let t = a.translated.get().unwrap().as_ref().unwrap();
+        assert!(t.code.resident().is_none());
+        assert!(a.quad.get().unwrap().as_ref().unwrap().code.resident().is_none());
+        assert_eq!(t.code.len(), 100);
+        assert_eq!(t.host.user_data.len(), 3);
+        assert_eq!(t.host.root_srvs, [7]);
+        assert!(t.host.dxil.is_empty());
+        let kept = b.translated.get().unwrap().as_ref().unwrap();
+        assert_eq!(&kept.code.resident().expect("a replacement's code is kept")[..], &[3; 30][..]);
+        // Nothing left to let go.
+        assert_eq!(release_from(&[a, b]), (0, 0));
+    }
+
+    #[test]
+    fn code_let_go_is_had_again_once_when_its_digest_matches() {
+        let code = Code::from_bytes(vec![7; 64]);
+        let kept = host(Vec::new(), 0);
+        // The digest is taken when it is let go, not before.
+        assert!(code.state().digest.is_none());
+        assert!(code.release().is_some());
+        assert!(code.state().digest.is_some());
+        assert!(code.release().is_none(), "nothing left to let go");
+        let mut calls = 0;
+        let (first, had) = code
+            .get_or_again(
+                |_| {
+                    calls += 1;
+                    Ok(host(vec![7; 64], 0))
+                },
+                &kept,
+            )
+            .expect("the same bytes");
+        assert_eq!((calls, had), (1, Had::Again(Source::Cache)));
+        assert_eq!(&first[..], &[7; 64][..]);
+        // Kept again: the next reader does not translate.
+        let (second, had) = code.get_or_again(|_| unreachable!("the code is in memory again"), &kept).expect("kept");
+        assert_eq!(had, Had::Kept);
+        assert!(Arc::ptr_eq(&first, &second));
+        // Let go again: no hash taken again, the same digest.
+        let digest = code.state().digest;
+        assert!(code.release().is_some());
+        assert_eq!(code.state().digest, digest);
+    }
+
+    #[test]
+    fn code_had_again_with_other_bytes_is_kept_only_with_the_same_bindings() {
+        let code = Code::from_bytes(vec![7; 64]);
+        let kept = host(Vec::new(), 0);
+        assert!(code.release().is_some());
+        // Other bindings: refused, nothing kept.
+        assert!(code.get_or_again(|_| Ok(host(vec![8; 64], 5)), &kept).is_err());
+        assert!(code.resident().is_none(), "code that does not match the bindings must never be kept");
+        assert!(code.get_or_again(|_| Err("does not translate".to_owned()), &kept).is_err());
+        assert!(code.resident().is_none());
+        // Other bytes, the same bindings: kept, as the code's new self.
+        let (bytes, had) = code.get_or_again(|_| Ok(host(vec![8; 48], 0)), &kept).expect("same bindings");
+        assert_eq!(had, Had::AgainOther(Source::Cache));
+        assert_eq!(&bytes[..], &[8; 48][..]);
+        assert_eq!(code.len(), 48);
+        // Its digest is the new bytes': let go and had again, they are the same.
+        assert!(code.release().is_some());
+        assert_eq!(code.get_or_again(|_| Ok(host(vec![8; 48], 0)), &kept).expect("same").1, Had::Again(Source::Cache));
+    }
+
+    #[test]
+    fn a_stage_with_no_console_program_cannot_have_its_code_again() {
+        let s = shader("0000000000000003", translated(vec![5; 16], false), None);
+        let t = s.translated.get().unwrap().as_ref().unwrap();
+        assert_eq!(&s.dxil(t, false).expect("in memory")[..], &[5; 16][..]);
+        // With its code let go, a stage with no console program cannot be translated again.
+        assert_eq!(release_from(std::slice::from_ref(&s)), (1, 16));
+        assert!(s.dxil(t, false).is_err());
+        assert!(t.code.resident().is_none());
+    }
+
+    #[test]
+    fn a_translation_had_again_is_taken_for_its_bytes_or_its_bindings() {
+        assert_eq!(takes_again(true, || unreachable!("the same bytes need no other look")), Some(true));
+        assert_eq!(takes_again(false, || true), Some(false));
+        assert_eq!(takes_again(false, || false), None);
+    }
+
+    #[test]
+    fn code_the_cache_cannot_give_is_translated_again_without_it() {
+        let kept = host(Vec::new(), 0);
+        // The cache's entry lost and not kept again (a full disk): the translator alone, the
+        // same bytes, so the pipeline comes out as it would have without the release.
+        let code = Code::from_bytes(vec![7; 64]);
+        assert!(code.release().is_some());
+        let mut asked = Vec::new();
+        let (bytes, had) = code
+            .get_or_again(
+                |source| {
+                    asked.push(source);
+                    match source {
+                        Source::Cache => Err("cannot keep the entry: the disk is full".to_owned()),
+                        Source::Translator => Ok(host(vec![7; 64], 0)),
+                    }
+                },
+                &kept,
+            )
+            .expect("the translator gives it");
+        assert_eq!(asked, [Source::Cache, Source::Translator]);
+        assert_eq!(had, Had::Again(Source::Translator));
+        assert_eq!(&bytes[..], &[7; 64][..]);
+        // The cache gives something that does not match: the translator is asked too.
+        assert!(code.release().is_some());
+        let (_, had) = code
+            .get_or_again(
+                |source| match source {
+                    Source::Cache => Ok(host(vec![9; 64], 5)),
+                    Source::Translator => Ok(host(vec![7; 64], 0)),
+                },
+                &kept,
+            )
+            .expect("the translator gives it");
+        assert_eq!(had, Had::Again(Source::Translator));
+        // The cache gives it: the translator is not asked.
+        assert!(code.release().is_some());
+        let (_, had) = code
+            .get_or_again(
+                |source| match source {
+                    Source::Cache => Ok(host(vec![7; 64], 0)),
+                    Source::Translator => unreachable!("the cache gave it"),
+                },
+                &kept,
+            )
+            .expect("the cache gives it");
+        assert_eq!(had, Had::Again(Source::Cache));
+        // Neither: refused, both said, nothing kept.
+        assert!(code.release().is_some());
+        let refused = code.get_or_again(|source| Err(format!("{source:?} failed")), &kept).unwrap_err();
+        assert!(refused.contains("Cache failed") && refused.contains("Translator failed"), "{refused}");
+        assert!(code.resident().is_none());
+    }
+
+    #[test]
+    fn a_release_goes_in_slices_of_about_its_budget() {
+        let shaders: Vec<Arc<Shader>> = (0..10u8)
+            .map(|k| shader(&format!("{k:016x}"), translated(vec![k; 100], false), Some(translated(vec![k; 50], false))))
+            .collect();
+        assert_eq!(shaders[0].code_in_memory(), 150);
+        let mut left = shaders.clone();
+        let mut slices = Vec::new();
+        loop {
+            let slice = next_slice(&mut left, 400);
+            if slice.is_empty() {
+                break;
+            }
+            let bytes: usize = slice.iter().map(|s| s.code_in_memory()).sum();
+            // Up to the budget and the one that passes it.
+            assert!(bytes < 400 + 150, "{bytes}");
+            slices.push(release_from(&slice));
+        }
+        assert_eq!(slices.len(), 4);
+        assert_eq!(slices.iter().map(|s| s.1).sum::<usize>(), 1500);
+        assert!(shaders.iter().all(|s| s.code_in_memory() == 0));
+        // A replacement's code is never counted, nor let go.
+        let replaced = shader("00000000000000ff", translated(vec![1; 30], true), None);
+        assert_eq!(replaced.code_in_memory(), 0);
+    }
+
+    /// A console compute program: two of its user-data words stored at the address in two
+    /// others.
+    fn program() -> Vec<u8> {
+        let v_mov_b32 = |dst: u32, src: u32| 0x7E00_0200 | dst << 17 | src;
+        let code = [
+            v_mov_b32(0, 2),
+            v_mov_b32(1, 3),
+            v_mov_b32(2, 0),
+            // global_store_dword v[0:1], v2, off
+            0xDC00_8000 | 0x1C << 18,
+            125 << 16 | 2 << 8,
+            // s_endpgm
+            0xBF81_0000,
+        ];
+        super::page_boundary_input::boundary_container(&code, 3, 4 << 1, [1, 1, 1])
+    }
+
+    #[test]
+    fn code_let_go_is_had_again_from_a_real_shader_cache_with_and_without_quad() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("clancy-code-again-{}-{unique}", std::process::id()));
+        let cache = clancy_pipeline::Cache::open(&dir)
+            .expect("open cache")
+            .with_durability(clancy_pipeline::Durability::Checked);
+        let container = program();
+        for quad in [false, true] {
+            // Translated as at the start, through the cache, kept as a shader keeps it.
+            let mut host = crate::shader_cache::host_shader_in(Some(&cache), &container, quad).expect("it translates");
+            let first = host.dxil.clone();
+            assert!(!first.is_empty());
+            let t = Translated {
+                code: Code::take(&mut host),
+                host,
+                used: Vec::new(),
+                stores: false,
+                stores_by_address: false,
+                stores_images: false,
+                threads: None,
+                replaced: false,
+                kills: false,
+            };
+            let (translated, quad_cell) = (OnceLock::new(), OnceLock::new());
+            let _ = if quad { quad_cell.set(Some(t)) } else { translated.set(Some(t)) };
+            let s = Arc::new(Shader {
+                stage: "compute",
+                hash: "00000000000000c0".to_owned(),
+                container: Arc::from(&container[..]),
+                translated,
+                quad: quad_cell,
+                unreplaced: OnceLock::new(),
+            });
+            let t = if quad { s.quad.get() } else { s.translated.get() }.unwrap().as_ref().unwrap();
+            assert_eq!(release_from(std::slice::from_ref(&s)), (1, first.len()), "quad {quad}");
+            // From the cache: a hit, the same bytes.
+            let from = |source| match source {
+                Source::Cache => s.translate_again_in(quad, Some(&cache)),
+                Source::Translator => s.translate_again_in(quad, None),
+            };
+            let (bytes, had) = t.code.get_or_again(from, &t.host).expect("had again");
+            assert_eq!(had, Had::Again(Source::Cache), "quad {quad}");
+            assert_eq!(&bytes[..], &first[..], "quad {quad}");
+            // The cache's entry gone and the cache unable to give it: the translator alone gives
+            // the same bytes.
+            drop(bytes);
+            assert_eq!(release_from(std::slice::from_ref(&s)).0, 1);
+            let without = |source| match source {
+                Source::Cache => Err("the entry is lost".to_owned()),
+                Source::Translator => s.translate_again_in(quad, None),
+            };
+            let (bytes, had) = t.code.get_or_again(without, &t.host).expect("had again");
+            assert_eq!(had, Had::Again(Source::Translator), "quad {quad}");
+            assert_eq!(&bytes[..], &first[..], "quad {quad}");
+        }
+        std::fs::remove_dir_all(dir).expect("remove test cache");
+    }
+}
+
+#[cfg(test)]
+#[path = "../../clancy-shader/tests/page_boundaries/page_boundary_input.rs"]
+mod page_boundary_input;

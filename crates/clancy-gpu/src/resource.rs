@@ -120,6 +120,29 @@ impl ResourceDesc {
     pub(crate) fn samples(&self) -> u32 {
         self.sample_count
     }
+
+    /// Whether it is a render target the console keeps linear
+    /// ([`linear_target`]): the phone camera's picture.
+    pub(crate) fn console_linear_target(&self) -> bool {
+        linear_target(self)
+    }
+}
+
+/// Whether a title texture of console description `desc` is a render
+/// target the console keeps in the linear layout (its description's layout
+/// field 1, or 0x100 with swizzle mode 0, [`texture_layout`]): a 2D texture
+/// of one sample, no depth target, that the card draws to and the CPU
+/// reads in place on the console (the phone camera's picture). Never
+/// compressed there.
+fn linear_target(desc: &ResourceDesc) -> bool {
+    const TEXTURE_2D: u32 = 3;
+    const TARGET: u32 = 1;
+    const DEPTH: u32 = 2;
+    desc.dimension == TEXTURE_2D
+        && desc.flags & TARGET != 0
+        && desc.flags & DEPTH == 0
+        && desc.sample_count <= 1
+        && matches!(desc.layout, 1 | 0x100)
 }
 
 #[repr(C)]
@@ -4628,6 +4651,46 @@ mod resource_desc1_tests {
             );
             assert!(placed_out.is_null());
         }
+    }
+}
+
+#[cfg(test)]
+mod linear_target_tests {
+    use super::*;
+
+    fn desc(dimension: u32, flags: u32, samples: u32, layout: u32) -> ResourceDesc {
+        ResourceDesc {
+            dimension,
+            alignment: 0,
+            width: 960,
+            height: 536,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28,
+            sample_count: samples,
+            sample_quality: 0,
+            layout,
+            flags,
+        }
+    }
+
+    #[test]
+    fn only_linear_2d_colour_targets_of_one_sample_are_linear_targets() {
+        // The phone photo: 960x536 R8G8B8A8, a target, layout field 0x100.
+        assert!(desc(3, 1, 1, 0x100).console_linear_target());
+        assert!(linear_target(&desc(3, 1, 1, 1)));
+        assert!(linear_target(&desc(3, 1 | 4, 1, 0x100)));
+        // A sample count of 0 is one sample.
+        assert!(linear_target(&desc(3, 1, 0, 1)));
+        // Tiled, or the library's pick.
+        assert!(!linear_target(&desc(3, 1, 1, 0)));
+        assert!(!linear_target(&desc(3, 1, 1, 0x105)));
+        // No target, a depth target, several samples, another shape.
+        assert!(!linear_target(&desc(3, 0, 1, 1)));
+        assert!(!linear_target(&desc(3, 1 | 2, 1, 1)));
+        assert!(!linear_target(&desc(3, 1, 4, 1)));
+        assert!(!linear_target(&desc(4, 1, 1, 1)));
+        assert!(!linear_target(&desc(2, 1, 1, 1)));
     }
 }
 

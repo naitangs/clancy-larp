@@ -3770,6 +3770,7 @@ impl State {
             return false;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            crate::pipeline::note_unmade(self.pipeline as This);
             return false;
         };
         if p.compute || p.mesh != mesh {
@@ -5025,6 +5026,7 @@ impl State {
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "dispatch: dropped, no host pipeline"
             );
+            crate::pipeline::note_unmade(self.pipeline as This);
             list.draw_counts.dropped();
             #[cfg(feature = "diagnostics")]
             {
@@ -6577,7 +6579,7 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let entry = match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
+                let entry = match title(k).and_then(|_| bytes_word(list, host, handle(k), entry_kind(e))) {
                     Some(word) => {
                         built.bytes.push(slot);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
@@ -6737,7 +6739,7 @@ impl State {
     ) {
         use crate::tablefill::{self, N};
         let found = if was_bytes {
-            bytes_word(list, host, handle)
+            bytes_word(list, host, handle, entry_kind(old))
         } else {
             self.list_entry(list, title, host, heap_key, staged_here, handle, entry_kind(old), false, None)
                 .filter(|e| e.own == Own::of(old))
@@ -7476,8 +7478,9 @@ impl State {
         let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
         // A stencil quad begins the radar background group. Identify its
         // geometry as well as its shader, since menus use the same shader.
-        if pipeline.stages.iter().any(|s| s.shader.hash == "2372f66e8b65736f") {
-            self.hud_radar_group = (|| {
+        let stencil_quad = pipeline.stages.iter().any(|s| s.shader.hash == "2372f66e8b65736f");
+        let stencil_radar = stencil_quad
+            && (|| {
                 let Root::Table(table) = self.roots_ref(false).first()? else { return None };
                 let View::Constant(address, 768) = crate::descriptor::view(*table)? else { return None };
                 let mut bytes = [0u8; 16];
@@ -7485,8 +7488,7 @@ impl State {
                 let x = f32::from_le_bytes(bytes[..4].try_into().ok()?);
                 let translation = f32::from_le_bytes(bytes[12..].try_into().ok()?);
                 Some((x - 0.3229167).abs() < 0.0001 && (translation + 0.97083336).abs() < 0.0001)
-            })().is_some_and(|matched| matched) as u8;
-        }
+            })().unwrap_or(false);
         let minimap = (|| {
             if !pipeline.stages.iter().any(|s| s.shader.hash == "67e814f3c3be6dac")
                 || !pipeline.stages.iter().any(|s| s.shader.hash == "46447d58f4954cd1")
@@ -7501,13 +7503,25 @@ impl State {
             // The isolated radar surface observed in the retail Series X capture.
             Some((source.Width, source.Height, source.Format.0) == (994, 624, 87))
         })().unwrap_or(false);
-        let radar_group = self.hud_radar_group != 0;
-        if minimap {
-            // The adjacent clock and mouse glyph are submitted after the
-            // radar texture, until the next stencil group starts.
-            self.hud_radar_group = 2;
-        }
-        crate::hud_layout::viewport(*viewport, minimap || radar_group)
+        // The round badge behind the health heart, submitted after the radar
+        // and its clock: its shader with the badge's constants.
+        let health_badge = (|| {
+            if !pipeline.stages.iter().any(|s| s.shader.hash == "d166c341988178de") {
+                return None;
+            }
+            let Root::Table(table) = self.roots_ref(false).first()? else { return None };
+            let View::Constant(address, 1536) = crate::descriptor::view(*table)? else { return None };
+            let mut bytes = [0u8; 32];
+            if !crate::host::read_into(address as *const u8, &mut bytes) { return None; }
+            let f = |i: usize| {
+                f32::from_le_bytes([bytes[i * 4], bytes[i * 4 + 1], bytes[i * 4 + 2], bytes[i * 4 + 3]])
+            };
+            Some(health_badge_colour([f(0), f(1), f(2)], [f(4), f(5), f(6)]))
+        })().unwrap_or(false);
+        let (group, in_radar) =
+            next_hud_radar_group(self.hud_radar_group, stencil_quad, stencil_radar, minimap, health_badge);
+        self.hud_radar_group = group;
+        crate::hud_layout::viewport(*viewport, in_radar)
     }
 
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
@@ -7779,6 +7793,7 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            crate::pipeline::note_unmade(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -8224,22 +8239,56 @@ fn entry_kind(entry: u32) -> ResourceType {
     }
 }
 
-/// The word of the table entry at `handle` if its record carries bytes of
-/// the fed heap (`crate::descriptor::stage::carried_bytes`): their place in
-/// the heap view (`clancy_shader::emit::BYTES_IN_HEAP`), and the list's
-/// read of them noted, as for a table's constants ([`table_constants`]):
-/// they are complete before the list is closed, and its submission goes
-/// behind their copies. No view is made and nothing is held; the word
-/// stands while the list does. None for any other record, and for bytes the
-/// heap view does not show on 16 bytes (or with no heap view): that entry
-/// is a view like any other.
-fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle: u64) -> Option<u32> {
+/// The word of the table entry at `handle`, made readable as `kind`, if its
+/// record carries bytes of the fed heap
+/// (`crate::descriptor::stage::carried_bytes`): their place in the heap view
+/// (`clancy_shader::emit::BYTES_IN_HEAP`), and the list's read of them
+/// noted, as for a table's constants ([`table_constants`]): they are
+/// complete before the list is closed, and its submission goes behind their
+/// copies. No view is made and nothing is held; the word stands while the
+/// list does. None for any other record, and for bytes the heap view does
+/// not show on 16 bytes, or on 4 at an SRV entry where [`bytes_placed`]
+/// (or with no heap view): that entry is a view like any other.
+fn bytes_word(
+    list: &HostList,
+    host: &crate::descriptor::host::HostHeap,
+    handle: u64,
+    kind: ResourceType,
+) -> Option<u32> {
     let r = crate::descriptor::staged_record(handle)?;
     let (at, len) = crate::descriptor::stage::carried_bytes(&r)?;
-    let units = host.heap_view(at, len)?;
+    // Translated programs read the place of a word's bytes at raw views, on AMD hosts (not RDNA 2).
+    let named = if kind == ResourceType::Srv && bytes_placed() {
+        host.heap_bytes(at, len)?
+    } else {
+        host.heap_view(at, len)?
+    };
     let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
     copy.refresh(list, at, u64::from(len), Ask::sized(Who::TableSrv, u64::from(len)));
-    Some(clancy_shader::emit::BYTES_IN_HEAP | units)
+    Some(clancy_shader::emit::BYTES_IN_HEAP | named)
+}
+
+/// Whether a list names a raw view's bytes that begin 4, 8 or 12 bytes into a
+/// unit of 16 of the heap view by their place (`clancy_shader::emit::BYTES_PLACE`)
+/// in place of a view made at each bind: on AMD hosts that are not RDNA 2, whose
+/// translations read it (the translator's own word, `reads_bytes_place`, so the
+/// two always agree), unless `CLANCY_HEAP_BYTES_PLACE=0`. Read once, said once.
+fn bytes_placed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let amd = clancy_shader::emit::reads_bytes_place();
+        // (on by default: unset, or any word but an off one)
+        let on = amd
+            && (std::env::var_os("CLANCY_HEAP_BYTES_PLACE").is_none() || clancy_core::switch::on("CLANCY_HEAP_BYTES_PLACE"));
+        if amd {
+            tracing::info!(
+                on,
+                "descriptor tables: raw views' bytes 4, 8 or 12 bytes into a unit of 16 named by their place \
+                 (CLANCY_HEAP_BYTES_PLACE)"
+            );
+        }
+        on
+    })
 }
 
 /// A list's entry (its index and class) with what a walk found: what its
@@ -9169,6 +9218,7 @@ mod tests {
         assert_eq!(parts([MAX, MAX, MAX]), [(0, [MAX, MAX, MAX])]);
         assert_eq!(parts([1, 1, 1]), [(0, [1, 1, 1])]);
         // x past it: the parts in order, each told its first group, as before.
+        assert_eq!(parts([MAX + 1, 1, 1]), [(0, [MAX, 1, 1]), (MAX, [1, 1, 1])]);
         assert_eq!(parts([131_072, 2, 3]), [(0, [MAX, 2, 3]), (MAX, [MAX, 2, 3]), (2 * MAX, [2, 2, 3])]);
         // y and z past it: parts of the same x groups, numbered from 0.
         assert_eq!(parts([4, MAX + 1, 1]), [(0, [4, MAX, 1]), (0, [4, 1, 1])]);
@@ -9203,6 +9253,106 @@ fn map_hud_scissors_into(
         top: (viewport.TopLeftY + r.top as f32 * viewport.Height / 2160.0).floor() as i32,
         bottom: (viewport.TopLeftY + r.bottom as f32 * viewport.Height / 2160.0).ceil() as i32,
     }));
+}
+
+/// The health heart's round badge by its constants: a colour below -0.5 in
+/// each channel and a multiplier of 1 on each.
+fn health_badge_colour(colour: [f32; 3], multiplier: [f32; 3]) -> bool {
+    colour.iter().all(|&c| c < -0.5) && multiplier.iter().all(|&m| (m - 1.0).abs() < 0.01)
+}
+
+/// The radar group after a HUD draw (0 outside it), and whether the draw is
+/// laid out with the radar. A stencil quad starts a group, the radar's when
+/// its constants are the radar's; the radar's texture keeps the group open
+/// for the clock and mouse glyph drawn after it. The health heart's badge
+/// closes it: the badge and the heart after it belong with the health bar
+/// in the centred interface, not with the radar at the edge or its scale.
+fn next_hud_radar_group(
+    current: u8,
+    stencil_quad: bool,
+    stencil_radar: bool,
+    minimap: bool,
+    health_badge: bool,
+) -> (u8, bool) {
+    if stencil_quad {
+        let group = u8::from(stencil_radar);
+        return (group, group != 0);
+    }
+    if minimap {
+        return (2, true);
+    }
+    if health_badge {
+        return (0, false);
+    }
+    (current, current != 0)
+}
+
+#[cfg(test)]
+mod hud_radar_group_tests {
+    use super::{health_badge_colour, next_hud_radar_group};
+
+    /// Without a health badge the group goes as it went before.
+    #[test]
+    fn without_the_badge_the_group_is_kept_as_before() {
+        let before = |current: u8, stencil_quad: bool, stencil_radar: bool, minimap: bool| {
+            let mut group = current;
+            if stencil_quad {
+                group = u8::from(stencil_radar);
+            }
+            let in_radar = minimap || group != 0;
+            if minimap {
+                group = 2;
+            }
+            (group, in_radar)
+        };
+        for current in 0..=2u8 {
+            for bits in 0..8u8 {
+                let (quad, radar, minimap) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+                // The stencil quad and the radar's texture are different shaders.
+                if quad && minimap {
+                    continue;
+                }
+                assert_eq!(
+                    next_hud_radar_group(current, quad, radar, minimap, false),
+                    before(current, quad, radar, minimap),
+                    "group {current}, quad {quad}, radar {radar}, minimap {minimap}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_health_badge_and_heart_leave_the_radar_group() {
+        let group = std::cell::Cell::new(0u8);
+        let draw = |quad, radar, minimap, badge| {
+            let (next, in_radar) = next_hud_radar_group(group.get(), quad, radar, minimap, badge);
+            group.set(next);
+            in_radar
+        };
+        // The radar's stencil quad, its fill and blips, its texture, its clock.
+        assert!(draw(true, true, false, false));
+        assert!(draw(false, false, false, false));
+        assert!(draw(false, false, false, false));
+        assert!(draw(false, false, true, false));
+        assert!(draw(false, false, false, false));
+        // The health badge, the heart after it and the health bar's stencil quad.
+        assert!(!draw(false, false, false, true));
+        assert!(!draw(false, false, false, false));
+        assert!(!draw(true, false, false, false));
+        assert_eq!(group.get(), 0);
+        // The next frame's radar is the radar again.
+        assert!(draw(true, true, false, false));
+    }
+
+    #[test]
+    fn the_badge_is_known_by_its_colour_and_multiplier() {
+        assert!(health_badge_colour([-1.0, -1.0, -1.0], [1.0, 1.0, 1.0]));
+        assert!(health_badge_colour([-0.6, -2.0, -1.0], [1.005, 0.995, 1.0]));
+        assert!(!health_badge_colour([-1.0, -1.0, 0.0], [1.0, 1.0, 1.0]));
+        assert!(!health_badge_colour([1.0, 1.0, 1.0], [1.0, 1.0, 1.0]));
+        assert!(!health_badge_colour([-1.0, -1.0, -1.0], [1.0, 0.5, 1.0]));
+        assert!(!health_badge_colour([f32::NAN, -1.0, -1.0], [1.0, 1.0, 1.0]));
+    }
 }
 
 #[cfg(test)]

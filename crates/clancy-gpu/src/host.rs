@@ -1238,8 +1238,8 @@ fn retire_at() -> Option<u64> {
 /// (`crate::descriptor::stage::list_watermark`) had not run yet: such a list
 /// may name it and be submitted later, out of the order of submissions. Moved
 /// to [`RETIRED`] by [`bury`] once no such list is live. With each, the bytes
-/// it was counted at ([`HELD_FOR_LISTS`]).
-static RETIRED_LISTS: Mutex<std::collections::VecDeque<(u64, u64, Retired)>> =
+/// it was counted at ([`HELD_FOR_LISTS`]) and its kind ([`HELD_BY_KIND`]).
+static RETIRED_LISTS: Mutex<std::collections::VecDeque<(u64, u64, Retiring, Retired)>> =
     Mutex::new(std::collections::VecDeque::new());
 
 /// What [`retire_as`] lets go of, for the hold of heaps
@@ -1273,10 +1273,61 @@ pub(crate) enum Retiring {
 }
 
 impl Retiring {
+    /// Its place in [`HELD_BY_KIND`] and [`Retiring::ALL`]: a kind added has to be given one here.
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Retiring::Other => 0,
+            Retiring::PlacedTexture => 1,
+            Retiring::PlacedHeap => 2,
+            Retiring::CopyHeap => 3,
+            Retiring::RtStructure => 4,
+            Retiring::RtPrebuilt => 5,
+        }
+    }
+
     /// Whether the hold of heaps holds this kind.
     pub(crate) const fn held_by_heaps_hold(self) -> bool {
         !matches!(self, Retiring::Other)
     }
+
+    /// Every kind, in [`HELD_BY_KIND`]'s order, with its name in the card memory summary.
+    pub(crate) const ALL: [(Retiring, &'static str); RETIRING_KINDS] = [
+        (Retiring::Other, "other"),
+        (Retiring::PlacedTexture, "textures"),
+        (Retiring::PlacedHeap, "alias heaps"),
+        (Retiring::CopyHeap, "copies"),
+        (Retiring::RtStructure, "rt structures"),
+        (Retiring::RtPrebuilt, "rt prebuilt"),
+    ];
+}
+
+/// How many [`Retiring`] kinds there are.
+pub(crate) const RETIRING_KINDS: usize = 6;
+
+// Every kind of [`Retiring::ALL`] at its own index, and none past the counts' arrays: a kind
+// added to the enum without a place there, or a place past them, does not build.
+const _: () = {
+    let mut i = 0;
+    while i < RETIRING_KINDS {
+        assert!(Retiring::ALL[i].0.index() == i);
+        i += 1;
+    }
+    assert!(Retiring::RtPrebuilt.index() + 1 == RETIRING_KINDS);
+};
+
+/// The bytes waiting in [`RETIRED_LISTS`] now by [`Retiring`] kind (its `as usize`), and
+/// the same at the moment [`HELD_FOR_LISTS`]'s peak was last raised: which memory a list
+/// kept live holds back (an 8 GB card's summary had 978 MB waiting at once, in the minutes
+/// its use stood 900-1,200 MB past its budget). Diagnostics only: nothing goes by them.
+static HELD_BY_KIND: [std::sync::atomic::AtomicU64; RETIRING_KINDS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; RETIRING_KINDS];
+static HELD_PEAK_BY_KIND: [std::sync::atomic::AtomicU64; RETIRING_KINDS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; RETIRING_KINDS];
+
+/// [`HELD_BY_KIND`] and [`HELD_PEAK_BY_KIND`]: bytes waiting for live lists now by kind,
+/// and by kind at the last peak.
+pub(crate) fn held_for_lists_by_kind() -> [[u64; RETIRING_KINDS]; 2] {
+    [&HELD_BY_KIND, &HELD_PEAK_BY_KIND].map(|a| std::array::from_fn(|i| a[i].load(Ordering::Relaxed)))
 }
 
 /// Whether an object of `kind` waits for every list live now: with the
@@ -1330,8 +1381,16 @@ pub(crate) fn retire_as<T: 'static>(kind: Retiring, bytes: u64, object: T) {
             HELD_FOR_LISTS[HELD_TOTAL_N].fetch_add(1, Ordering::Relaxed);
             if bytes != 0 {
                 HELD_FOR_LISTS[HELD_TOTAL_BYTES].fetch_add(bytes, Ordering::Relaxed);
+                if let Some(held) = HELD_BY_KIND.get(kind.index()) {
+                    held.fetch_add(bytes, Ordering::Relaxed);
+                }
                 let now = HELD_FOR_LISTS[HELD_BYTES].fetch_add(bytes, Ordering::Relaxed) + bytes;
                 let before = HELD_FOR_LISTS[HELD_PEAK].fetch_max(now, Ordering::Relaxed);
+                if now > before {
+                    for (peak, held) in HELD_PEAK_BY_KIND.iter().zip(&HELD_BY_KIND) {
+                        peak.store(held.load(Ordering::Relaxed), Ordering::Relaxed);
+                    }
+                }
                 if now > HELD_WARN_BYTES && before <= HELD_WARN_BYTES {
                     tracing::warn!(
                         held_mb = now >> 20,
@@ -1344,7 +1403,7 @@ pub(crate) fn retire_as<T: 'static>(kind: Retiring, bytes: u64, object: T) {
             RETIRED_LISTS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push_back((stamp, bytes, Retired(Box::new(object))));
+                .push_back((stamp, bytes, kind, Retired(Box::new(object))));
             return;
         }
     }
@@ -1466,9 +1525,14 @@ fn bury(finished: u64) {
             let at = retire_at().unwrap_or(STARTED.load(Ordering::Acquire) + 1);
             let (mut n, mut bytes) = (0u64, 0u64);
             while lists.front().is_some_and(|(stamp, ..)| *stamp < oldest) {
-                if let Some((_, b, object)) = lists.pop_front() {
+                if let Some((_, b, kind, object)) = lists.pop_front() {
                     n += 1;
                     bytes += b;
+                    if b != 0 {
+                        if let Some(held) = HELD_BY_KIND.get(kind.index()) {
+                            held.fetch_sub(b, Ordering::Relaxed);
+                        }
+                    }
                     promoted.push((at, object));
                 }
             }
@@ -2026,13 +2090,15 @@ fn card_clock_line(frames: f64, ms: f64) -> Option<f64> {
 /// ([`Host::video_memory_groups`]), in the words of the memory account's
 /// line (`crate::hostmem`).
 fn card_memory_line([own, shared]: [[u64; 4]; 2]) -> String {
+    let reserved = own[3] >> 20;
     format!(
         "  card memory, the system's count: the card's own in use {} MB of a budget of {} MB, the PC's shared with the \
-         card in use {} MB of {} MB",
+         card in use {} MB of {} MB{}",
         own[1] >> 20,
         own[0] >> 20,
         shared[1] >> 20,
         shared[0] >> 20,
+        if reserved == 0 { String::new() } else { format!("; {reserved} MB of the card's own reserved") },
     )
 }
 
@@ -2353,6 +2419,8 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
                 text.push_str(&host.removal_data(&runs));
                 drop(runs);
                 drop(line);
+            } else if !text.contains(crate::rt::REMOVAL_NOTE) {
+                text.push_str(&crate::rt::removal_note());
             }
             log_removal_context();
         }
@@ -2385,6 +2453,61 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         Some(report) => report(&text),
         None => std::process::abort(),
     }
+}
+
+/// How long [`fence_reads_removed`] asks for the removal reason before it reports without one.
+const REASON_WAIT_MS: u64 = 1_000;
+
+/// The card watch (`crate::stall`) saw the graphics queue's fence read `u64::MAX`, as a removed
+/// device's fences read, at the end of a stall of `stood_ms` it fed the watchdog through, with
+/// `sent` the last value signalled. The runtime says the device removed only seconds later: the
+/// report came 7.5 s (#1287, 01:07:35.9 to 01:07:43.4) and 1.8 s (#1291, 01:10:57.5 to
+/// 01:10:59.3) after the fence read so, the screen standing still meanwhile. Without
+/// device-removed data (`CLANCY_D3D12_DRED`), the reason is asked for up to [`REASON_WAIT_MS`]
+/// and the run is ended then, with the reason if it came. With it on, nothing is done here: the
+/// breadcrumbs and the fault address are given only once the runtime says the device removed, and
+/// the report that waits for that carries them.
+pub(crate) fn fence_reads_removed(stood_ms: u64, sent: u64) {
+    if !removal_by_fence_on(dred_on()) {
+        return;
+    }
+    let Some(host) = host_if_initialized() else { return };
+    let began = now_ms();
+    loop {
+        // Another thread found the removal first: its report ends the run.
+        if lost() || removal_seen() {
+            return;
+        }
+        if removed_reason(&host.device).is_err() {
+            fail(format_args!(
+                "host GPU device removed: the card stood still {stood_ms} ms, then the graphics queue's fence \
+                 read as reached (u64::MAX), as a removed device's fences do"
+            ));
+        }
+        if now_ms().saturating_sub(began) >= REASON_WAIT_MS {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    log_removal_context();
+    fail(format_args!(
+        "host GPU device removed: the card stood still {stood_ms} ms, then the graphics queue's fence read as reached \
+         (u64::MAX, {sent} signalled), as a removed device's fences do; Windows had not said the reason {} ms \
+         later, and the run is ended without waiting for it (CLANCY_D3D12_DRED=1 waits, for the breadcrumbs)",
+        REASON_WAIT_MS
+    ));
+}
+
+/// Whether [`fence_reads_removed`] ends the run: without device-removed data only.
+fn removal_by_fence_on(dred: bool) -> bool {
+    !dred
+}
+
+#[cfg(test)]
+#[test]
+fn a_fence_read_as_reached_ends_the_run_only_without_device_removed_data() {
+    assert!(removal_by_fence_on(false));
+    assert!(!removal_by_fence_on(true), "the breadcrumbs come only once the runtime says removed");
 }
 
 /// The removal reason by name, with what it means, for the failure text.
@@ -3663,7 +3786,14 @@ fn create() -> windows::core::Result<Host> {
             {
                 dred.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                 dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-                tracing::info!("device-removed data on (CLANCY_D3D12_DRED): breadcrumbs and page faults");
+                if std::env::var_os("CLANCY_D3D12_DRED").is_some() {
+                    tracing::info!("device-removed data on (CLANCY_D3D12_DRED): breadcrumbs and page faults");
+                } else {
+                    tracing::info!(
+                        "device-removed data on by default on an Intel card: breadcrumbs and page faults \
+                         (CLANCY_D3D12_DRED=0 turns it off)"
+                    );
+                }
             } else {
                 tracing::warn!("device-removed data asked (CLANCY_D3D12_DRED) but this D3D12 gave no settings for it");
             }
@@ -5046,13 +5176,54 @@ fn record_twin_copy(
 /// ([`HostList::note_program`]), so the report of either names the programs
 /// the card stood in.
 ///
-/// Off unless `CLANCY_D3D12_DRED=1`. It was on by default in the 1.9.9 work, and in 1.9.8 for
-/// three days after a run the card ended: a player's RX 6650 XT ran at 18 fps instead of 30 at
-/// every start of those days with it on (not measured apart from the rest), so a removal no
-/// longer turns it on by itself.
+/// A set `CLANCY_D3D12_DRED` wins (an empty value is off). Unset, it is on only when the card the
+/// layer will run on is an Intel one under Windows ([`dred_default`]) and off on every other card.
+/// It was on by default in the 1.9.9 work, and in 1.9.8 for three days after a run the card ended:
+/// a player's RX 6650 XT ran at 18 fps instead of 30 at every start of those days with it on (not
+/// measured apart from the rest), so a removal no longer turns it on by itself. On Intel Arc the
+/// cards of the 1.9.9 reports stopped with the workarounds of `crate::arc` on and no breadcrumbs
+/// to say where, and most of those players' runs end in a removal; there a report that names the
+/// stopped command is worth its cost.
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| clancy_core::switch::on("CLANCY_D3D12_DRED"))
+    *ON.get_or_init(|| {
+        let set = std::env::var_os("CLANCY_D3D12_DRED").is_some();
+        dred_for(set, clancy_core::switch::on("CLANCY_D3D12_DRED"), dred_default)
+    })
+}
+
+/// [`dred_on`] of a variable that is `set` (and then reads `said`), with `intel` asked only when it
+/// is not.
+fn dred_for(set: bool, said: bool, intel: impl FnOnce() -> bool) -> bool {
+    if set { said } else { intel() }
+}
+
+/// Whether the card the layer will run on is an Intel one under native Windows: the first
+/// hardware adapter in the order [`select_host_adapter`] tries them (high performance first), by
+/// the card's own vendor id (`crate::realcard`). Asked before the device is made, as the
+/// device-removed data settings must be.
+fn dred_default() -> bool {
+    if on_wine() {
+        return false;
+    }
+    // SAFETY: plain DXGI enumeration; nothing is kept.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) else {
+            return false;
+        };
+        let mut idx = 0u32;
+        while let Ok(adapter) =
+            factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+        {
+            idx += 1;
+            let Ok(desc) = crate::realcard::desc1(&adapter) else { continue };
+            if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                continue;
+            }
+            return desc.VendorId == 0x8086;
+        }
+    }
+    false
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
@@ -13388,11 +13559,14 @@ impl Host {
     /// command in a diagnostics build, the program in one without; or, in
     /// lists that never started, the pipelines they bind).
     fn removal_data(&self, runs: &[&HostList]) -> String {
+        // What ray tracing did to its structures' memory just before, DRED or not: the stops in
+        // its passes are read against it (`crate::rt::removal_note`).
+        let rt = crate::rt::removal_note();
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.
-            return if dred_on() { "; no device-removed data from this D3D12".to_owned() } else { String::new() };
+            return if dred_on() { format!("{rt}; no device-removed data from this D3D12") } else { rt };
         };
-        let mut text = String::new();
+        let mut text = rt;
         let mut fault_va = None;
         // SAFETY: the outputs are the runtime's, valid while the device
         // lives; nodes are walked as linked, histories have their counts.
@@ -13989,8 +14163,9 @@ impl HostList {
     }
 
     /// The list's last use of `copy` ([`HostList::uses`]), if it has one:
-    /// for the diagnostics that read a texture inside the list.
-    #[cfg(feature = "diagnostics")]
+    /// for the diagnostics that read a texture inside the list, and for a
+    /// readback item's copy of a render target the console keeps linear
+    /// (`crate::list` `copy_into_block`).
     pub(crate) fn last_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Option<u32> {
         let named = self.named.lock().unwrap_or_else(|e| e.into_inner());
         named.get(&(std::sync::Arc::as_ptr(copy) as usize)).map(|n| n.last).filter(|&last| last != 0)
@@ -14057,6 +14232,13 @@ impl HostList {
             std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *stated))
         });
         crate::barriers::resolve_subresource_layout(shape, initial, relevant, subresource)
+    }
+
+    /// Whether a barrier entry of the title's read for this list so far
+    /// names `copy` ([`HostList::stated`]), any of its subresources.
+    pub(crate) fn states(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> bool {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.iter().any(|(held, _, _)| std::sync::Arc::ptr_eq(held, copy))
     }
 
     /// A texture of the layer's own (`crate::resource::HostTexture::rest`)
@@ -17937,6 +18119,12 @@ mod meter_tests {
             "  card memory, the system's count: the card's own in use 9012 MB of a budget of 10300 MB, the PC's \
              shared with the card in use 312 MB of 15000 MB"
         );
+        // With the card's memory reserved, the reservation after it.
+        assert_eq!(
+            card_memory_line([[mb(7_300), mb(6_900), mb(3_650), mb(7_178)], [mb(15_000), mb(312), 3, 4]]),
+            "  card memory, the system's count: the card's own in use 6900 MB of a budget of 7300 MB, the PC's \
+             shared with the card in use 312 MB of 15000 MB; 7178 MB of the card's own reserved"
+        );
     }
 
     #[test]
@@ -18125,7 +18313,11 @@ impl Host {
             );
             // As before a resize: nothing of ours still holds a back buffer.
             settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
+            if !crate::dlssfg::before_resize() {
+                // Frame generation's lists may still write its buffers:
+                // made again at a later present.
+                return None;
+            }
             crate::latewarp::before_resize();
             crate::slfg::resizing();
             // Also retire windows whose destruction we did not observe.
@@ -18151,7 +18343,11 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
+            if !crate::dlssfg::before_resize() {
+                // Frame generation's lists may still name them: resized at
+                // a later present.
+                return None;
+            }
             crate::latewarp::before_resize();
             crate::slfg::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
@@ -18172,6 +18368,7 @@ impl Host {
                         "swap chain: buffers made again for another size or format"
                     );
                     self.log_video_memory("right after the swap chain's buffers were made again");
+                    crate::sessionwatch::made(crate::sessionwatch::Made::SwapChain, 0);
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, width, height, "swap chain: not resized");
@@ -18584,6 +18781,7 @@ impl Host {
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
+            crate::sessionwatch::made(crate::sessionwatch::Made::SwapChain, 0);
             Ok(Presenter {
                 swap_chain,
                 width,
@@ -18909,8 +19107,9 @@ impl Host {
         // said at once, with what was in use at the last look, so the log
         // has the moment. (It fell from 11,242 MB to some 10,300 MB with
         // the first world frame in seven runs, and the memory line,
-        // seconds later, was the first to show it. We reserve nothing
-        // and make the swap chain once, at the start.)
+        // seconds later, was the first to show it, with nothing reserved
+        // and the swap chain made once, at the start. A small card now
+        // reserves its memory, `crate::cardmem` reserve_look.)
         static LAST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
         let now = [own.Budget, own.CurrentUsage, shared.CurrentUsage];
         let last = [0, 1, 2].map(|i| LAST[i].swap(now[i], Ordering::Relaxed));
@@ -19053,7 +19252,7 @@ impl Host {
     /// Both of the system's memory groups for this process, in bytes: for
     /// the card's own memory and then for the PC's memory shared with the
     /// card, the budget, the use, what could still be reserved and what
-    /// is reserved (the layer reserves none).
+    /// is reserved (on a small card, `crate::cardmem` reserve_look).
     pub(crate) fn video_memory_groups(&self) -> Option<[[u64; 4]; 2]> {
         let adapter = self.adapter.as_ref()?;
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
@@ -19071,6 +19270,17 @@ impl Host {
             [m.Budget, m.CurrentUsage, m.AvailableForReservation, m.CurrentReservation]
         };
         Some([all(&own), all(&shared)])
+    }
+
+    /// Asks the system to keep `bytes` of the card's own memory for this process
+    /// (`IDXGIAdapter3::SetVideoMemoryReservation`; `crate::cardmem` reserve_look): the least it
+    /// holds the process's budget at, and what it moves to the PC's memory last. 0 gives it back.
+    pub(crate) fn reserve_video_memory(&self, bytes: u64) -> windows::core::Result<()> {
+        let Some(adapter) = self.adapter.as_ref() else {
+            return Err(windows::Win32::Foundation::E_NOINTERFACE.into());
+        };
+        // SAFETY: a live adapter, its first node and the card's own memory group.
+        unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, bytes) }
     }
 
     /// Logs [`Self::video_memory_groups`], with `when` it is said.
@@ -19710,6 +19920,70 @@ fn is_breadcrumb_barrier(op: &D3D12_AUTO_BREADCRUMB_OP) -> bool {
     *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER || *op == D3D12_AUTO_BREADCRUMB_OP_BARRIER
 }
 
+/// Of the lists the breadcrumbs name (`(done, count, op)`: the commands done, the list's commands,
+/// and the op of the command it stopped at, or -1 when it finished), the first the card stopped
+/// inside: some of its commands done and not all, and not standing at its beginning (op 46). The
+/// lists behind the one the card was running read `0/n` at op 46: not begun.
+fn stopped_part_way(lists: &[(u32, u32, i32)]) -> Option<(u32, u32, i32)> {
+    lists
+        .iter()
+        .copied()
+        .find(|&(done, count, op)| done > 0 && done < count && op != D3D12_AUTO_BREADCRUMB_OP_BEGIN_COMMAND_LIST.0)
+}
+
+/// With device-removed data on, once the device is removed: the list of ours the card stopped
+/// inside, by the runtime's breadcrumbs ([`stopped_part_way`]), in words ("command 124 of 179 (op
+/// 6)"). `None` without that data, when no list stopped part way (every list ran to its end or had
+/// not begun: the card was not inside one of ours), or when Windows says the driver itself failed
+/// (DRIVER_INTERNAL_ERROR, as after its compiler crashed on #1343's B580): then a pipeline the
+/// driver was making stays a suspect. For `crate::pipeline::removed_while_making`: a pipeline
+/// inside a creation call is in no list the card runs, so a card that stopped inside a list is
+/// no evidence against the pipelines in the making at that moment.
+pub(crate) fn card_stopped_in_a_list() -> Option<String> {
+    if !dred_on() {
+        return None;
+    }
+    let host = host_if_initialized()?;
+    // SAFETY: plain queries of our device after its removal; the breadcrumb nodes are walked as
+    // linked, each history read only below its own count.
+    unsafe {
+        match host.device.GetDeviceRemovedReason() {
+            Ok(()) => return None,
+            Err(e) if e.code() == DXGI_ERROR_DRIVER_INTERNAL_ERROR => return None,
+            Err(_) => {}
+        }
+        let dred = host.device.cast::<ID3D12DeviceRemovedExtendedData1>().ok()?;
+        let crumbs = dred.GetAutoBreadcrumbsOutput().ok()?;
+        let mut lists = Vec::new();
+        let mut node = crumbs.pHeadAutoBreadcrumbNode;
+        while let Some(p) = node.as_ref() {
+            let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
+            let op = if done < p.BreadcrumbCount && !p.pCommandHistory.is_null() {
+                (*p.pCommandHistory.add(done as usize)).0
+            } else {
+                -1
+            };
+            lists.push((done, p.BreadcrumbCount, op));
+            node = p.pNext;
+        }
+        stopped_part_way(&lists).map(|(done, count, op)| format!("command {done} of {count} (op {op})"))
+    }
+}
+
+#[test]
+fn only_a_list_stopped_part_way_is_the_card_stopped_inside_one() {
+    // #1389 (Arc B570): the lists before ran to their end, the one the card ran stopped at its
+    // 124th command (a dispatch), the ones behind it had not begun.
+    let b570 = [(6, 6, -1), (143, 143, -1), (124, 179, 6), (0, 95, 46), (0, 2, 46)];
+    assert_eq!(stopped_part_way(&b570), Some((124, 179, 6)));
+    // #1292/#1341: every list ran to its end; the card was not inside one of ours.
+    assert_eq!(stopped_part_way(&[(6, 6, -1), (2, 2, -1), (133, 133, -1)]), None);
+    // Lists not begun, alone or at their beginning, are not stops inside a list.
+    assert_eq!(stopped_part_way(&[(0, 95, 46), (0, 2, 46)]), None);
+    assert_eq!(stopped_part_way(&[(3, 9, 46)]), None);
+    assert_eq!(stopped_part_way(&[]), None);
+}
+
 fn marker_pixel_hash(marker: &str) -> Option<u64> {
     let at = marker.find("pixel ")?;
     let hex = marker.get(at + 6..at + 22)?;
@@ -20127,25 +20401,35 @@ pub fn set_borderless(on: bool) -> bool {
 }
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
-    // The startup display mode (`CLANCY_DISPLAY_MODE`): borderless once, on the window's thread.
-    if message == WM_APP_BORDERLESS {
-        if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
-            switch_borderless(HWND(hwnd));
-        }
-        return true;
+    // Alt held: bit 29 of the key's flags.
+    const ALT: isize = 1 << 29;
+    // The key was already down: a repeat.
+    const REPEAT: isize = 1 << 30;
+    const VK_RETURN: usize = 0x0D;
+    let shown = hwnd as usize != 0 && hwnd as usize == SHOWN_IN.load(Ordering::Acquire);
+    let enter = match message {
+        WM_SYSKEYDOWN => wparam == VK_RETURN,
+        // The character the key makes, which the default procedure would
+        // turn into the window menu's key.
+        WM_SYSCHAR => wparam == usize::from(b'\r'),
+        _ => false,
+    };
+    // Alt+Enter in the window shown in: taken here, whether or not it switches.
+    let key = enter && lparam & ALT != 0 && shown;
+    let kind = match message {
+        WM_APP_BORDERLESS => Asked::Start,
+        WM_APP_WINDOWED => Asked::Windowed,
+        // On the window's own thread and synchronous: the style and place are changed and
+        // `WINDOWED` updated before it returns (only the menu's and the start's switches are
+        // posted, as `WM_APP_*`).
+        WM_SYSKEYDOWN if key && lparam & REPEAT == 0 => Asked::Key,
+        _ => Asked::Nothing,
+    };
+    take_up(kind, shown && !SWITCHING.load(Ordering::Relaxed), &BORDERLESS_ASKED, &mut ShownIn(HWND(hwnd)));
+    if kind == Asked::Key {
+        report_key_switch(ON_ALT_ENTER.get());
     }
-    // The menu's borderless option ([`ask_borderless`]): taken up on the window's own
-    // thread, at any message of the window shown in (the option posts one).
-    if hwnd as usize != 0 && hwnd as usize == SHOWN_IN.load(Ordering::Acquire) && !SWITCHING.load(Ordering::Relaxed) {
-        let asked = BORDERLESS_ASKED.load(Ordering::Relaxed);
-        if asked != 0 && (asked == 2) != BORDERLESS_NOW.load(Ordering::Relaxed) {
-            switch_borderless(HWND(hwnd));
-        }
-    }
-    if message == WM_APP_WINDOWED {
-        if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
-            switch_borderless(HWND(hwnd));
-        }
+    if matches!(kind, Asked::Start | Asked::Windowed) {
         return true;
     }
     if message == WM_ACTIVATE && hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
@@ -20172,38 +20456,107 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         }
         return false;
     }
-    // Alt held: bit 29 of the key's flags.
-    const ALT: isize = 1 << 29;
-    // The key was already down: a repeat.
-    const REPEAT: isize = 1 << 30;
-    const VK_RETURN: usize = 0x0D;
-    let enter = match message {
-        WM_SYSKEYDOWN => wparam == VK_RETURN,
-        // The character the key makes, which the default procedure would
-        // turn into the window menu's key.
-        WM_SYSCHAR => wparam == usize::from(b'\r'),
-        _ => false,
-    };
-    if !enter || lparam & ALT == 0 || hwnd as usize != SHOWN_IN.load(Ordering::Acquire) {
-        return false;
-    }
-    if message == WM_SYSKEYDOWN && lparam & REPEAT == 0 {
-        // On the window's own thread and synchronous: the style and place
-        // are changed and `WINDOWED` updated before it returns (only the
-        // menu's and the start's switches are posted, as `WM_APP_*`).
-        switch_borderless(HWND(hwnd));
-        // Alt+Enter wins over the menu's choice until the menu changes it again.
-        let now = BORDERLESS_NOW.load(Ordering::Relaxed);
-        if BORDERLESS_ASKED.load(Ordering::Relaxed) != 0 {
-            BORDERLESS_ASKED.store(if now { 2 } else { 1 }, Ordering::Relaxed);
-        }
-        report_key_switch(ON_ALT_ENTER.get());
-    }
-    true
+    key
 }
 
-/// Whether the window shown in is borderless over its monitor now.
-static BORDERLESS_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A switch of the window shown in that is not the menu's borderless option's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Asked {
+    /// The start's display mode (`CLANCY_DISPLAY_MODE`) or the display-mode row, to
+    /// borderless (`WM_APP_BORDERLESS`).
+    Start,
+    /// The display-mode row, back to a frame (`WM_APP_WINDOWED`).
+    Windowed,
+    /// Alt+Enter, the key's first press.
+    Key,
+    /// None: only the menu's option may switch.
+    Nothing,
+}
+
+/// The window [`take_up`] switches.
+trait Switchable {
+    /// Whether it is borderless over its monitor now.
+    fn borderless(&self) -> bool;
+    /// Switches it from what it is to the other (which may not be made).
+    fn switch(&mut self, why: &'static str);
+}
+
+/// The window the picture is shown in, on its own thread.
+struct ShownIn(HWND);
+
+impl Switchable for ShownIn {
+    fn borderless(&self) -> bool {
+        borderless_now(self.0.0 as usize)
+    }
+    fn switch(&mut self, why: &'static str) {
+        switch_borderless(self.0, why);
+    }
+}
+
+/// What [`alt_enter`] does with the borderless switches of one message of `window`: `kind`
+/// what the message asks for; `menu` whether the menu's borderless option (`asked`, as
+/// [`BORDERLESS_ASKED`]) is taken up at it (a message of the window shown in, no switch
+/// running). The start's display mode, the display-mode row and Alt+Enter win over the
+/// option ([`asked_after_switch`]): an option left asking for the other mode would switch
+/// the window straight back, at every message.
+fn take_up(kind: Asked, menu: bool, asked: &std::sync::atomic::AtomicU8, window: &mut impl Switchable) {
+    // The start's: borderless once, before the option is looked at.
+    if kind == Asked::Start {
+        if !window.borderless() {
+            window.switch("the start's display mode or the display-mode row");
+        }
+        follow_the_window(asked, window.borderless());
+        return;
+    }
+    // The menu's borderless option ([`ask_borderless`]): taken up at any message of the
+    // window shown in (the option posts one). Left at default, only the atomic is read.
+    if menu {
+        let wanted = asked.load(Ordering::Relaxed);
+        if wanted != 0 && menu_asks_switch(wanted, window.borderless()) {
+            window.switch("the menu's Borderless fullscreen option");
+        }
+    }
+    match kind {
+        Asked::Windowed => {
+            if window.borderless() {
+                window.switch("the display-mode row");
+            }
+        }
+        Asked::Key => window.switch("Alt+Enter"),
+        Asked::Start | Asked::Nothing => return,
+    }
+    follow_the_window(asked, window.borderless());
+}
+
+/// Whether `hwnd` is borderless over its monitor now: [`WINDOWED`] keeps how it was before
+/// for that window alone, and nothing else says it, so the way back can never leave it said.
+fn borderless_now(hwnd: usize) -> bool {
+    WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.hwnd == hwnd)
+}
+
+/// Whether the menu's borderless option (`asked`, as [`BORDERLESS_ASKED`]) switches a window
+/// that is borderless (`now`) or not: only where it names the other mode.
+fn menu_asks_switch(asked: u8, now: bool) -> bool {
+    asked != 0 && (asked == 2) != now
+}
+
+/// The menu's borderless option after a switch it did not make left the window borderless
+/// (`now`) or not: one that names a mode names the window's, so [`menu_asks_switch`] does not
+/// switch it back; one that names nothing still names nothing.
+fn asked_after_switch(asked: u8, now: bool) -> u8 {
+    match (asked, now) {
+        (0, _) => 0,
+        (_, true) => 2,
+        (_, false) => 1,
+    }
+}
+
+/// [`asked_after_switch`] for a window borderless (`now`) or not, in one step: an option
+/// chosen in the menu meanwhile (on the title's thread) is not overwritten by an older value.
+fn follow_the_window(asked: &std::sync::atomic::AtomicU8, now: bool) {
+    let _ = asked.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |a| Some(asked_after_switch(a, now)));
+}
+
 /// What the menu asks: 0 nothing (the window stays as Alt+Enter leaves it), 1 a window
 /// with its frame, 2 borderless.
 static BORDERLESS_ASKED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -20221,9 +20574,20 @@ pub fn ask_borderless(on: Option<bool>) {
     }
 }
 
+/// Whether the window the picture is shown in is borderless over its monitor now, as
+/// [`borderless_now`] reads it; none while no window is shown.
+pub fn shown_borderless() -> Option<bool> {
+    let shown = SHOWN_IN.load(Ordering::Acquire);
+    (shown != 0).then(|| borderless_now(shown))
+}
+
 /// The menu's line for the borderless option.
 pub fn borderless_status() -> String {
-    if BORDERLESS_NOW.load(Ordering::Relaxed) { "Borderless over the monitor.".to_owned() } else { "A window with its frame.".to_owned() }
+    if borderless_now(SHOWN_IN.load(Ordering::Acquire)) {
+        "Borderless over the monitor.".to_owned()
+    } else {
+        "A window with its frame.".to_owned()
+    }
 }
 
 /// Gives `switched` what the window is after the key's switch: borderless
@@ -20326,7 +20690,23 @@ impl Drop for Switched {
     }
 }
 
-fn switch_borderless(hwnd: HWND) {
+/// The switches of the window said in a run ([`switch_said`]).
+const SWITCHES_SAID: u32 = 24;
+
+/// Whether a switch of the window is said: the first [`SWITCHES_SAID`] of a run are (a
+/// switch is a player's act); a run that switches more often than that is said once, and
+/// that line is itself the finding.
+fn switch_said() -> bool {
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    let n = SAID.fetch_add(1, Ordering::Relaxed);
+    if n == SWITCHES_SAID {
+        tracing::warn!(said = SWITCHES_SAID, "window: switched between borderless and its frame more often than this; the rest not said");
+    }
+    n < SWITCHES_SAID
+}
+
+/// `why`: what asked for the switch, as said in the log.
+fn switch_borderless(hwnd: HWND, why: &'static str) {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
     SWITCHING.store(true, Ordering::Relaxed);
     let _done = Switched;
@@ -20345,7 +20725,9 @@ fn switch_borderless(hwnd: HWND) {
                 (None, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED)
             };
             let _ = SetWindowPos(hwnd, after, 0, 0, 0, 0, flags);
-            tracing::debug!("Alt+Enter: the window is back as it was");
+            if switch_said() {
+                tracing::info!(why, menu = BORDERLESS_ASKED.load(Ordering::Relaxed), "window: back with its frame, as it was");
+            }
             return;
         }
         let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
@@ -20353,7 +20735,9 @@ fn switch_borderless(hwnd: HWND) {
         if GetWindowPlacement(hwnd, &mut placement).is_err()
             || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool()
         {
-            tracing::warn!("Alt+Enter: the window's place or its monitor is not known; the window stays as it is");
+            if switch_said() {
+                tracing::warn!(why, "window: its place or its monitor is not known; it stays as it is");
+            }
             return;
         }
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
@@ -20402,22 +20786,33 @@ fn switch_borderless(hwnd: HWND) {
         );
         *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(Windowed { hwnd: hwnd.0 as usize, style, ex_style, placement, topmost: avoid_direct_flip });
-        BORDERLESS_NOW.store(true, Ordering::Relaxed);
-        tracing::debug!(
-            left = m.left,
-            top = m.top,
-            width = m.right - m.left,
-            height = m.bottom - m.top,
-            "Alt+Enter: the window covers its monitor, without a frame"
-        );
+        if switch_said() {
+            tracing::info!(
+                why,
+                menu = BORDERLESS_ASKED.load(Ordering::Relaxed),
+                left = m.left,
+                top = m.top,
+                width = m.right - m.left,
+                height = borderless_h,
+                topmost = avoid_direct_flip,
+                "window: borderless over its monitor"
+            );
+        }
     }
 }
 
 #[cfg(test)]
 mod alt_enter_tests {
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU8, Ordering};
 
-    use super::{WINDOWED, WINDOWPLACEMENT, Windowed, report_key_switch};
+    use super::{
+        Asked, Switchable, WINDOWED, WINDOWPLACEMENT, Windowed, asked_after_switch, borderless_now, menu_asks_switch,
+        report_key_switch, take_up,
+    };
+
+    /// The tests that set [`WINDOWED`] one at a time.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
     /// What the callback was last given: 0 nothing, 1 windowed, 2 borderless.
     static GIVEN: AtomicU8 = AtomicU8::new(0);
@@ -20439,6 +20834,7 @@ mod alt_enter_tests {
     /// switch that could not be made, and nothing is called without one.
     #[test]
     fn the_key_switch_reports_the_resulting_mode() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let switched: fn(bool) = record;
         // Windowed -> borderless succeeded: `WINDOWED` keeps how it was.
         set_windowed(Some(a_window_before()));
@@ -20461,6 +20857,137 @@ mod alt_enter_tests {
         assert_eq!(to_windowed, 1);
         assert_eq!(after_failure, 1, "a failed switch reports the unchanged (windowed) mode");
         assert_eq!(unregistered, 0);
+    }
+
+    /// Whether a window is borderless is read from how it was kept before, for that window
+    /// alone: the way back (nothing kept) leaves it framed, so the menu's option that asks
+    /// for a frame is not taken for one still to be made.
+    #[test]
+    fn the_window_is_borderless_only_while_how_it_was_is_kept() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        set_windowed(Some(a_window_before()));
+        let made = (borderless_now(1), borderless_now(2));
+        set_windowed(None);
+        let back = borderless_now(1);
+        assert_eq!(made, (true, false), "borderless for the window kept, not another");
+        assert!(!back, "framed again after the way back");
+    }
+
+    /// The menu's option switches only where it names the other mode, and a switch it did
+    /// not make (Alt+Enter, the start's display mode, the display-mode row) leaves it naming
+    /// the window's mode, or nothing if it named nothing.
+    #[test]
+    fn the_menu_switches_only_to_the_other_mode_and_follows_other_switches() {
+        for now in [false, true] {
+            assert!(!menu_asks_switch(0, now), "nothing asked");
+            assert_eq!(asked_after_switch(0, now), 0);
+            assert_eq!(asked_after_switch(1, now), if now { 2 } else { 1 });
+            assert_eq!(asked_after_switch(2, now), if now { 2 } else { 1 });
+        }
+        assert!(menu_asks_switch(1, true));
+        assert!(!menu_asks_switch(1, false));
+        assert!(menu_asks_switch(2, false));
+        assert!(!menu_asks_switch(2, true));
+    }
+
+    /// A window for [`take_up`]: borderless or not, switches that are not made if
+    /// `fails`, and the switches asked of it counted.
+    struct Model {
+        borderless: bool,
+        fails: bool,
+        asked_to_switch: u32,
+    }
+
+    impl Switchable for Model {
+        fn borderless(&self) -> bool {
+            self.borderless
+        }
+        fn switch(&mut self, _why: &'static str) {
+            self.asked_to_switch += 1;
+            if !self.fails {
+                self.borderless = !self.borderless;
+            }
+        }
+    }
+
+    /// `messages` taken up by [`take_up`] as `alt_enter` gives them (each a message of the
+    /// window shown in), on a window borderless or not (`borderless`) with the menu's option
+    /// at `asked`: the window and the option after them.
+    fn run(asked: u8, borderless: bool, fails: bool, messages: &[Asked]) -> (Model, u8) {
+        let option = AtomicU8::new(asked);
+        let mut window = Model { borderless, fails, asked_to_switch: 0 };
+        for &kind in messages {
+            take_up(kind, true, &option, &mut window);
+        }
+        (window, option.load(Ordering::SeqCst))
+    }
+
+    /// The case reported: the option saved as off, the start in borderless (or full screen).
+    /// It switched the window back and forth at every message, the picture black between;
+    /// now the start's switch is made once and the option follows it.
+    #[test]
+    fn the_start_in_borderless_wins_once_over_the_option_left_off() {
+        let mut messages = vec![Asked::Start];
+        messages.extend([Asked::Nothing; 200]);
+        let (window, asked) = run(1, false, false, &messages);
+        assert_eq!((window.asked_to_switch, window.borderless, asked), (1, true, 2));
+        // The start's switch comes before the option is looked at: a window already
+        // borderless stays so, not framed and then borderless again.
+        let (window, asked) = run(1, true, false, &[Asked::Start, Asked::Nothing]);
+        assert_eq!((window.asked_to_switch, window.borderless, asked), (0, true, 2));
+    }
+
+    /// The display-mode row's way back: the option (on) is looked at before it and follows
+    /// it after, so the window is framed once and stays so.
+    #[test]
+    fn the_row_back_to_a_frame_is_followed_by_the_option() {
+        let (window, asked) = run(2, true, false, &[Asked::Windowed, Asked::Nothing, Asked::Nothing]);
+        assert_eq!((window.asked_to_switch, window.borderless, asked), (1, false, 1));
+        // Alt+Enter alike, both ways.
+        let (window, asked) = run(2, true, false, &[Asked::Key, Asked::Nothing, Asked::Key, Asked::Nothing]);
+        assert_eq!((window.asked_to_switch, window.borderless, asked), (2, true, 2));
+    }
+
+    /// A switch that is not made (the window's place or monitor not known) changes nothing:
+    /// the option then names the window as it is, and is not asked again; the option's own
+    /// switch that fails is asked again at each message but never changes the window.
+    #[test]
+    fn a_switch_not_made_leaves_the_window_and_follows_it() {
+        let (window, asked) = run(2, false, true, &[Asked::Start, Asked::Nothing, Asked::Nothing]);
+        assert_eq!((window.asked_to_switch, window.borderless, asked), (1, false, 1));
+        let (window, asked) = run(1, false, true, &[Asked::Key, Asked::Nothing]);
+        assert_eq!((window.asked_to_switch, window.borderless, asked), (1, false, 1));
+        let (window, asked) = run(2, false, true, &[Asked::Nothing; 3]);
+        assert_eq!((window.asked_to_switch, window.borderless, asked), (3, false, 2));
+        // Left at default, the option switches nothing and is never changed.
+        let (window, asked) = run(0, true, false, &[Asked::Windowed, Asked::Key, Asked::Start, Asked::Nothing]);
+        assert_eq!((window.asked_to_switch, window.borderless, asked), (2, true, 0));
+    }
+
+    /// Whatever came before, once only other messages come the window is never switched
+    /// again (at most the option's one switch, then none).
+    #[test]
+    fn the_window_is_never_switched_back_and_forth() {
+        let kinds = [Asked::Start, Asked::Windowed, Asked::Key, Asked::Nothing];
+        for asked in 0..=2 {
+            for borderless in [false, true] {
+                for a in kinds {
+                    for b in kinds {
+                        for c in kinds {
+                            let (before, asked_then) = run(asked, borderless, false, &[a, b, c]);
+                            let (after, _) = run(asked_then, before.borderless, false, &[Asked::Nothing; 50]);
+                            assert!(
+                                after.asked_to_switch <= 1,
+                                "asked {asked}, borderless {borderless}, {a:?} {b:?} {c:?}: {} switches after",
+                                after.asked_to_switch
+                            );
+                            let (settled, _) = run(asked_then, after.borderless, false, &[Asked::Nothing; 50]);
+                            assert_eq!(settled.asked_to_switch, 0, "asked {asked}, borderless {borderless}, {a:?} {b:?} {c:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -21022,6 +21549,15 @@ pub(crate) mod wait_test_support;
 
 #[cfg(test)]
 mod switch_tests {
+    /// A set `CLANCY_D3D12_DRED` wins without asking for the card; unset, the card decides.
+    #[test]
+    fn dred_is_on_by_default_only_on_the_card_asked_for() {
+        assert!(!super::dred_for(true, false, || panic!("the card asked for a set value")));
+        assert!(super::dred_for(true, true, || panic!("the card asked for a set value")));
+        assert!(super::dred_for(false, false, || true));
+        assert!(!super::dred_for(false, false, || false));
+    }
+
     use std::sync::{Arc, Mutex};
 
     use tracing::span::{Attributes, Id, Record};
@@ -21790,7 +22326,7 @@ mod retired_lock_order_tests {
                 RETIRED_LISTS
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .push_back((0, 0, Retired(Box::new(0u8))));
+                    .push_back((0, 0, Retiring::Other, Retired(Box::new(0u8))));
                 bury(u64::MAX);
             }
             stop.store(true, Ordering::Relaxed);
@@ -21819,7 +22355,7 @@ mod retired_lock_order_tests {
         for (i, c) in counts.iter().enumerate() {
             let object = Counted(c.clone());
             match i % 4 {
-                0 => RETIRED_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push_back((0, 0, Retired(Box::new(object)))),
+                0 => RETIRED_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push_back((0, 0, Retiring::Other, Retired(Box::new(object)))),
                 1 => RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push((i as u64, Retired(Box::new(object)))),
                 2 => RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).push((i as u64, 0, Box::new(object))),
                 _ => retire(object),

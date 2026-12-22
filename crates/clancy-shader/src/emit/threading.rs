@@ -3,7 +3,7 @@
 //! the other successor, even if an ordinary SSA phi joins their values.
 use crate::gfx10::{Fields, Operand, Valu};
 use crate::ir::{Exit, Program, Reg, Value};
-use crate::structure::{Atom, Bool, LaneExit, Structured};
+use crate::structure::{Atom, Bool, Bools, LaneExit, Structured};
 use std::collections::HashMap;
 
 fn plain(v: &Valu) -> bool {
@@ -101,48 +101,94 @@ pub(super) fn constant_edges(p: &Program, st: &Structured) -> Vec<(usize, usize,
                     .map_or(v, |p| p.args[edge]);
                 constants.get(&input).copied()
             };
-            // Restrict the branch's decision diagram to known comparisons.
-            // Unknown tests stop the proof. Keep the original join for the
-            // other arm, which may still go either way.
-            let mut cond = when;
-            while let Some((Atom::Lane(id), lo, hi)) = st.bools.node(cond) {
-                let Some(inst) = block
+            let known = |id: Value| {
+                let inst = block
                     .insts
                     .iter()
-                    .find(|i| i.writes.iter().any(|&(_, v)| v == id))
-                else {
-                    break;
-                };
-                let Fields::Valu(v) = &inst.fields else { break };
-                let [left, right] = v.src.as_slice() else {
-                    break;
-                };
+                    .find(|i| i.writes.iter().any(|&(_, v)| v == id))?;
+                let Fields::Valu(v) = &inst.fields else { return None };
+                let [left, right] = v.src.as_slice() else { return None };
                 let operand = |op| match op {
                     Operand::Vector { reg, dwords: 1 } => value(inst.read(Reg::V(reg))?),
                     _ => immediate(op),
                 };
-                let (Some(x), Some(y)) = (operand(*left), operand(*right)) else {
-                    break;
-                };
+                let (x, y) = (operand(*left)?, operand(*right)?);
                 if !plain(v) {
-                    break;
+                    return None;
                 }
-                let yes = match inst.name() {
-                    "v_cmp_eq_u32" | "v_cmp_eq_i32" => x == y,
-                    "v_cmp_ne_u32" | "v_cmp_ne_i32" => x != y,
-                    _ => break,
-                };
-                cond = if yes { hi } else { lo };
-            }
-            if cond == Bool::TRUE || cond == Bool::FALSE {
-                edges.push((
-                    pred,
-                    join,
-                    if cond == Bool::TRUE { taken } else { not_taken },
-                ));
+                match inst.name() {
+                    "v_cmp_eq_u32" | "v_cmp_eq_i32" => Some(x == y),
+                    "v_cmp_ne_u32" | "v_cmp_ne_i32" => Some(x != y),
+                    _ => None,
+                }
+            };
+            // Keep the original join for the other arm, which may still go either way.
+            if let Some(yes) = decided(&st.bools, when, known) {
+                edges.push((pred, join, if yes { taken } else { not_taken }));
                 break;
             }
         }
     }
     edges
+}
+
+/// What `when` comes to with the comparisons that `known` tells (by the mask each writes),
+/// tested the earliest first whatever the order of the table. The first test it does not
+/// tell stops the proof, as does a copy of the table grown past its room (its results are
+/// wrong from then on). The table is copied, without its memo, only once a test is told.
+fn decided(bools: &Bools, when: Bool, known: impl Fn(Value) -> Option<bool>) -> Option<bool> {
+    let (mut own, mut cond) = (None::<Bools>, when);
+    while let Some(first @ Atom::Lane(id)) = own.as_ref().unwrap_or(bools).support(cond).first().copied() {
+        let yes = known(id)?;
+        let b = own.get_or_insert_with(|| bools.same_nodes());
+        cond = b.with(cond, first, yes);
+        if b.overflowed() {
+            return None;
+        }
+    }
+    match cond {
+        Bool::TRUE => Some(true),
+        Bool::FALSE => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The structurisation's table has either order, and a branch is decided alike in both:
+    /// a test not known stops the proof although a later one would settle it.
+    #[test]
+    fn a_branch_is_decided_alike_in_either_order() {
+        for mut b in Bools::in_both_orders() {
+            let [x, y] = [0, 1].map(|n| b.atom(Atom::Lane(Value(n)), n as usize));
+            let both = b.and(x, y);
+            let only = |n: u32, yes: bool| move |v: Value| (v == Value(n)).then_some(yes);
+            assert_eq!(decided(&b, both, only(0, false)), Some(false));
+            assert_eq!(decided(&b, both, only(1, false)), None);
+            assert_eq!(decided(&b, both, only(0, true)), None);
+            assert_eq!(decided(&b, both, |_| Some(true)), Some(true));
+        }
+    }
+
+    /// A copy of the table with no room for the node a test needs proves nothing: the node it
+    /// could not make reads as false, which would send every lane the other way.
+    #[test]
+    fn a_full_table_decides_no_branch() {
+        // `x and y or z` where `x` holds: in the first order (the earliest atom at the root) a
+        // node already there, in the second (the latest) a new one, `y or z`.
+        for (mut b, when_full) in Bools::in_both_orders().into_iter().zip([Some(true), None]) {
+            let [x, y, z] = [0, 1, 2].map(|n| b.atom(Atom::Lane(Value(n)), n as usize));
+            let both = b.and(x, y);
+            let when = b.or(both, z);
+            let only_x = |v: Value| (v == Value(0)).then_some(true);
+            let all = |_: Value| Some(true);
+            assert_eq!(decided(&b, when, only_x), None);
+            assert_eq!(decided(&b, when, all), Some(true));
+            b.fill_up();
+            assert_eq!(decided(&b, when, only_x), None);
+            assert_eq!(decided(&b, when, all), when_full);
+        }
+    }
 }

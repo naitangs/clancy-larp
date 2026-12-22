@@ -79,7 +79,7 @@ unsafe extern "C" {
     fn clancy_d3d12ma_keep_empty_heaps(keep: windows::core::BOOL);
     fn clancy_d3d12ma_empty_bytes(heaps: *mut c_void) -> u64;
     fn clancy_d3d12ma_oldest_empty_ms(heaps: *mut c_void) -> u64;
-    fn clancy_d3d12ma_keep_empty(heaps: *mut c_void, max_bytes: u64);
+    fn clancy_d3d12ma_keep_empty(heaps: *mut c_void, max_bytes: u64, min_age_ms: u64);
 }
 
 /// Whether the pools keep the heaps that empty, under a ceiling in bytes set
@@ -100,6 +100,56 @@ pub(crate) fn keep_empty_on() -> bool {
     })
 }
 
+/// The most a heap's empty age can be held to (`CLANCY_TEXHEAP_EMPTY_MIN_MS`): a minute.
+const EMPTY_MIN_MS_MOST: u64 = 60_000;
+
+/// `CLANCY_TEXHEAP_EMPTY_MIN_MS` read: the ms, up to [`EMPTY_MIN_MS_MOST`]; 0 (off)
+/// when unset, empty, 0 or not a number (`Err` with the value, to be warned).
+fn parse_empty_min_ms(value: Option<&str>) -> Result<u64, String> {
+    let Some(said) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(0);
+    };
+    said.parse::<u64>().map(|ms| ms.min(EMPTY_MIN_MS_MOST)).map_err(|_| said.to_owned())
+}
+
+/// With [`keep_empty_on`], the least time a heap must have been empty before
+/// [`keep_empty`] gives it back to the driver, in ms (`CLANCY_TEXHEAP_EMPTY_MIN_MS`,
+/// off by default; at most a minute). Without it the heap empty the longest goes
+/// at the first look over the ceiling, however young: on a card with no room the
+/// ceiling is two heaps, and three emptied in one frame send one back at the next
+/// look, where a late read of a texture that was in it (a view no list of ours
+/// names) faults inside a freed heap. Its cost: empty heaps held over the ceiling
+/// for up to that long.
+pub(crate) fn empty_min_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        let value = std::env::var("CLANCY_TEXHEAP_EMPTY_MIN_MS").ok();
+        let ms = parse_empty_min_ms(value.as_deref()).unwrap_or_else(|said| {
+            tracing::warn!("CLANCY_TEXHEAP_EMPTY_MIN_MS: {said:?} is not a number of ms; off");
+            0
+        });
+        if keep_empty_on() {
+            tracing::info!(
+                ms,
+                "placed textures: an empty heap goes back only once empty this long (CLANCY_TEXHEAP_EMPTY_MIN_MS, 0: any age)"
+            );
+        }
+        ms
+    })
+}
+
+#[test]
+fn the_empty_heaps_least_age_is_off_unless_a_number() {
+    assert_eq!(parse_empty_min_ms(None), Ok(0));
+    assert_eq!(parse_empty_min_ms(Some("")), Ok(0));
+    assert_eq!(parse_empty_min_ms(Some(" 0 ")), Ok(0));
+    assert_eq!(parse_empty_min_ms(Some("500")), Ok(500));
+    assert_eq!(parse_empty_min_ms(Some(" 2000 ")), Ok(2000));
+    assert_eq!(parse_empty_min_ms(Some("999999")), Ok(EMPTY_MIN_MS_MOST));
+    assert_eq!(parse_empty_min_ms(Some("on")), Err("on".to_owned()));
+    assert_eq!(parse_empty_min_ms(Some("-5")), Err("-5".to_owned()));
+}
+
 /// The most bytes of empty heaps a look found since the last line, and the
 /// ceiling said last ([`keep_empty`], [`empty_since_line`]).
 static EMPTY_MOST: AtomicU64 = AtomicU64::new(0);
@@ -107,8 +157,9 @@ static EMPTY_CEILING: AtomicU64 = AtomicU64::new(0);
 
 /// With [`keep_empty_on`], gives the pools' empty heaps back to the driver
 /// until they hold `most` bytes or fewer together, the one empty the longest
-/// first, whichever pool holds it; nothing otherwise. Said once a frame by
-/// `crate::cardmem` with its ceiling (`crate::cardmem::spare_bytes`).
+/// first, whichever pool holds it, none empty for less than [`empty_min_ms`];
+/// nothing otherwise. Said once a frame by `crate::cardmem` with its ceiling
+/// (`crate::cardmem::spare_bytes`).
 pub(crate) fn keep_empty(most: u64) {
     let Some(allocator) = ALLOCATOR.get().filter(|_| keep_empty_on()) else {
         return;
@@ -117,7 +168,7 @@ pub(crate) fn keep_empty(most: u64) {
     // SAFETY: the allocator is live for the run.
     unsafe {
         EMPTY_MOST.fetch_max(clancy_d3d12ma_empty_bytes(allocator.0), Ordering::Relaxed);
-        clancy_d3d12ma_keep_empty(allocator.0, most);
+        clancy_d3d12ma_keep_empty(allocator.0, most, empty_min_ms());
     }
 }
 
@@ -721,10 +772,13 @@ mod tests {
             assert_eq!(count(), 2, "no heap goes back as it empties");
             assert_eq!(clancy_d3d12ma_empty_bytes(heaps), 2 * BLOCK_DEFAULT);
 
-            clancy_d3d12ma_keep_empty(heaps, 2 * BLOCK_DEFAULT);
+            clancy_d3d12ma_keep_empty(heaps, 2 * BLOCK_DEFAULT, 0);
             assert_eq!(count(), 2, "at the ceiling none goes");
+            // Past the ceiling, with a least age neither heap has: none goes.
+            clancy_d3d12ma_keep_empty(heaps, 0, 60_000);
+            assert_eq!(count(), 2, "a heap emptied less than the least age ago stays");
             let first = clancy_d3d12ma_oldest_empty_ms(heaps);
-            clancy_d3d12ma_keep_empty(heaps, BLOCK_DEFAULT);
+            clancy_d3d12ma_keep_empty(heaps, BLOCK_DEFAULT, 0);
             assert_eq!((count(), clancy_d3d12ma_empty_bytes(heaps)), (1, BLOCK_DEFAULT), "one past the ceiling goes");
             let second = clancy_d3d12ma_oldest_empty_ms(heaps);
             assert!(second + 200 <= first, "the heap emptied first went: {first} ms, then {second} ms");
@@ -733,8 +787,20 @@ mod tests {
             let again = place();
             assert_eq!((count(), clancy_d3d12ma_empty_bytes(heaps)), (1, 0));
             drop(again);
-            clancy_d3d12ma_keep_empty(heaps, 0);
+            clancy_d3d12ma_keep_empty(heaps, 0, 0);
             assert_eq!((count(), clancy_d3d12ma_empty_bytes(heaps), clancy_d3d12ma_oldest_empty_ms(heaps)), (0, 0, 0));
+
+            // A least age only the heap emptied first has: past the ceiling, that one goes and
+            // the younger one stays.
+            let mut textures: Vec<ID3D12Resource> = (0..4).map(|_| place()).collect();
+            drop(textures.drain(..2));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(textures);
+            let first = clancy_d3d12ma_oldest_empty_ms(heaps);
+            clancy_d3d12ma_keep_empty(heaps, 0, first.saturating_sub(100).max(1));
+            assert_eq!((count(), clancy_d3d12ma_empty_bytes(heaps)), (1, BLOCK_DEFAULT), "the old one goes, the young one stays");
+            clancy_d3d12ma_keep_empty(heaps, 0, 0);
+            assert_eq!(count(), 0);
             clancy_d3d12ma_keep_empty_heaps(false.into());
         }
     }

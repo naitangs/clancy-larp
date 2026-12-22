@@ -437,7 +437,37 @@ extern "system" fn linear_layout_init(layout: u64, desc: u64) -> u64 {
     // description of their live readback item.
     unsafe {
         let original: extern "system" fn(u64, u64) -> u64 = std::mem::transmute(t.f(t.c.calls.linear_layout_init));
-        init_photo_layout(layout, desc, |a, b| original(a, b), &PHOTO_LAYOUTS, buffers::item_pitch_and_rows)
+        static OFF: AtomicBool = AtomicBool::new(false);
+        let pitches = if photo_layout_on() { &PHOTO_LAYOUTS } else { &OFF };
+        let result = init_photo_layout(layout, desc, |a, b| original(a, b), pitches, buffers::item_pitch_and_rows);
+        if let Some(folder) = crate::photodump::folder() {
+            dump_photo_block(folder, desc as usize);
+        }
+        result
+    }
+}
+
+/// CLANCY_PHOTO_DUMP: the block of the item whose description is at `desc`
+/// (item + 8), if it is a block of the layer's, written as the reader will
+/// read it (`crate::photodump`).
+///
+/// # Safety
+/// `desc` is 0 or the description of a live readback item, as at the photo
+/// readers' calls.
+unsafe fn dump_photo_block(folder: &std::path::Path, desc: usize) {
+    if desc <= 8 || desc.checked_add(0x50).is_none() {
+        return;
+    }
+    // SAFETY: by the caller: the item's fields; a block of the layer's
+    // holds `pitch * rows` bytes (`buffers::item_block`).
+    unsafe {
+        let block = get::<usize>(desc + 0x10);
+        if block == 0 || block != get::<usize>(desc + 0x48) {
+            return;
+        }
+        let Some((pitch, rows)) = buffers::item_pitch_and_rows(block) else { return };
+        let (width, height, format) = (get::<u16>(desc), get::<u16>(desc + 2), get::<u8>(desc + 7));
+        crate::photodump::dump(folder, block, u32::from(width), u32::from(height), format, pitch, rows);
     }
 }
 
@@ -710,7 +740,9 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
             }
         }
     }
-    if photo_layout_on() {
+    // The readers' calls go through the layer for their pitch, or for the
+    // dump of what they read (`crate::photodump`), which is off unless set.
+    if photo_layout_on() || crate::photodump::folder().is_some() {
         install_photo_layouts(
             &c.linear_layout_inits,
             // SAFETY: the image is mapped at `base`; each call's five bytes are read.

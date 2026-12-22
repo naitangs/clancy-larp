@@ -462,6 +462,10 @@ fn start_card_watch() {
                             "card stall: the title's watchdog was fed while the card stood still; {how}"
                         );
                         fed = false;
+                        // The device is gone though the runtime has not said so: report it now.
+                        if end == StallEnd::ReadsReached && sent != u64::MAX {
+                            crate::host::fence_reads_removed(stood_ms, sent);
+                        }
                     }
                 }
             }

@@ -391,6 +391,7 @@ pub(crate) fn swap_chain(
         tracing::warn!(code, "XeSS frame generation: its swap chain could not be made; presenting without it");
         return None;
     }
+    crate::sessionwatch::made(crate::sessionwatch::Made::FrameGeneration, 0);
     let mut props = Properties::default();
     // SAFETY: a made context and room for the answer.
     unsafe { (api.properties)(fg, &mut props) };

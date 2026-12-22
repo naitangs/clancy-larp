@@ -19,6 +19,7 @@
 //! (`clancy_game::settings::When::Reset`).
 
 mod catalogue;
+mod display;
 mod extra;
 mod file;
 mod look;
@@ -76,7 +77,28 @@ impl Opt {
     /// When a change takes effect in this run. One of the layer's own
     /// options does not go through the title's settings manager.
     fn when(&self, live: bool) -> When {
+        self.when_to(self.wanted, live)
+    }
+
+    /// When a change to `pick` takes effect in this run: as [`Self::when`],
+    /// except for the upscaler and its mode. The layer changes DLSS, FSR and
+    /// DittoSR among themselves at once (`clancy_gpu::dlss::changes_live`);
+    /// a change to or from the title's own upscaler, and of the mode, take
+    /// the title's frame reset, asked for while the title is steady
+    /// (`clancy_gpu::dlss::reset_live`), or wait for the next start with
+    /// `CLANCY_UPSCALER_LIVE=upscalers`.
+    fn when_to(&self, pick: Pick, live: bool) -> When {
         match self.def.when {
+            _ if self.def.target == Target::Upscaler && clancy_gpu::dlss::live_change() && clancy_gpu::dlss::live() => {
+                if clancy_gpu::dlss::changes_live(pick.map(|i| self.def.choices[i].value as u32)) {
+                    When::Now
+                } else if clancy_gpu::dlss::reset_live() {
+                    When::Reset
+                } else {
+                    When::Start(clancy_game::settings::UPSCALER_OWN_AT_START)
+                }
+            }
+            _ if self.def.target == Target::UpscalerScale && clancy_gpu::dlss::reset_live() => When::Reset,
             _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale)
                 && clancy_gpu::hud_layout::virtual_hud() =>
             {
@@ -517,11 +539,6 @@ fn env_with(
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
         },
-        Target::Borderless => match text.trim() {
-            "0" => Some(0.0),
-            "1" => Some(1.0),
-            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
-        },
         Target::Exposure => match text.trim() {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
@@ -560,7 +577,7 @@ fn env_with(
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::DlssRr | Target::NvapiCvv | Target::HdrOutput | Target::Vignette | Target::FilmGrain | Target::LensFlares | Target::DepthOfField | Target::VSync => {
+        Target::DlssRr | Target::NvapiCvv | Target::HdrOutput | Target::Vignette | Target::FilmGrain | Target::LensFlares | Target::DepthOfField | Target::HeatHaze | Target::VSync => {
             switch_value(&text)
         }
         Target::TitleDenoisers => match text.trim().to_ascii_lowercase().as_str() {
@@ -639,7 +656,6 @@ fn ours(target: Target, value: Option<f64>) {
         Target::UpscalerScale => clancy_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => clancy_gpu::sharpen::ask(value.unwrap_or(0.2)),
         Target::Exposure => clancy_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
-        Target::Borderless => clancy_gpu::ask_borderless(value.map(|v| v >= 0.5)),
         Target::HdrOutput => clancy_gpu::hdr::ask_hdr(value.map(|v| v >= 0.5)),
         Target::HdrPaperWhite => clancy_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
         Target::HdrPeakNits => clancy_gpu::hdr::ask_max_nits(value.map(|v| v as f32)),
@@ -655,6 +671,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FilmGrain => crate::screenfx::set(crate::screenfx::Effect::FilmGrain, value == Some(0.0)),
         Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
         Target::DepthOfField => crate::screenfx::set(crate::screenfx::Effect::DepthOfField, value == Some(0.0)),
+        Target::HeatHaze => crate::screenfx::set(crate::screenfx::Effect::HeatHaze, value == Some(0.0)),
         Target::VSync => clancy_gpu::set_vsync(value == Some(1.0)),
         Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
         Target::Crowd => crate::population::set_crowd(value.map_or(1.0, |v| v as f32)),
@@ -713,7 +730,6 @@ fn ours_status(target: Target) -> String {
         Target::DlssRr => clancy_gpu::dlssd::status(),
         Target::Sharpening => clancy_gpu::sharpen::status(),
         Target::Exposure => clancy_gpu::planes::exposure_status(),
-        Target::Borderless => clancy_gpu::borderless_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => {
             let said = clancy_gpu::dlssfg::status();
@@ -731,6 +747,7 @@ fn ours_status(target: Target) -> String {
         | Target::FilmGrain
         | Target::LensFlares
         | Target::DepthOfField
+        | Target::HeatHaze
         | Target::HdrOutput
         | Target::HdrPaperWhite
         | Target::HdrPeakNits
@@ -742,6 +759,7 @@ fn ours_status(target: Target) -> String {
     }
 }
 
+pub use display::{DisplayAtStart, DisplayFrom, at_start as display_mode_at_start};
 pub use extra::{env_chooses, set_by_menu, shader_heap_is};
 
 /// The menu's own file beside the settings file (`menu::menu_file`).
@@ -1013,6 +1031,11 @@ pub fn load(path: PathBuf) {
     for e in file.entries() {
         // Read by `clancy run` before the title starts.
         if LAYER_KEYS.contains(&e.key) {
+            continue;
+        }
+        // The old borderless option, moved by `clancy run` to the display-mode row
+        // (`display::at_start`); left here only where the file could not be written.
+        if e.key == display::OLD_OPTION {
             continue;
         }
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
@@ -1341,7 +1364,6 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
-            | Target::Borderless
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -1353,6 +1375,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FilmGrain
             | Target::LensFlares
             | Target::DepthOfField
+            | Target::HeatHaze
             | Target::HdrOutput
             | Target::HdrPaperWhite
             | Target::HdrPeakNits
@@ -1407,7 +1430,6 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
-            | Target::Borderless
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -1419,6 +1441,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FilmGrain
             | Target::LensFlares
             | Target::DepthOfField
+            | Target::HeatHaze
             | Target::HdrOutput
             | Target::HdrPaperWhite
             | Target::HdrPeakNits
@@ -2119,7 +2142,7 @@ mod tests {
 
     #[test]
     fn the_effect_rows_and_motion_blur_have_no_variable() {
-        for key in ["vignette", "film_grain", "lens_flares", "depth_of_field", "motion_blur"] {
+        for key in ["vignette", "film_grain", "lens_flares", "depth_of_field", "heat_haze", "motion_blur"] {
             let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
             assert_eq!(def.env, None, "{key}");
             assert!(env(def).is_none(), "{key}");
@@ -2170,7 +2193,7 @@ mod tests {
     fn the_effect_and_hdr_rows_are_at_default_in_a_new_settings_file() {
         // Nothing is asked of the title or the layer until a player says so.
         let file = file::File::parse(&file::default_text());
-        for key in ["vignette", "film_grain", "lens_flares", "depth_of_field", "motion_blur", "hdr", "hdr_paper_white", "hdr_peak_nits"] {
+        for key in ["vignette", "film_grain", "lens_flares", "depth_of_field", "heat_haze", "motion_blur", "hdr", "hdr_paper_white", "hdr_peak_nits"] {
             let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
             let entry = file.entries().find(|e| e.key == key).unwrap_or_else(|| panic!("{key} is not in the file"));
             assert_eq!(parse(def, entry.value), Some(None), "{key} = {}", entry.value);

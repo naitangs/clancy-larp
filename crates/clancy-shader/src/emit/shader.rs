@@ -121,6 +121,14 @@ pub const CONSTANTS_IN_HEAP: u32 = 1 << 31;
 /// [`super::HostShader::slot_views`].
 pub const BYTES_IN_HEAP: u32 = CONSTANTS_IN_HEAP;
 
+/// The bits of a [`BYTES_IN_HEAP`] dword that say how many steps of 4 bytes into its first unit
+/// of 16 the view's bytes begin, on AMD hosts that are not RDNA 2 only
+/// ([`super::reads_bytes_place`]): there the host names a raw view's bytes that begin 4, 8 or 12
+/// bytes into a unit, and translated programs read the place at raw views. Clear in a
+/// [`CONSTANTS_IN_HEAP`] dword (constants begin on 16 bytes) and in every dword on other hosts,
+/// whose programs read the low 28 bits alone.
+pub const BYTES_PLACE: u32 = 0x3000_0000;
+
 /// The most bytes the view at [`heap_view_slot`] may show: a list's dword
 /// names an offset in 28 bits of 16 bytes ([`CONSTANTS_IN_HEAP`]), and the
 /// translation keeps the byte offset of every raw load below 2^31 - 64.

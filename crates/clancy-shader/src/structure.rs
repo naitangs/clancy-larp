@@ -104,6 +104,22 @@ pub struct Bools {
     born: Vec<usize>,
     ids: Map<Atom, u32>,
     overflow: bool,
+    /// An atom's number xor this is its variable, and a smaller variable is nearer the root:
+    /// 0 for the earliest atom at the root, [`NEWEST_FIRST`] for the latest.
+    flip: u32,
+}
+
+/// [`Bools::flip`] for a later atom nearer the root. A branch tests an atom made after those
+/// of the conditions it is nested in: `reach and test` is then a node or two on top of
+/// `reach`, where the other order copies all of `reach` to put the test below it, for every
+/// block.
+const NEWEST_FIRST: u32 = u32::MAX >> 1;
+
+#[cfg(test)]
+thread_local! {
+    /// [`MAX_NODES`] for a table in the order [`NEWEST_FIRST`] on this thread: lower in a test
+    /// of [`structure_wide`]'s way back to the other order.
+    static NEWEST_FIRST_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_NODES) };
 }
 
 /// The tables below have small integer keys; SipHash dominated run time.
@@ -244,6 +260,7 @@ impl Bools {
             born: Vec::new(),
             ids: Map::default(),
             overflow: false,
+            flip: 0,
         }
     }
 
@@ -260,10 +277,23 @@ impl Bools {
         self.overflow = false;
     }
 
+    /// An empty table of each order.
+    #[cfg(test)]
+    pub(crate) fn in_both_orders() -> [Self; 2] {
+        [0, NEWEST_FIRST].map(|flip| Bools { flip, ..Bools::new() })
+    }
+
     /// An empty table that has a variable for each atom of `self`, a later atom nearer
-    /// the root (here, it is the other way round).
-    fn reversed(&self) -> Self {
+    /// the root.
+    fn newest_first(&self) -> Self {
         let mut b = Bools::new();
+        if self.flip == NEWEST_FIRST {
+            b.atoms = self.atoms.clone();
+            b.born = self.born.clone();
+            b.ids = self.ids.clone();
+            b.flip = self.flip;
+            return b;
+        }
         b.atoms = self.atoms.iter().rev().copied().collect();
         b.born = self.born.iter().rev().copied().collect();
         b.ids = b.atoms.iter().enumerate().map(|(v, &a)| (a, v as u32)).collect();
@@ -271,7 +301,7 @@ impl Bools {
     }
 
     /// A table with the nodes and variables of `self`, without its memo of results.
-    fn same_nodes(&self) -> Self {
+    pub(crate) fn same_nodes(&self) -> Self {
         Bools {
             nodes: self.nodes.clone(),
             unique: self.unique.clone(),
@@ -281,6 +311,7 @@ impl Bools {
             born: self.born.clone(),
             ids: self.ids.clone(),
             overflow: self.overflow,
+            flip: self.flip,
         }
     }
 
@@ -297,7 +328,7 @@ impl Bools {
         let (v, lo, hi) = other.nodes[x.0 as usize];
         let lo = self.import(other, lo, memo);
         let hi = self.import(other, hi, memo);
-        let var = self.ids[&other.atoms[v as usize]];
+        let var = self.ids[&other.atoms[(v ^ other.flip) as usize]] ^ self.flip;
         let var = self.mk(var, Bool::FALSE, Bool::TRUE);
         let r = self.ite(var, hi, lo);
         memo.insert(x, r);
@@ -308,14 +339,14 @@ impl Bools {
     /// and true; `None` for the constants.
     pub fn node(&self, b: Bool) -> Option<(Atom, Bool, Bool)> {
         let (v, lo, hi) = self.nodes[b.0 as usize];
-        (v != TERMINAL).then(|| (self.atoms[v as usize], lo, hi))
+        (v != TERMINAL).then(|| (self.atoms[(v ^ self.flip) as usize], lo, hi))
     }
 
-    /// The atoms `b` depends on, in variable order.
+    /// The atoms `b` depends on, the earliest first.
     pub fn support(&self, b: Bool) -> Vec<Atom> {
-        let mut vars = self.vars(b);
-        vars.sort_unstable();
-        vars.into_iter().map(|v| self.atoms[v as usize]).collect()
+        let mut atoms: Vec<u32> = self.vars(b).into_iter().map(|v| v ^ self.flip).collect();
+        atoms.sort_unstable();
+        atoms.into_iter().map(|a| self.atoms[a as usize]).collect()
     }
 
     fn vars(&self, b: Bool) -> Vec<u32> {
@@ -335,13 +366,13 @@ impl Bools {
         vars
     }
 
-    fn atom(&mut self, atom: Atom, born: usize) -> Bool {
+    pub(crate) fn atom(&mut self, atom: Atom, born: usize) -> Bool {
         let v = *self.ids.entry(atom).or_insert_with(|| {
             self.atoms.push(atom);
             self.born.push(born);
             (self.atoms.len() - 1) as u32
         });
-        self.mk(v, Bool::FALSE, Bool::TRUE)
+        self.mk(v ^ self.flip, Bool::FALSE, Bool::TRUE)
     }
 
     fn mk(&mut self, v: u32, lo: Bool, hi: Bool) -> Bool {
@@ -363,7 +394,7 @@ impl Bools {
             }
             at = (at + 1) & mask;
         }
-        if self.nodes.len() >= MAX_NODES {
+        if self.nodes.len() >= self.max_nodes() {
             // The caller fails once it sees `overflow`.
             self.overflow = true;
             return Bool::FALSE;
@@ -571,7 +602,7 @@ impl Bools {
         }
         let lo = self.forget(lo, from, memo);
         let hi = self.forget(hi, from, memo);
-        let r = if self.born[v as usize] >= from {
+        let r = if self.born[(v ^ self.flip) as usize] >= from {
             self.or(lo, hi)
         } else {
             self.mk(v, lo, hi)
@@ -603,10 +634,34 @@ impl Bools {
         self.overflow
     }
 
+    /// The nodes the table holds at most: [`MAX_NODES`] (in a test, fewer in the order
+    /// [`NEWEST_FIRST`] where it asks so).
+    fn max_nodes(&self) -> usize {
+        #[cfg(test)]
+        if self.flip == NEWEST_FIRST {
+            return NEWEST_FIRST_NODES.get();
+        }
+        MAX_NODES
+    }
+
+    /// The table padded with nodes nothing refers to until it holds all it can: the next new
+    /// node overflows it.
+    #[cfg(test)]
+    pub(crate) fn fill_up(&mut self) {
+        let pad = (TERMINAL, Bool::FALSE, Bool::FALSE);
+        self.nodes.resize(self.max_nodes(), pad);
+    }
+
     /// The variable of `atom` as a boolean, if any function so far depends on it.
     pub(crate) fn var(&mut self, atom: Atom) -> Option<Bool> {
         let v = *self.ids.get(&atom)?;
-        Some(self.mk(v, Bool::FALSE, Bool::TRUE))
+        Some(self.mk(v ^ self.flip, Bool::FALSE, Bool::TRUE))
+    }
+
+    /// `b` where `atom`, which it depends on, is `value`.
+    pub(crate) fn with(&mut self, b: Bool, atom: Atom, value: bool) -> Bool {
+        let v = self.ids[&atom] ^ self.flip;
+        self.restrict(b, v, value, &mut Map::default())
     }
 
     /// `b` with the variable `var` (a [`Self::var`]) replaced by the function `f`.
@@ -633,7 +688,7 @@ impl Bools {
             }
             let lo = go(s, lo, gone, memo);
             let hi = go(s, hi, gone, memo);
-            let r = if gone(s.born[v as usize]) { s.or(lo, hi) } else { s.mk(v, lo, hi) };
+            let r = if gone(s.born[(v ^ s.flip) as usize]) { s.or(lo, hi) } else { s.mk(v, lo, hi) };
             memo.insert(b, r);
             r
         }
@@ -658,16 +713,16 @@ impl Bools {
     }
 }
 
-/// The lane booleans of a [`Bools`] in the opposite variable order, the latest atom at
-/// the root: the form they are lowered to code from.
+/// The lane booleans of a [`Bools`] with the latest atom at the root: the form they are lowered to code from.
 ///
 /// The structurisation creates a branch's condition after the conditions it is nested
-/// in, and its table puts a later atom further from the root. A nested guard (its
-/// parent's and one atom more) then tests that atom at the bottom of every path: it
-/// shares no node with its parent's guard, and code made node by node repeats the whole
-/// parent for each nested guard and each test of one. In this order the nested guard is
-/// a node on the new atom whose other branch is the parent's guard itself, and its code
-/// is the parent's and one instruction. A reduced ordered decision diagram is the
+/// in. With a later atom further from the root, a nested guard (its parent's and one atom
+/// more) tests that atom at the bottom of every path: it shares no node with its parent's
+/// guard, and code made node by node repeats the whole parent for each nested guard and
+/// each test of one. In this order the nested guard is a node on the new atom whose other
+/// branch is the parent's guard itself, and its code is the parent's and one instruction.
+/// (The structurisation's own table has this order too, but for the few programs it is too
+/// large in: [`structure_wide`].) A reduced ordered decision diagram is the
 /// function under any variable order, so a guard imported here holds in the same lanes
 /// (in diagnostics builds, [`Self::import`] imports each result back and checks that it
 /// is the node it came from).
@@ -684,7 +739,7 @@ impl Reordered {
     /// An empty table over the atoms of `of`.
     pub(crate) fn new(of: &Bools) -> Self {
         Reordered {
-            b: of.reversed(),
+            b: of.newest_first(),
             from: Map::default(),
             back: None,
         }
@@ -835,7 +890,17 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// inside the branch.
 pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Structured, ShaderError> {
     let _zone = clancy_tracy::zone!("shader: structurise");
+    // (a later atom nearer the root makes far smaller tables, but for a few programs)
+    match structure_in(program, wide, NEWEST_FIRST) {
+        Err(e) if e == TOO_LARGE => structure_in(program, wide, 0),
+        r => r,
+    }
+}
+
+/// [`structure_wide`] with its table in the order `flip` ([`Bools::flip`]).
+fn structure_in(program: &Program, wide: &HashSet<usize>, flip: u32) -> Result<Structured, ShaderError> {
     let mut l = Lanes::new(program)?;
+    l.b.flip = flip;
     l.wide = wide.clone();
     for &b in wide {
         if let Some(slot) = l.wide_bits.get_mut(b) {
@@ -2129,6 +2194,237 @@ mod tests {
         let mut fresh = Bools::new();
         same_as_reference(&mut fresh, 0xE703_7ED1_A0B4_28DB, 9, 4_000, usize::MAX);
         assert_eq!(b.nodes, fresh.nodes);
+    }
+
+    /// Whether `b` holds where the atoms are the bits of `lanes`.
+    fn holds(b: &Bools, mut x: Bool, lanes: u32) -> bool {
+        while let Some((atom, lo, hi)) = b.node(x) {
+            let Atom::Lane(Value(a)) = atom else { panic!("{atom:?}") };
+            x = if lanes >> a & 1 != 0 { hi } else { lo };
+        }
+        x == Bool::TRUE
+    }
+
+    /// Whether the lowering makes the same code of `x` of `a` and of `y` of `b`.
+    fn alike(a: &Reordered, x: Bool, b: &Reordered, y: Bool) -> bool {
+        match (a.node(x), b.node(y)) {
+            (None, None) => x == y,
+            (Some((p, l, h)), Some((q, m, i))) => p == q && alike(a, l, b, m) && alike(a, h, b, i),
+            _ => false,
+        }
+    }
+
+    /// Either order gives the same functions: of every operation the structurisation uses,
+    /// what holds where, the atoms each depends on, and each again in the lowering's table.
+    #[test]
+    fn either_order_gives_the_same_functions() {
+        const ATOMS: u32 = 7;
+        let [mut old, mut new] = Bools::in_both_orders();
+        let mut pool = vec![(Bool::FALSE, Bool::FALSE), (Bool::TRUE, Bool::TRUE)];
+        for a in 0..ATOMS {
+            let atom = Atom::Lane(Value(a));
+            pool.push((old.atom(atom, a as usize), new.atom(atom, a as usize)));
+        }
+        let mut state = 0x2545_F491_4F6C_DD1D;
+        for step in 0..600 {
+            let mut pick = || pool[next(&mut state) as usize % pool.len()];
+            let (f, g, h) = (pick(), pick(), pick());
+            let a = next(&mut state) as u32 % ATOMS;
+            let on = |b: &mut Bools, f: Bool, g: Bool, h: Bool| match step % 8 {
+                0 => b.and(f, g),
+                1 => b.xor(f, g),
+                2 => b.ite(f, g, h),
+                3 => b.given(f, g),
+                4 => b.forget(f, a as usize, &mut Map::default()),
+                5 => b.with(f, Atom::Lane(Value(a)), step % 16 == 5),
+                6 => b.forget_where(f, &|born| born % 3 == a as usize % 3),
+                _ => {
+                    let var = b.var(Atom::Lane(Value(a))).expect("every atom made");
+                    b.compose(f, var, g)
+                }
+            };
+            let (x, y) = (on(&mut old, f.0, g.0, h.0), on(&mut new, f.1, g.1, h.1));
+            for lanes in 0..1 << ATOMS {
+                assert_eq!(holds(&old, x, lanes), holds(&new, y, lanes), "step {step}");
+            }
+            assert_eq!(old.support(x), new.support(y));
+            assert_eq!(old.implies(f.0, g.0), new.implies(f.1, g.1));
+            // Whether some lane meets the three at once, each held or not: the same in both,
+            // and so (the search small enough never to give up) in every lane checked.
+            let held = [next(&mut state) & 1 != 0, next(&mut state) & 2 != 0, next(&mut state) & 4 != 0];
+            let (o, n) = ([f.0, g.0, x], [f.1, g.1, y]);
+            let met = (0..1u32 << ATOMS).any(|lanes| (0..3).all(|i| holds(&old, o[i], lanes) == held[i]));
+            assert_eq!(old.meet(&[(o[0], held[0]), (o[1], held[1]), (o[2], held[2])]), met, "step {step}");
+            assert_eq!(new.meet(&[(n[0], held[0]), (n[1], held[1]), (n[2], held[2])]), met, "step {step}");
+            pool.push((x, y));
+        }
+        let (mut a, mut b) = (Reordered::new(&old), Reordered::new(&new));
+        for &(x, y) in &pool {
+            let (x, y) = (a.import(&old, x).unwrap(), b.import(&new, y).unwrap());
+            assert!(alike(&a, x, &b, y));
+        }
+    }
+
+    /// A block's condition under one more test costs a node or two, however large it is: the
+    /// other order copies all of it.
+    #[test]
+    fn a_later_test_shares_the_condition_it_is_under() {
+        let grown = Bools::in_both_orders().map(|mut b| {
+            let mut reach = Bool::FALSE;
+            for n in 0..64 {
+                let [x, y] = [2 * n, 2 * n + 1].map(|v| b.atom(Atom::Lane(Value(v)), v as usize));
+                let odd = b.xor(x, y);
+                reach = b.xor(reach, odd);
+            }
+            let test = b.atom(Atom::Lane(Value(128)), 128);
+            let before = b.nodes.len();
+            b.and(reach, test);
+            b.nodes.len() - before
+        });
+        assert!(grown[0] > 200 && grown[1] <= 2, "{grown:?}");
+    }
+
+    // Synthetic GFX10 words. Scalar operands: s0-s105, vcc 106, exec 126, the integers 0-64
+    // from 128; a VGPR as a VALU source from 256.
+    const fn sop1(op: u32, sdst: u32, ssrc0: u32) -> u32 {
+        0xBE80_0000 | sdst << 16 | op << 8 | ssrc0
+    }
+    const fn sop2(op: u32, sdst: u32, ssrc0: u32, ssrc1: u32) -> u32 {
+        0x8000_0000 | op << 23 | sdst << 16 | ssrc1 << 8 | ssrc0
+    }
+    const fn sopc(op: u32, ssrc0: u32, ssrc1: u32) -> u32 {
+        0xBF00_0000 | op << 16 | ssrc1 << 8 | ssrc0
+    }
+    /// A branch from `at` to `to` (byte offsets).
+    const fn sopp_branch(op: u32, at: u32, to: u32) -> u32 {
+        0xBF80_0000 | op << 16 | ((to - at - 4) / 4)
+    }
+    const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
+        0x7E00_0000 | vdst << 17 | op << 9 | src0
+    }
+    const fn vopc(op: u32, src0: u32, vsrc1: u32) -> u32 {
+        0x7C00_0000 | op << 17 | vsrc1 << 9 | src0
+    }
+    const fn int(n: u32) -> u32 {
+        128 + n
+    }
+    const VCC: u32 = 106;
+    const EXEC_LO: u32 = 126;
+    const S_MOV_B32: u32 = 0x03;
+    const S_AND_SAVEEXEC_B64: u32 = 0x24;
+    const S_OR_B64: u32 = 0x11;
+    const S_CMP_EQ_U32: u32 = 0x06;
+    const S_CBRANCH_SCC1: u32 = 0x05;
+    const S_CBRANCH_EXECZ: u32 = 0x08;
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    const V_MOV_B32: u32 = 0x01;
+    const V_READFIRSTLANE_B32: u32 = 0x02;
+    const V_CMP_EQ_U32: u32 = 0xc2;
+    const V_CMP_GT_U32: u32 = 0xc4;
+
+    /// Wave64 programs with branches on lane masks: two nested, and one around a first-lane
+    /// read that a scalar branch then goes by.
+    fn branching_programs() -> Vec<Program> {
+        let nested = [
+            vopc(V_CMP_GT_U32, int(4), 0),
+            sop1(S_AND_SAVEEXEC_B64, 0, VCC),
+            sopp_branch(S_CBRANCH_EXECZ, 0x08, 0x2c),
+            vopc(V_CMP_EQ_U32, int(1), 1),
+            sop1(S_AND_SAVEEXEC_B64, 2, VCC),
+            sopp_branch(S_CBRANCH_EXECZ, 0x14, 0x20),
+            vop1(V_MOV_B32, 2, int(1)),
+            vop1(V_MOV_B32, 3, int(2)),
+            sop2(S_OR_B64, EXEC_LO, EXEC_LO, 2),
+            vop1(V_MOV_B32, 4, int(3)),
+            vop1(V_MOV_B32, 5, int(4)),
+            sop2(S_OR_B64, EXEC_LO, EXEC_LO, 0),
+            vop1(V_MOV_B32, 1, int(0)),
+            S_ENDPGM,
+        ];
+        let behind = [
+            sop1(S_MOV_B32, 4, int(0)),
+            vopc(V_CMP_GT_U32, int(4), 0),
+            sop1(S_AND_SAVEEXEC_B64, 0, VCC),
+            sopp_branch(S_CBRANCH_EXECZ, 0x0c, 0x14),
+            vop1(V_READFIRSTLANE_B32, 4, 256),
+            sop2(S_OR_B64, EXEC_LO, EXEC_LO, 0),
+            sopc(S_CMP_EQ_U32, 4, int(0)),
+            sopp_branch(S_CBRANCH_SCC1, 0x1c, 0x24),
+            vop1(V_MOV_B32, 1, int(0)),
+            S_ENDPGM,
+        ];
+        [&nested[..], &behind[..]]
+            .iter()
+            .map(|words| {
+                let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                crate::ir::build(&code, true, 8).expect("builds")
+            })
+            .collect()
+    }
+
+    /// Whether `a` and `b`, structured in either order, give each block the same exit, reach
+    /// and guards, and each mask the same lane bit: alike in the lowering's table.
+    fn same_structure(a: &Structured, b: &Structured) -> bool {
+        let (mut ra, mut rb) = (Reordered::new(&a.bools), Reordered::new(&b.bools));
+        let mut same = |x: Bool, y: Bool| {
+            let x = ra.import(&a.bools, x).expect("imports");
+            let y = rb.import(&b.bools, y).expect("imports");
+            alike(&ra, x, &rb, y)
+        };
+        let exits = a.exits.iter().zip(&b.exits).all(|pair| match pair {
+            (
+                LaneExit::Branch { when: x, taken: t, not_taken: n },
+                LaneExit::Branch { when: y, taken: u, not_taken: m },
+            ) => t == u && n == m && same(*x, *y),
+            (x, y) => x == y,
+        });
+        let reach = a.reach.iter().zip(&b.reach).all(|(&x, &y)| same(x, y));
+        let guards = a.guards.iter().zip(&b.guards).all(|(x, y)| {
+            x.len() == y.len()
+                && x.iter().zip(y).all(|g| match g {
+                    (Some(x), Some(y)) => same(*x, *y),
+                    (x, y) => x == y,
+                })
+        });
+        let masks = a.masks.len() == b.masks.len()
+            && a.masks.iter().all(|(v, &x)| b.masks.get(v).is_some_and(|&y| same(x, y)));
+        a.exits.len() == b.exits.len() && a.reach.len() == b.reach.len() && exits && reach && guards && masks
+    }
+
+    /// The structurisation in either order: every block's exit, reach and guards, and every
+    /// mask, the same functions; a whole-wave branch too.
+    #[test]
+    fn either_order_structures_alike() {
+        for (n, p) in branching_programs().iter().enumerate() {
+            for wide in [HashSet::new(), HashSet::from([0])] {
+                let old = structure_in(p, &wide, 0).expect("structures");
+                let new = structure_in(p, &wide, NEWEST_FIRST).expect("structures");
+                assert!(old.exits.iter().any(|e| matches!(e, LaneExit::Branch { .. })), "program {n}");
+                assert!(same_structure(&old, &new), "program {n}, wide {wide:?}");
+            }
+        }
+    }
+
+    /// A program whose table overflows in the newer order is structured in the other: the
+    /// same tables as that order gives by itself.
+    #[test]
+    fn too_large_in_the_newer_order_goes_back_to_the_other() {
+        let p = &branching_programs()[0];
+        let wide = HashSet::new();
+        let old = structure_in(p, &wide, 0).expect("structures");
+        NEWEST_FIRST_NODES.set(4);
+        let new = structure_in(p, &wide, NEWEST_FIRST);
+        let back = structure_wide(p, &wide);
+        NEWEST_FIRST_NODES.set(MAX_NODES);
+        assert_eq!(new.err(), Some(TOO_LARGE));
+        let back = back.expect("structures in the other order");
+        assert_eq!(back.bools.flip, 0);
+        assert_eq!(back.bools.nodes, old.bools.nodes);
+        assert_eq!(back.exits, old.exits);
+        assert_eq!(back.reach, old.reach);
+        assert_eq!(back.guards, old.guards);
+        // and with room, the newer order
+        assert_eq!(structure_wide(p, &wide).expect("structures").bools.flip, NEWEST_FIRST);
     }
 
     #[test]

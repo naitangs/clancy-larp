@@ -22,6 +22,7 @@ use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
+use super::phonephoto;
 use crate::{HleExport, HleModule, hle_export};
 
 /// The host's own function: what the import would have been bound to.
@@ -298,6 +299,30 @@ fn widen(mode: *const c_char) -> Vec<u16> {
 type Handle = *mut c_void;
 type File = *mut c_void;
 
+const INVALID_HANDLE: Handle = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+
+/// The title opened the host file `host` (a path on a virtual drive) for
+/// writing, and the open succeeded: told to [`phonephoto`], which looks at
+/// the name and keeps a photo of the phone's.
+fn opened_for_writing(host: Option<&[u16]>, opened: bool, writes: bool) {
+    if opened && writes && let Some(host) = host {
+        phonephoto::opened_for_writing(host);
+    }
+}
+
+/// A title's NUL-terminated mode string, for [`phonephoto::mode_writes`].
+fn mode_units<'a, C: Copy + Default + PartialEq>(mode: *const C) -> &'a [C] {
+    if mode.is_null() {
+        return &[];
+    }
+    // SAFETY: the title passes a NUL-terminated mode string, read while the
+    // call lasts.
+    unsafe {
+        let len = (0..).take_while(|&i| *mode.add(i) != C::default()).count();
+        std::slice::from_raw_parts(mode, len)
+    }
+}
+
 // kernel32 and its file API sets.
 
 pub extern "system" fn CreateFileW(
@@ -310,7 +335,7 @@ pub extern "system" fn CreateFileW(
     template: Handle,
 ) -> Handle {
     let p = wide(path);
-    host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
+    let handle = host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
         share,
@@ -318,7 +343,9 @@ pub extern "system" fn CreateFileW(
         disposition,
         flags,
         template,
-    )
+    );
+    opened_for_writing(p.1.as_deref(), handle != INVALID_HANDLE, phonephoto::access_writes(access));
+    handle
 }
 
 pub extern "system" fn CreateFileA(
@@ -332,7 +359,7 @@ pub extern "system" fn CreateFileA(
 ) -> Handle {
     match narrow(path) {
         Some(p) => {
-            host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
+            let handle = host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 p.as_ptr(),
                 access,
                 share,
@@ -340,7 +367,9 @@ pub extern "system" fn CreateFileA(
                 disposition,
                 flags,
                 template,
-            )
+            );
+            opened_for_writing(Some(&p), handle != INVALID_HANDLE, phonephoto::access_writes(access));
+            handle
         }
         None => {
             host!("kernel32.dll", "CreateFileA": extern "system" fn(*const c_char, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
@@ -365,13 +394,15 @@ pub extern "system" fn CreateFile2(
     params: *const c_void,
 ) -> Handle {
     let p = wide(path);
-    host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
+    let handle = host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
         access,
         share,
         disposition,
         params,
-    )
+    );
+    opened_for_writing(p.1.as_deref(), handle != INVALID_HANDLE, phonephoto::access_writes(access));
+    handle
 }
 
 pub extern "system" fn DeleteFileA(path: *const c_char) -> i32 {
@@ -516,11 +547,14 @@ pub extern "system" fn FindFirstFileExW(
 
 pub extern "system" fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32 {
     let (from, to) = (wide(from), wide(to));
-    host!("kernel32.dll", "MoveFileExW": extern "system" fn(*const u16, *const u16, u32) -> i32)(
+    let moved = host!("kernel32.dll", "MoveFileExW": extern "system" fn(*const u16, *const u16, u32) -> i32)(
         from.ptr(),
         to.ptr(),
         flags,
-    )
+    );
+    // A file written beside and renamed onto its name is done.
+    opened_for_writing(to.1.as_deref(), moved != 0, true);
+    moved
 }
 
 pub extern "system" fn SetCurrentDirectoryA(path: *const c_char) -> i32 {
@@ -542,25 +576,31 @@ pub extern "system" fn SetCurrentDirectoryA(path: *const c_char) -> i32 {
 
 pub extern "C" fn _wfopen(path: *const u16, mode: *const u16) -> File {
     let p = wide(path);
-    host!("ucrtbase.dll", "_wfopen": extern "C" fn(*const u16, *const u16) -> File)(p.ptr(), mode)
+    let file = host!("ucrtbase.dll", "_wfopen": extern "C" fn(*const u16, *const u16) -> File)(p.ptr(), mode);
+    opened_for_writing(p.1.as_deref(), !file.is_null(), phonephoto::mode_writes(mode_units(mode)));
+    file
 }
 
 pub extern "C" fn _wfopen_s(out: *mut File, path: *const u16, mode: *const u16) -> i32 {
     let p = wide(path);
-    host!("ucrtbase.dll", "_wfopen_s": extern "C" fn(*mut File, *const u16, *const u16) -> i32)(
+    let error = host!("ucrtbase.dll", "_wfopen_s": extern "C" fn(*mut File, *const u16, *const u16) -> i32)(
         out,
         p.ptr(),
         mode,
-    )
+    );
+    opened_for_writing(p.1.as_deref(), error == 0, phonephoto::mode_writes(mode_units(mode)));
+    error
 }
 
 pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> File {
     let p = wide(path);
-    host!("ucrtbase.dll", "_wfsopen": extern "C" fn(*const u16, *const u16, i32) -> File)(
+    let file = host!("ucrtbase.dll", "_wfsopen": extern "C" fn(*const u16, *const u16, i32) -> File)(
         p.ptr(),
         mode,
         share,
-    )
+    );
+    opened_for_writing(p.1.as_deref(), !file.is_null(), phonephoto::mode_writes(mode_units(mode)));
+    file
 }
 
 // Kernel reads into title memory. The GPU side leaves blocks of title GPU
@@ -693,10 +733,14 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
 
 pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {
     match narrow(path) {
-        Some(p) => host!("ucrtbase.dll", "_wfopen": extern "C" fn(*const u16, *const u16) -> File)(
-            p.as_ptr(),
-            widen(mode).as_ptr(),
-        ),
+        Some(p) => {
+            let file = host!("ucrtbase.dll", "_wfopen": extern "C" fn(*const u16, *const u16) -> File)(
+                p.as_ptr(),
+                widen(mode).as_ptr(),
+            );
+            opened_for_writing(Some(&p), !file.is_null(), phonephoto::mode_writes(mode_units(mode.cast::<u8>())));
+            file
+        }
         None => {
             host!("ucrtbase.dll", "fopen": extern "C" fn(*const c_char, *const c_char) -> File)(
                 path, mode,
@@ -708,11 +752,13 @@ pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {
 pub extern "C" fn fopen_s(out: *mut File, path: *const c_char, mode: *const c_char) -> i32 {
     match narrow(path) {
         Some(p) => {
-            host!("ucrtbase.dll", "_wfopen_s": extern "C" fn(*mut File, *const u16, *const u16) -> i32)(
+            let error = host!("ucrtbase.dll", "_wfopen_s": extern "C" fn(*mut File, *const u16, *const u16) -> i32)(
                 out,
                 p.as_ptr(),
                 widen(mode).as_ptr(),
-            )
+            );
+            opened_for_writing(Some(&p), error == 0, phonephoto::mode_writes(mode_units(mode.cast::<u8>())));
+            error
         }
         None => {
             host!("ucrtbase.dll", "fopen_s": extern "C" fn(*mut File, *const c_char, *const c_char) -> i32)(
@@ -726,11 +772,15 @@ pub extern "C" fn fopen_s(out: *mut File, path: *const c_char, mode: *const c_ch
 /// travels in the same register either way, so it is passed on as is.
 pub extern "C" fn _open(path: *const c_char, flags: i32, mode: i32) -> i32 {
     match narrow(path) {
-        Some(p) => host!("ucrtbase.dll", "_wopen": extern "C" fn(*const u16, i32, i32) -> i32)(
-            p.as_ptr(),
-            flags,
-            mode,
-        ),
+        Some(p) => {
+            let fd = host!("ucrtbase.dll", "_wopen": extern "C" fn(*const u16, i32, i32) -> i32)(
+                p.as_ptr(),
+                flags,
+                mode,
+            );
+            opened_for_writing(Some(&p), fd >= 0, phonephoto::flags_write(flags));
+            fd
+        }
         None => host!("ucrtbase.dll", "_open": extern "C" fn(*const c_char, i32, i32) -> i32)(
             path, flags, mode,
         ),
@@ -740,11 +790,13 @@ pub extern "C" fn _open(path: *const c_char, flags: i32, mode: i32) -> i32 {
 /// See [`_open`]; used by libHttpClient.
 pub extern "C" fn _wopen(path: *const u16, flags: i32, mode: i32) -> i32 {
     let p = wide(path);
-    host!("ucrtbase.dll", "_wopen": extern "C" fn(*const u16, i32, i32) -> i32)(
+    let fd = host!("ucrtbase.dll", "_wopen": extern "C" fn(*const u16, i32, i32) -> i32)(
         p.ptr(),
         flags,
         mode,
-    )
+    );
+    opened_for_writing(p.1.as_deref(), fd >= 0, phonephoto::flags_write(flags));
+    fd
 }
 
 pub extern "C" fn _wstat64(path: *const u16, stat: *mut c_void) -> i32 {
@@ -796,22 +848,26 @@ const FIOPEN_WIDE: &str = "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z";
 /// `_Fiopen(const wchar_t* path, ios_base::openmode, int protection)`.
 extern "C" fn fiopen_wide(path: *const u16, mode: i32, protection: i32) -> File {
     let p = wide(path);
-    host!("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z": extern "C" fn(*const u16, i32, i32) -> File)(
+    let file = host!("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z": extern "C" fn(*const u16, i32, i32) -> File)(
         p.ptr(),
         mode,
         protection,
-    )
+    );
+    opened_for_writing(p.1.as_deref(), !file.is_null(), phonephoto::openmode_writes(mode));
+    file
 }
 
 /// `_Fiopen(const char* path, ios_base::openmode, int protection)`.
 extern "C" fn fiopen(path: *const c_char, mode: i32, protection: i32) -> File {
     match narrow(path) {
         Some(p) => {
-            host!("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z": extern "C" fn(*const u16, i32, i32) -> File)(
+            let file = host!("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z": extern "C" fn(*const u16, i32, i32) -> File)(
                 p.as_ptr(),
                 mode,
                 protection,
-            )
+            );
+            opened_for_writing(Some(&p), !file.is_null(), phonephoto::openmode_writes(mode));
+            file
         }
         None => {
             host!("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z": extern "C" fn(*const c_char, i32, i32) -> File)(

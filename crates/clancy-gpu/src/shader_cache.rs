@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use clancy_pipeline::{Cache, Converter};
+use clancy_pipeline::{Cache, Converter, Durability, Entry};
 use clancy_shader::emit::{HostShader, StaticSampler, UserData};
 use clancy_shader::resource::RootIndexedView;
 use clancy_shader::{HwStage, RootType};
@@ -32,20 +32,63 @@ use clancy_shader::{HwStage, RootType};
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+/// Entries whose trailer did not match their bytes ([`clancy_pipeline::Entry::Torn`]),
+/// translated again.
+static TORN: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
     match Cache::open(dir) {
         Ok(cache) => {
-            let _ = CACHE.set(cache);
+            let _ = CACHE.set(cache.with_durability(durability()));
         }
         Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
     }
 }
 
+/// Whether translations are kept on disk ([`use_shader_cache`]): what makes one cheap to have
+/// again.
+pub(crate) fn in_use() -> bool {
+    CACHE.get().is_some()
+}
+
+/// The cache translations are kept in, if any ([`use_shader_cache`]).
+pub(crate) fn cache() -> Option<&'static Cache> {
+    CACHE.get()
+}
+
 /// Shaders found in the cache and translated since the start.
 pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
+}
+
+/// Whether a switch that is on unless asked off is on: off only for an off word (`0`, `off`,
+/// `false`, `no`); unset, empty or any other word (with a warning) leaves it on.
+pub(crate) fn on_unless_off(name: &str, value: Option<&std::ffi::OsStr>) -> bool {
+    const WORDS: [&str; 8] = ["0", "off", "false", "no", "1", "on", "true", "yes"];
+    // (`word_in` gives the word as listed, whatever its case in the variable)
+    !clancy_core::switch::word_in(name, value, &WORDS).is_some_and(|w| WORDS[..4].contains(&w))
+}
+
+/// How a new translation is written (`CLANCY_SHADER_CACHE_FAST_WRITE`, read once): by default
+/// flushed to the disk before it is published, one flush per translation on the thread that
+/// made it ([`Durability::SyncEach`]); with the switch on, published without flushing the disk,
+/// ended with a checksum its reads check ([`Durability::Checked`]). Off by default: on an NVMe
+/// drive two cold starts each way (8,569 translations) took 108 and 73 s with it against 94 and
+/// 68 s without, so the flush is not what a cold start waits for there.
+fn durability() -> Durability {
+    const NAME: &str = "CLANCY_SHADER_CACHE_FAST_WRITE";
+    let fast = clancy_core::switch::on(NAME);
+    tracing::info!(
+        fast,
+        "shader cache: new translations {} (CLANCY_SHADER_CACHE_FAST_WRITE)",
+        if fast {
+            "written without a flush of the disk each, ended with a checksum their reads check"
+        } else {
+            "flushed to the disk each before they are kept"
+        }
+    );
+    if fast { Durability::Checked } else { Durability::SyncEach }
 }
 
 /// The entries' encoding ([`encode`], [`decode`]), raised whenever it changes: part of
@@ -187,24 +230,25 @@ fn lf_line_ends(source: &str) -> std::borrow::Cow<'_, str> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| clancy_shader::emit::translate(c).map_err(|e| e.to_string());
-    translation(container, "shader.dxil", translate)
+    host_shader_in(CACHE.get(), container, false)
 }
 
 /// The quad mask variant of a pixel program's translation
 /// (`clancy_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| clancy_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
-    translation(container, "shader-quad-mask.dxil", translate)
+    host_shader_in(CACHE.get(), container, true)
 }
 
-fn translation(
-    container: &[u8],
-    id: &'static str,
-    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> Result<HostShader, String> {
-    match CACHE.get() {
+/// [`host_shader`] (with `quad`, [`host_shader_quad_masked`]) from `cache`, or translated
+/// without one with `None`: the same translator, the same bytes, only not looked up nor kept.
+pub(crate) fn host_shader_in(cache: Option<&Cache>, container: &[u8], quad: bool) -> Result<HostShader, String> {
+    let translate = move |c: &[u8]| {
+        let done = if quad { clancy_shader::emit::translate_quad_masked(c) } else { clancy_shader::emit::translate(c) };
+        done.map_err(|e| e.to_string())
+    };
+    let id = if quad { "shader-quad-mask.dxil" } else { "shader.dxil" };
+    match cache {
         Some(cache) => {
             let (translator, rules) = translator_key(container);
             cached(
@@ -281,9 +325,26 @@ fn cached(
         let path = cache
             .get_or_convert(&converter, &input)
             .map_err(|e| format!("{e:#}"))?;
+        // An entry cut short (a crash of the system or a power loss after it was written) is
+        // refused here: by its trailer, or by `decode` (a short read, or zeros where the
+        // trailer was, past the encoding's end).
         let read = {
             let _zone = clancy_tracy::zone!("shader cache: read");
-            std::fs::read(&path).ok().and_then(|b| decode(&b))
+            match clancy_pipeline::read_entry(&path) {
+                Ok(Entry::Output(b)) => decode(&b),
+                Ok(Entry::Torn) => {
+                    let torn = TORN.fetch_add(1, Ordering::Relaxed) + 1;
+                    if torn == 1 {
+                        tracing::warn!(
+                            path = %path.display(),
+                            "shader cache: an entry fails its checksum, a write cut short by a crash of the \
+                             system or a power loss; translated again (said once)"
+                        );
+                    }
+                    None
+                }
+                Err(_) => None,
+            }
         };
         if let Some(shader) = read {
             let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
@@ -636,6 +697,167 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
 }
 
 #[cfg(test)]
+#[test]
+fn an_entry_cut_short_is_translated_again_under_either_durability() {
+    use std::sync::atomic::AtomicUsize;
+
+    let stub = |tag: u8| HostShader {
+        stage: HwStage::Ps,
+        dxil: vec![0x44, 0x58, 0x42, 0x43, tag, 0, 0, 0],
+        user_data: vec![UserData { index: 2, slot: 1, root: RootType::Table, dword: 3 }],
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: vec![4],
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0, 0],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+    };
+    for durability in [Durability::SyncEach, Durability::Checked] {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("clancy-shader-cut-{}-{unique}", std::process::id()));
+        let cache = Cache::open(&dir).expect("open cache").with_durability(durability);
+        let translations = AtomicUsize::new(0);
+        let look = |container: &[u8], tag: u8| {
+            cached(&cache, "shader.dxil", &[7; 32], false, false, &[0; 32], container, |_| {
+                translations.fetch_add(1, Ordering::Relaxed);
+                Ok(stub(tag))
+            })
+            .expect("translation")
+        };
+        assert_eq!(look(b"program", 1), stub(1));
+        let n = translations.load(Ordering::Relaxed);
+        assert_eq!(look(b"program", 9), stub(1), "{durability:?}: a hit");
+        assert_eq!(translations.load(Ordering::Relaxed), n);
+        let entry = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .flat_map(|d| std::fs::read_dir(d.path()).unwrap().filter_map(Result::ok))
+            .map(|e| e.path())
+            .find(|p| p.is_file())
+            .expect("the entry on disk");
+        let whole = std::fs::read(&entry).unwrap();
+        // The entry's pages lost after it was published: all of it, its first part, its last
+        // part (the trailer with it under `Checked`), or the system kept only a short file.
+        let half = whole.len() / 2;
+        let cuts: [Vec<u8>; 4] = [
+            vec![0; whole.len()],
+            [vec![0; half], whole[half..].to_vec()].concat(),
+            [whole[..half].to_vec(), vec![0; whole.len() - half]].concat(),
+            whole[..whole.len() - 3].to_vec(),
+        ];
+        for (k, cut) in cuts.iter().enumerate() {
+            std::fs::write(&entry, cut).unwrap();
+            let before = translations.load(Ordering::Relaxed);
+            assert_eq!(look(b"program", 2 + k as u8), stub(2 + k as u8), "{durability:?}: cut {k}");
+            assert_eq!(translations.load(Ordering::Relaxed), before + 1, "{durability:?}: cut {k} translated again");
+            // Kept again, whole: the next look is a hit.
+            assert_eq!(look(b"program", 99), stub(2 + k as u8), "{durability:?}: cut {k} kept again");
+        }
+        std::fs::remove_dir_all(dir).expect("remove test cache");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn an_entry_of_1_10_is_a_hit_for_the_checked_cache_and_stays_as_it_is() {
+    use std::sync::atomic::AtomicUsize;
+
+    let stub = HostShader {
+        stage: HwStage::Cs,
+        dxil: vec![0x44, 0x58, 0x42, 0x43, 1, 2, 3],
+        user_data: vec![UserData { index: 0, slot: 2, root: RootType::Table, dword: 1 }],
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: vec![3],
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0, 0],
+        constant_reads: Vec::new(),
+        slot_views: vec![(4, 9)],
+    };
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("clancy-shader-110-{}-{unique}", std::process::id()));
+    let translations = AtomicUsize::new(0);
+    let look = |cache: &Cache| {
+        cached(cache, "shader.dxil", &[5; 32], false, false, &[0; 32], b"program of 1.10", |_| {
+            translations.fetch_add(1, Ordering::Relaxed);
+            Ok(stub.clone())
+        })
+        .expect("translation")
+    };
+    // Written as 1.10 writes it: flushed, no checksum.
+    let old = Cache::open(&dir).expect("open cache");
+    assert_eq!(look(&old), stub);
+    let entry = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .flat_map(|d| std::fs::read_dir(d.path()).unwrap().filter_map(Result::ok))
+        .map(|e| e.path())
+        .find(|p| p.is_file())
+        .expect("the entry on disk");
+    let as_written = std::fs::read(&entry).unwrap();
+    assert_eq!(as_written, encode(&stub), "1.10's format: the encoding alone");
+    // Read by this build's cache, which writes the checksum: a hit, not translated again, and
+    // the entry not written again.
+    let new = Cache::open(&dir).expect("reopen cache").with_durability(Durability::Checked);
+    assert_eq!(look(&new), stub);
+    assert_eq!(translations.load(Ordering::Relaxed), 1);
+    assert_eq!(std::fs::read(&entry).unwrap(), as_written);
+    std::fs::remove_dir_all(dir).expect("remove test cache");
+}
+
+#[cfg(test)]
+#[test]
+fn an_entry_of_1_10_never_ends_in_the_checksum_mark() {
+    // The encoding ends in the count of its slot views (0: four zero bytes) or in the last
+    // one's (slot as a word, entry): the slot's word has its three high bytes zero, so the
+    // eight last bytes can never be the mark's, whatever the entry.
+    const MARK: &[u8; 8] = b"CLYCHK1\0";
+    let mark_tail = u32::from_le_bytes([MARK[4], MARK[5], MARK[6], MARK[7]]);
+    let base = HostShader {
+        stage: HwStage::Ps,
+        dxil: MARK.to_vec(),
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0, 0],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+    };
+    let mut shapes = vec![base.clone()];
+    for slot in 0..=u8::MAX {
+        for entry in [0, 1, mark_tail, u32::MAX] {
+            shapes.push(HostShader { slot_views: vec![(0, 0), (slot, entry)], ..base.clone() });
+        }
+    }
+    for shader in &shapes {
+        let bytes = encode(shader);
+        assert!(!bytes.ends_with(MARK), "{:?}", shader.slot_views);
+        assert_eq!(decode(&bytes).as_ref(), Some(shader));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::{base_for, by_epoch, lf_line_ends};
     use clancy_shader::emit::key::{Manifest, Profile};
@@ -727,5 +949,17 @@ mod tests {
         assert_eq!(lf_line_ends("a\r\nb\r\n"), "a\nb\n");
         assert!(matches!(lf_line_ends("a\nb\n"), std::borrow::Cow::Borrowed(_)));
         assert_eq!(lf_line_ends("a\rb"), "a\rb");
+    }
+
+    #[test]
+    fn a_switch_on_unless_off_is_off_only_for_an_off_word() {
+        use std::ffi::OsStr;
+        let on = |v: Option<&str>| super::on_unless_off("CLANCY_TEST_SWITCH", v.map(OsStr::new));
+        for off in ["0", "off", "FALSE", " no ", "Off"] {
+            assert!(!on(Some(off)), "{off:?}");
+        }
+        for value in [None, Some(""), Some("1"), Some("on"), Some("YES"), Some("maybe")] {
+            assert!(on(value), "{value:?}");
+        }
     }
 }

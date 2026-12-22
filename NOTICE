@@ -388,6 +388,14 @@ code came from:
   CLANCY_SMALL_HEAPS); and neighbouring texture barriers of a call joined
   (60e4ffd, its 0.7.2, which names frizzynero's Whiskey v0.1.1 for it;
   crates/clancy-gpu/src/barriers.rs, CLANCY_BARRIER_BATCH).
+- Ideas read in jaxe (https://git.gtahub.st/MrEikka/jaxe, by MrEikka,
+  commit a3f6f5c: 8 GB cards held at 88% of the budget) and mandy
+  (https://git.gtahub.st/github/clearfieldswimming.com--leonida--mandy,
+  commit 9d7838bcb by underlight3d, after Darner's small_card_headroom: 512 MB
+  off the budget of cards under 9,000 MiB before planning), both
+  GPL-3.0-or-later, written anew here in 1.10, no code taken: a small card's
+  margin comes off its budget before the layer's target, off unless asked for
+  (crates/clancy-gpu/src/cardmem.rs, CLANCY_VRAM_MARGIN_MB).
 - M-Jardim (Marco, https://github.com/Jardiim, the NVIDIA side of this
   project): in 1.9.3, the lock-order deadlock between the retired objects and
   the retired lists found and fixed (2ac0241), the card wait's 60 s watchdog
@@ -563,6 +571,142 @@ code came from:
   own picture shown in place of the generated ones, behind
   CLANCY_FG_RESET_KEPT (crates/clancy-gpu/src/dlssfg.rs present,
   kept_at_reset).
+- larp (https://git.larpcity.xyz/larpcity/larp, main, GPL-3.0-or-later), in
+  1.10: from commit 5584e09db by Logan1h, the radar at the screen edge of a
+  native ultrawide output given the share of the interface's 16:9 stage a
+  16:9 part of the output takes, so it keeps its shape instead of being
+  stretched across the output (crates/clancy-gpu/src/hud_layout.rs
+  viewport_rect); from commit 3297eaff0 by Logan1h, the radar group of the
+  HUD layout closed at the health heart's round badge, so the badge and the
+  heart stay with the health bar (crates/clancy-gpu/src/draw.rs hud_viewport,
+  next_hud_radar_group, health_badge_colour); in
+  1.10 also, the shader translator's batch for AMD cards, on AMD hosts only: from
+  commit 5f05d69bf by gamingwithhomie (#4694), v_med3_f32 ordering NaNs by
+  the MODE.IEEE bit the program writes, the bit followed through the IR and
+  its control flow (crates/clancy-shader/src/ir.rs Reg::ModeIeee, gfx10/mod.rs
+  mode_bits, emit/lower.rs FloatMode, IeeeUses, med3_ieee, emit/mod.rs
+  choose_form); from commit 196630efe by ExzoTikStyle (#221), a pixel
+  program's helper lanes taking a wave reduction over their own value only
+  in a proven minimum waterfall, behind CLANCY_AMD_HELPER_NARROW, off
+  (emit/lower.rs waterfall_minimum, shape); from commit 4a7c61ec5 by Logan
+  (#169), a loop that a lane mask a counted compare clears ends counted as
+  ending at that pass, without the iteration limit (emit/counted.rs
+  mask_terminated_passes, MaskEval); from commit 0e1f86490 by Sergey
+  Aksenov and commit 06d3fbab8 by gamingwithhomie (#6847), a raw view's
+  bytes 4, 8 or 12 bytes into a unit of the heap view named by their place in
+  the table word and read so by the translation, in place of a view made at
+  each bind, not on RDNA 2, behind CLANCY_HEAP_BYTES_PLACE (emit/shader.rs
+  BYTES_PLACE, emit/lower.rs heap_bytes, listed_shift; crates/clancy-gpu/
+  src/descriptor/host.rs heap_bytes, heap_offset, placed_units; draw.rs
+  bytes_word, bytes_placed).
+- devGiancarloP (Giancarlo Pereira, https://github.com/devGiancarloP), pull
+  request #1403 of this repository (https://github.com/ka1qux/clancy-larp),
+  in 1.10: from commit eac186e1, the card's own memory reserved for the
+  process through SetVideoMemoryReservation, at most what the system can
+  reserve and set again when it moves by 32 MB, on by default on cards under
+  10 GiB of their own memory or of --card-budget, behind CLANCY_VRAM_RESERVE
+  (crates/clancy-gpu/src/cardmem.rs reserve_look, reserve_target,
+  reserve_due; src/host.rs reserve_video_memory). The rest of that request's
+  8 GB guard was not taken.
+- LeoTux (https://github.com/dankxylese/LeoTux), by Vladyslav Kashtelyanov
+  (dankxylese), GPL-3.0, in 1.10: from commit 87b930b, the seven ray-walk
+  replacements (0873f80dd84a3c5c, 32ed072b9f845048, 3592426e3e9142d8,
+  36f04a4ed0ad1d9b, b58eb3ca6ee46427, f22a76fcb967ee59, f607780aa8e502d0)
+  left out so those programs run their translations' own ray queries, here
+  the default on AMD cards, with CLANCY_RT_WALK_REPLACE to use them again
+  (crates/clancy-gpu/src/shader_replace.rs RAY_WALKS, ray_walk_left_out,
+  apply, identity); from commit c39ad91, the candidate loop of site 7 of
+  3592426e3e9142d8 stopped at 4096 passes
+  (shaders/replace/3592426e3e9142d8.compute.hlsl). The commits keep the
+  original author line.
+- larp (https://git.larpcity.xyz/larpcity/larp, main, GPL-3.0-or-later), in
+  1.11, three fixes by ExzoTikStyle, the commits keeping the original
+  author line: from commit cbd731a51 (#6862), the title's MSAA resolves
+  checked before they are recorded (2D textures, an MSAA source into a
+  single-sampled destination, subresources in range, extents that fit a
+  rectangle), one D3D12 refuses skipped and said once, and one of unlike
+  bases, array sizes or mips recorded as a region bounded by both selected
+  mips, behind CLANCY_RESOLVE_CHECK (crates/clancy-gpu/src/list.rs resolve,
+  resolve_dispatch, resolve_extent); from commit 7a13e445b (#242), frame
+  generation's presenting side kept until its fence says its lists have
+  run, when generation goes off and before a resize, and a removed
+  device's fence never read as reached (crates/clancy-gpu/src/dlssfg.rs
+  wait_for_lists, take_drained, release_parked, before_resize; src/host.rs
+  present); from commit 4096bfc23 (#6863), MVFG's replaced copies of the
+  frame before retired behind the fence and made again for any other
+  dimension, array size, mips or samples, and its context sized by the
+  motion vectors' grid with the depth taken to it by a pass of its own,
+  behind CLANCY_MVFG_MOTION_GRID (crates/clancy-gpu/src/mvfg.rs History,
+  scaled_depth, SCALE_DEPTH; src/dlssfg.rs Generator::input_size,
+  input_sizes_fit). The AMD swap chain part of 7a13e445b was not taken:
+  here that context is a feature retired behind the same fence.
+- larp (https://git.larpcity.xyz/larpcity/larp, main, GPL-3.0-or-later), in
+  1.11: from commit 92a9e4083 by Dr.Jumbled (#118, with vanya890), the shader
+  cache's new translations written without a flush of the disk each, ended
+  with a BLAKE3 checksum their reads check, behind
+  CLANCY_SHADER_CACHE_FAST_WRITE (crates/clancy-pipeline/src/cache.rs
+  Durability, read_entry, verify_trailer; crates/clancy-gpu/src/
+  shader_cache.rs durability, cached); and the translated shaders' host code
+  kept apart from what draws read, let go from memory once the pipelines
+  queued at the start are made and when the commit guard pauses, and
+  translated again from the shader cache for a pipeline made later, kept if
+  its BLAKE3 is the one taken before, behind CLANCY_RELEASE_SHADER_CODE
+  (crates/clancy-gpu/src/pipeline.rs Code, release_code, Shader::dxil;
+  pipeline/host.rs Stage::dxil, HostPipeline::make; pipeline/make.rs
+  progress); from commit 86df00ec2 by Dr.Jumbled (#185), the release asked
+  again at each 30-second commit sample that finds the headroom still low
+  (pipeline/make.rs low_sample_releases_code). The rest of 92a9e4083 (its
+  background writer's dropped-write counts, the command allocators' cap,
+  the compile permits and the two blob writers) was not taken. The commits
+  keep the original author line.
+- Ideas read in PengVIn (rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b, by PengVIn,
+  GPL-3.0-or-later, commit bd66bed, crates/pengvin-loader/src/constant_heap.rs)
+  and written anew here in 1.11, no code taken: where the title keeps its heap
+  of per-instance shader constants and that heap's bitmap, that a far camera
+  with a narrow field of view empties it, and its free units counted and
+  logged once a minute (apps/clancy/src/constant_heap.rs,
+  CLANCY_CONSTANT_HEAP_WATCH).
+- VODKA (https://github.com/skuza-oss/vodka, by skuza and its contributors),
+  GPL-3.0-or-later, in 1.11: from pull request #4224, commit da135e6e4 by
+  Vukolak with CoverRat (brought into VODKA's main as 9eaebdc by skuzadev;
+  the table's three lines are CoverRat's, the programs' names, their group
+  counts and the render-size arithmetic mirjomi's; the same change is in
+  vodka-rdna, https://github.com/VGLALALA/vodka-rdna, by VGLALALA, commit
+  02c46ad), the trail map pass (0f303afc7d91c03a) and both in-scattering
+  passes (1a90e86251be0059, 731a39171b568298) put among the indirect
+  dispatches run in parts of at most 65,535 groups in x, and the test that
+  pins them (crates/clancy-gpu/src/indirect.rs OVER, over_tests). The
+  commit keeps the original author line.
+- VODKA (https://github.com/skuza-oss/vodka, by skuza), GPL-3.0-or-later, in
+  1.11: from commit d6710c4 by skuzadev (after pull request #3699 there by
+  Vados2343, with LiquidChrist's analysis and test on an RX 9070 XT), the
+  reads of a committed ray query hit's instance, geometry, primitive,
+  triangle face and barycentrics put behind a branch on the hit, the miss's
+  values set before it, at 38 places in 13 replacements (shaders/replace
+  02737aba304c298a, 306e8053bb5c7b83, 3592426e3e9142d8, 36f04a4ed0ad1d9b,
+  3adb6fc86da11a5b, 3d121c93c7f9a057, 9ac4b1d124bf5473, a1b20bc47e3c9597,
+  a74a0746279f960d, aeb93e0888250bd3, b58eb3ca6ee46427, be59cd593738e557,
+  f22a76fcb967ee59). The commit keeps the original author line. The
+  sources from before, kept for CLANCY_RT_HIT_GUARD=0, and that switch are
+  written here (shaders/replace-unguarded, apps/clancy/build.rs,
+  crates/clancy-gpu/src/shader_replace.rs). vodka-rdna
+  (https://github.com/VGLALALA/vodka-rdna, by VGLALALA), commit 14e5066, the
+  same fix for AMD cards, was read; no code taken from it.
+- VODKA (https://github.com/skuza-oss/vodka, by skuza), GPL-3.0-or-later, in
+  1.11: from commit a9d7e41 by skuzadev, streamed geometry's reserved buffers
+  given their memory in chunks of 2 MiB rather than 4 on a card short of
+  memory, here behind a switch, off unless set (crates/clancy-gpu/src/pieces.rs
+  chunk, CLANCY_GEOMETRY_CHUNK_MB; its 8 MiB heaps and its fullest-first
+  placement were not taken). The commit keeps the original author line.
+- Darner (https://git.gtahub.st/TrustNo1/Darner), pull request #1151, commit
+  6b94e895 by Davetheshrew-git, GPL-3.0-or-later, in 1.11: the shader
+  translator's lane-condition table with the latest atom at the root, so a
+  block's condition under one more test is a node or two on top of it, the
+  old order kept for a program whose table is too large in the new one, and
+  a branch's known tests taken the earliest first whatever the table's order
+  (crates/clancy-shader/src/structure.rs Bools::flip, newest_first, with,
+  structure_wide, structure_in; emit/threading.rs decided). The commit keeps
+  the original author line.
 - The trees named in the NOTICE of the earlier Clancy (branch
   perf/optimization of this repository), for the work brought over from it.
 

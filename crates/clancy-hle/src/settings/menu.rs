@@ -1322,7 +1322,7 @@ fn show_classic(s: &State) {
                     format!("< {} >", opt.display_text(pick(e))),
                     Tone::Value,
                 ));
-                let (w, t) = when_text(opt.when(s.live));
+                let (w, t) = when_text(opt.when_to(pick(e), s.live));
                 spans.push(span(WHEN_AT, w, t));
             }
             (None, None) => {

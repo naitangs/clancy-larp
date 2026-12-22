@@ -52,9 +52,6 @@ pub enum Target {
     Sharpening,
     /// Live exposure brightness offset in EV (`clancy_gpu::planes`): -2.0 to +2.0.
     Exposure,
-    /// The window as a borderless one over its monitor (`clancy_gpu::host::ask_borderless`):
-    /// 0 off, 1 on.
-    Borderless,
     /// HDR10 output (`clancy_gpu::hdr`): 0 off, 1 on.
     HdrOutput,
     /// The SDR picture's white on an HDR10 output, in nits
@@ -94,6 +91,9 @@ pub enum Target {
     /// The title's depth of field (`clancy_hle::screenfx`): 0 left out, 1 as
     /// the title draws it.
     DepthOfField,
+    /// The title's heat haze (`clancy_hle::screenfx`): 0 left out, 1 as the
+    /// title draws it.
+    HeatHaze,
     /// V-Sync (`clancy_gpu::host::set_vsync`): 0 frames go to the screen when made
     /// (tearing allowed where the system has it), 1 each waits for the screen's refresh.
     VSync,
@@ -128,7 +128,6 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("0.2"),
             Target::Exposure => Some("0.0 EV"),
-            Target::Borderless => Some("as the window is (Alt+Enter switches)"),
             Target::HdrOutput => Some("off"),
             Target::HdrPaperWhite => Some("150 nits"),
             Target::HdrPeakNits => Some("the display's own"),
@@ -145,7 +144,7 @@ impl Target {
             Target::FirstPerson => Some("off"),
             Target::WeatherFix => Some("off"),
             Target::Vignette => Some("off"),
-            Target::FilmGrain | Target::LensFlares | Target::DepthOfField => Some("on"),
+            Target::FilmGrain | Target::LensFlares | Target::DepthOfField | Target::HeatHaze => Some("on"),
             Target::VSync => Some("off"),
             Target::Fov(_) => Some("the title's own"),
             Target::Crowd | Target::Traffic => Some("100%"),
@@ -168,7 +167,6 @@ impl Target {
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
-            | Target::Borderless
             | Target::HdrOutput
             | Target::HdrPaperWhite
             | Target::HdrPeakNits
@@ -182,6 +180,7 @@ impl Target {
             | Target::FilmGrain
             | Target::LensFlares
             | Target::DepthOfField
+            | Target::HeatHaze
             | Target::VSync
             | Target::Fov(_)
             | Target::Crowd
@@ -222,6 +221,14 @@ pub fn size_of(v: f64) -> (u32, u32) {
 /// call of the same callback, in one of our reports. The other options
 /// that take a frame reset were changed live in reports without a crash.
 pub const UPSCALER_AT_START: &str = "the title's frame reset for a change while it runs crashed it";
+
+/// Why a change of the upscaler to or from the title's own waits for the
+/// next start where the layer changes DLSS, FSR and DittoSR among
+/// themselves while the title runs (`clancy_gpu::dlss::changes_live`): the
+/// title's own takes another path of the title's, made again only by its
+/// frame reset ([`UPSCALER_AT_START`]). An upscaler this PC does not have
+/// is the title's own.
+pub const UPSCALER_OWN_AT_START: &str = "a change to or from the title's own upscaler (off, or one this PC does not have) takes the title's frame reset, which crashed it; DLSS, FSR and DittoSR change among themselves at once";
 
 /// Why the see-through tinted shadows, the long shadows and the particle
 /// shadows wait for the next start. Each frame the shadow pass (+0x7b4fc0)
@@ -564,16 +571,6 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("CLANCY_EXPOSURE"),
     },
     Setting {
-        key: "borderless",
-        page: Page::Picture,
-        label: "Borderless fullscreen",
-        about: "The window as a borderless one over its whole monitor (on), or a window with its frame (off). Alt+Enter switches too.",
-        target: Target::Borderless,
-        choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Now,
-        env: Some("CLANCY_BORDERLESS"),
-    },
-    Setting {
         key: "hdr",
         page: Page::Picture,
         label: "HDR10 output",
@@ -781,6 +778,16 @@ pub const SETTINGS: &[Setting] = &[
         label: "Depth of field",
         about: "The blur of what is out of focus, also when aiming and in scenes. Off keeps everything sharp. Game build 1.0.2.1 only.",
         target: Target::DepthOfField,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "heat_haze",
+        page: Page::Picture,
+        label: "Heat haze",
+        about: "Experimental: the shimmer of hot air over roads and in the distance on hot days. Off removes it. Not yet confirmed in game. Game build 1.0.2.1 only.",
+        target: Target::HeatHaze,
         choices: SWITCH,
         when: When::Now,
         env: None,
@@ -1015,6 +1022,7 @@ mod picture_effect_tests {
             ("film_grain", Target::FilmGrain),
             ("lens_flares", Target::LensFlares),
             ("depth_of_field", Target::DepthOfField),
+            ("heat_haze", Target::HeatHaze),
         ] {
             let s = option(key);
             assert_eq!(s.target, target);

@@ -24,10 +24,17 @@
 //!   cutscene drawn by the world's own passes with no cut to black is not
 //!   a break by this test; the minute's lines cover it.
 //!
-//! The figures are read only when a line needs them ([`Watch::feed`]'s
-//! `figures`), so a second with no line costs a few float operations.
+//! - **a step of on the card in no pool**: a rise of 48 MB or more within
+//!   10 s ([`Steps`]) is said with what the layer made in that time (host
+//!   view heaps, frame generation and upscaler contexts, the swap chain,
+//!   pipelines kept), so a log names the cause of each step.
+//!
+//! The minute's figures are read only when a line needs them
+//! ([`Watch::feed`]'s `figures`); the steps' look reads the card's use and
+//! the account's total once a second.
 //! `CLANCY_SESSION_WATCH=0` (or `off`, `false`, `no`) writes none.
 
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 /// Draws a frame from which a sample counts as the world.
@@ -369,6 +376,203 @@ impl Watch {
     }
 }
 
+/// What the layer makes that takes the card's memory in none of its pools
+/// (on the card in no pool, with the driver's and the runtime's own):
+/// counted as made ([`made`]), so a step of that figure can be told
+/// ([`Steps`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Made {
+    /// A host shader-visible view heap (`crate::descriptor::host`).
+    ViewHeap,
+    /// A host shader-visible sampler heap.
+    SamplerHeap,
+    /// A frame generation context or feature (`crate::dlssfg`, `crate::xefg`).
+    FrameGeneration,
+    /// An upscaler's context or feature (`crate::dlss`, `crate::fsr`).
+    Upscaler,
+    /// The swap chain, or its buffers made again.
+    SwapChain,
+}
+
+/// [`Made`]'s kinds, in its order, as a step's line names them: one, more.
+const MADE_NAMES: [[&str; 2]; 5] = [
+    ["host view heap", "host view heaps"],
+    ["host sampler heap", "host sampler heaps"],
+    ["frame generation context", "frame generation contexts"],
+    ["upscaler context", "upscaler contexts"],
+    [
+        "swap chain made (or its buffers again)",
+        "swap chains made (or their buffers again)",
+    ],
+];
+
+/// By [`Made`]: how many were made since the start and their bytes where
+/// known.
+static MADE: [[AtomicU64; 2]; 5] = [const { [const { AtomicU64::new(0) }; 2] }; 5];
+
+/// Counts a `what` made, of `bytes` on the card (0: not known).
+pub(crate) fn made(what: Made, bytes: u64) {
+    let [n, b] = &MADE[what as usize];
+    n.fetch_add(1, Relaxed);
+    b.fetch_add(bytes, Relaxed);
+}
+
+/// Counts `bytes` more on the card for a `what` counted already ([`made`]),
+/// which made them later.
+pub(crate) fn grew(what: Made, bytes: u64) {
+    MADE[what as usize][1].fetch_add(bytes, Relaxed);
+}
+
+/// What the layer has made since the start, read at a look ([`Steps`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Ledger {
+    /// By [`Made`]: how many and their bytes.
+    made: [[u64; 2]; 5],
+    /// Host pipelines kept, compiled by the driver and loaded from the
+    /// pipeline library.
+    pipelines: [u64; 3],
+    /// Bytes let go and waiting for lists to run, now.
+    held: u64,
+    /// Host view heaps alive now, and their bytes.
+    views_alive: [u64; 2],
+}
+
+/// The ledger as it stands.
+fn ledger() -> Ledger {
+    let [compiled, loaded, ..] = crate::pipeline::host_counts();
+    Ledger {
+        made: MADE
+            .each_ref()
+            .map(|k| k.each_ref().map(|a| a.load(Relaxed))),
+        pipelines: [crate::pipeline::pipelines_kept(), compiled, loaded],
+        held: crate::host::held_for_lists()[1],
+        views_alive: crate::descriptor::host::alive_now(false),
+    }
+}
+
+/// A rise of on the card in no pool from the lowest look of the last
+/// [`STEP_SECS`] that is told ([`Steps`]).
+const STEP_BYTES: i64 = 48 << 20;
+/// Seconds of looks a rise is measured over.
+const STEP_SECS: f64 = 10.0;
+
+/// One look ([`Steps::look`]).
+#[derive(Debug, Clone, Copy)]
+struct StepLook {
+    at: f64,
+    no_pool: i64,
+    ledger: Ledger,
+}
+
+/// The steps of on the card in no pool: once a second the figure is looked
+/// at, and a rise of [`STEP_BYTES`] or more from the lowest look of the last
+/// [`STEP_SECS`] is said once, with what the layer made from that look on.
+/// The looks start again from the one that said it.
+#[derive(Default)]
+pub(crate) struct Steps {
+    now: f64,
+    looks: std::collections::VecDeque<StepLook>,
+}
+
+impl Steps {
+    /// Takes a look `secs` after the last: on the card in no pool, the
+    /// card's own in use and its budget, and the ledger. A rise to say
+    /// gives its line.
+    pub(crate) fn look(
+        &mut self,
+        secs: f64,
+        no_pool: i64,
+        card: [u64; 2],
+        ledger: Ledger,
+    ) -> Option<String> {
+        self.now += secs;
+        let now = self.now;
+        self.looks.retain(|l| now - l.at <= STEP_SECS + 1e-6);
+        let here = StepLook {
+            at: now,
+            no_pool,
+            ledger,
+        };
+        let low = self.looks.iter().min_by_key(|l| l.no_pool).copied();
+        let line = low
+            .filter(|low| no_pool - low.no_pool >= STEP_BYTES)
+            .map(|low| step_line(&low, &here, card));
+        if line.is_some() {
+            self.looks.clear();
+        }
+        self.looks.push_back(here);
+        line
+    }
+}
+
+/// The line of a rise of on the card in no pool from `from` to `to`, with
+/// the card's own in use and its budget.
+fn step_line(from: &StepLook, to: &StepLook, card: [u64; 2]) -> String {
+    let (a, b) = (&from.ledger, &to.ledger);
+    let mut list = Vec::new();
+    for (i, names) in MADE_NAMES.iter().enumerate() {
+        let n = b.made[i][0].saturating_sub(a.made[i][0]);
+        if n == 0 {
+            continue;
+        }
+        let bytes = b.made[i][1].saturating_sub(a.made[i][1]);
+        let mut said = format!("{n} {}", names[usize::from(n > 1)]);
+        if bytes != 0 {
+            said += &format!(" ({})", crate::descriptor::host::mb_or_kb(bytes));
+        }
+        if i == Made::ViewHeap as usize {
+            said += &format!(
+                ", host view heaps alive now {}, {}",
+                b.views_alive[0],
+                crate::descriptor::host::mb_or_kb(b.views_alive[1])
+            );
+        }
+        list.push(said);
+    }
+    let [kept, compiled, loaded] =
+        std::array::from_fn::<u64, 3, _>(|i| b.pipelines[i].saturating_sub(a.pipelines[i]));
+    if kept + compiled + loaded != 0 {
+        list.push(format!(
+            "{kept} host pipelines kept ({compiled} compiled by the driver, {loaded} loaded from the pipeline library)"
+        ));
+    }
+    let held = (b.held >> 20) as i64 - (a.held >> 20) as i64;
+    if held.abs() >= SAID_FROM_MB {
+        list.push(format!("let go and waiting for lists to run {held:+} MB"));
+    }
+    let made = if list.is_empty() {
+        "nothing of the layer's (no host heap, frame generation or upscaler context, swap chain or pipeline): the \
+         driver's or the runtime's own"
+            .to_owned()
+    } else {
+        list.join("; ")
+    };
+    format!(
+        "card memory: on the card in no pool of the layer's rose {} MB in {:.0} s, to {} MB (the card's own in use {} \
+         MB of a budget of {} MB); made in that time: {made}",
+        (to.no_pool - from.no_pool) >> 20,
+        to.at - from.at,
+        to.no_pool >> 20,
+        card[0] >> 20,
+        card[1] >> 20,
+    )
+}
+
+/// The steps' look of this second ([`Steps`]): `None` before the host is
+/// made or where the system reports no figures, else the line of a rise.
+fn step_look(secs: f64) -> Option<String> {
+    static STEPS: Mutex<Option<Steps>> = Mutex::new(None);
+    let [own, _] = crate::host::host_if_initialized()?.video_memory_groups()?;
+    let card = crate::hostmem::now().total(crate::hostmem::Place::Card);
+    let no_pool = own[1] as i64 - card as i64;
+    let ledger = ledger();
+    STEPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert_with(Steps::default)
+        .look(secs, no_pool, [own[1], own[0]], ledger)
+}
+
 fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
     value
         .and_then(|v| v.to_str())
@@ -437,9 +641,20 @@ fn figures() -> Vec<Figure> {
     // steps of 100-250 MB as they grew, on 8 GB cards, #1210), and what
     // waits for every list live when it was let go
     // (`crate::host::retire_as`, the hold of heaps).
-    out.push(Figure::count("host pipelines kept", crate::pipeline::pipelines_kept()));
+    // Host view heaps: each a heap of the host's size, whatever the title's,
+    // on the card in no pool (`crate::descriptor::host`).
+    let [views, views_bytes] = crate::descriptor::host::alive_now(false);
+    out.push(Figure::count("host view heaps alive", views));
+    out.push(Figure::bytes("host view heaps' memory", views_bytes));
+    out.push(Figure::count(
+        "host pipelines kept",
+        crate::pipeline::pipelines_kept(),
+    ));
     let [_, held_bytes, ..] = crate::host::held_for_lists();
-    out.push(Figure::bytes("let go and waiting for lists to run", held_bytes));
+    out.push(Figure::bytes(
+        "let go and waiting for lists to run",
+        held_bytes,
+    ));
     out
 }
 
@@ -471,11 +686,111 @@ pub(crate) fn second(secs: f64, fps: f64, gpu_ms: f64, draws: f64) {
             Line::Warn(l) => tracing::warn!("{l}"),
         }
     }
+    if let Some(l) = step_look(secs) {
+        tracing::info!("{l}");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MB: i64 = 1 << 20;
+
+    /// A ledger with `views` host view heaps of 128 MB made (and alive) and
+    /// `kept` pipelines kept.
+    fn led(views: u64, kept: u64) -> Ledger {
+        let mut l = Ledger::default();
+        l.made[Made::ViewHeap as usize] = [views, views * (128 << 20)];
+        l.views_alive = [views, views * (128 << 20)];
+        l.pipelines = [kept, kept, 0];
+        l
+    }
+
+    const CARD: [u64; 2] = [6890 << 20, 7160 << 20];
+
+    #[test]
+    fn a_rise_under_48_mb_is_not_said_and_one_of_48_is() {
+        let mut s = Steps::default();
+        assert_eq!(s.look(1.0, 1400 * MB, CARD, led(1, 10)), None);
+        assert_eq!(s.look(1.0, 1447 * MB, CARD, led(1, 10)), None);
+        let line = s
+            .look(1.0, 1448 * MB, CARD, led(1, 10))
+            .expect("48 MB over the lowest look");
+        assert_eq!(
+            line,
+            "card memory: on the card in no pool of the layer's rose 48 MB in 2 s, to 1448 MB (the card's own in use \
+             6890 MB of a budget of 7160 MB); made in that time: nothing of the layer's (no host heap, frame \
+             generation or upscaler context, swap chain or pipeline): the driver's or the runtime's own"
+        );
+    }
+
+    #[test]
+    fn a_step_names_what_was_made_in_its_window() {
+        let mut s = Steps::default();
+        assert_eq!(s.look(1.0, 1400 * MB, CARD, led(1, 10)), None);
+        let mut l = led(2, 14);
+        l.pipelines[2] = 3;
+        l.made[Made::FrameGeneration as usize] = [1, 119 << 20];
+        l.held = 20 << 20;
+        let line = s.look(1.0, 1528 * MB, CARD, l).expect("a step");
+        assert!(
+            line.starts_with(
+                "card memory: on the card in no pool of the layer's rose 128 MB in 1 s, to 1528 MB"
+            ),
+            "{line}"
+        );
+        assert!(
+            line.ends_with(
+                "made in that time: 1 host view heap (128 MB), host view heaps alive now 2, 256 MB; 1 frame generation \
+                 context (119 MB); 4 host pipelines kept (4 compiled by the driver, 3 loaded from the pipeline \
+                 library); let go and waiting for lists to run +20 MB"
+            ),
+            "{line}"
+        );
+        // Staying at the new level says nothing more; another step is measured from it.
+        for _ in 0..20 {
+            assert_eq!(s.look(1.0, 1530 * MB, CARD, led(2, 14)), None);
+        }
+        let line = s
+            .look(1.0, 1650 * MB, CARD, led(4, 14))
+            .expect("a second step");
+        assert!(
+            line.contains("rose 120 MB in 10 s")
+                && line.contains("2 host view heaps (256 MB), host view heaps alive now 4, 512 MB"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_rise_is_measured_from_the_lowest_look_of_the_last_10_s() {
+        // Spread over a few looks: said once it reaches 48 MB.
+        let mut s = Steps::default();
+        let mut said = Vec::new();
+        for (i, mb) in [1400, 1420, 1435, 1452, 1460].into_iter().enumerate() {
+            if let Some(l) = s.look(1.0, mb * MB, CARD, led(0, 0)) {
+                said.push((i, l));
+            }
+        }
+        assert_eq!(said.len(), 1);
+        assert_eq!(said[0].0, 3);
+        assert!(said[0].1.contains("rose 52 MB in 3 s"), "{}", said[0].1);
+        // A slow drift of 4 MB a second never makes 48 MB within 10 s.
+        let mut s = Steps::default();
+        for i in 0..120 {
+            assert_eq!(
+                s.look(1.0, (1400 + 4 * i) * MB, CARD, led(0, 0)),
+                None,
+                "second {i}"
+            );
+        }
+        // A rise is measured from the lowest look, a dip included.
+        let mut s = Steps::default();
+        assert_eq!(s.look(1.0, 1500 * MB, CARD, led(0, 0)), None);
+        assert_eq!(s.look(1.0, 1470 * MB, CARD, led(0, 0)), None);
+        assert_eq!(s.look(1.0, 1500 * MB, CARD, led(0, 0)), None);
+        assert!(s.look(1.0, 1518 * MB, CARD, led(0, 0)).is_some());
+    }
 
     fn s(fps: f64, gpu_ms: f64, draws: f64) -> Sample {
         Sample {

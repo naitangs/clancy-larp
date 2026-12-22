@@ -31,6 +31,7 @@ macro_rules! eprintln {
 mod advisor;
 mod agility;
 mod census;
+mod constant_heap;
 mod copyback;
 #[cfg(windows)]
 mod fetch;
@@ -47,6 +48,7 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod phase_order;
+mod photodump;
 mod pieces;
 mod run;
 mod shader;
@@ -624,7 +626,9 @@ fn main() -> Result<()> {
             clancy_hle::settings::shader_heap_is(read.map(|(mb, _)| mb));
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
-            let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
+            let card_on_command_line = card_budget.is_some();
+            let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget, execute);
+            clancy_hle::cardmem::named_in_menu(!card_on_command_line && card_budget.is_some());
             if let Some(host) = host {
                 advisor::check(read.and_then(|(mb, same_profile)| same_profile.then_some(mb)));
                 mods::load_all(host);

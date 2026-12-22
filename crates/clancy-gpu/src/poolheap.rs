@@ -842,7 +842,7 @@ fn lay_out(
     let mut partial = Vec::new();
     for (&(i, j), &n) in &common {
         let part = f64::from(n) / f64::from(own_pages[i].min(own_pages[j]).max(1));
-        if part >= need(i, j) {
+        if may_overlap(part, need(i, j), min) {
             shares[i][j] = true;
             shares[j][i] = true;
         }
@@ -912,10 +912,45 @@ fn lay_out(
         }
         (offsets, placed)
     };
-    let (offsets, placed) = pack(&shares);
+    // The heaps' tops of a packing: what its heaps come to.
+    let tops = |placed: &[Vec<(u64, u64, usize)>]| -> u64 { placed.iter().map(|t| t.iter().map(|p| p.1).max().unwrap_or(0)).sum() };
+    let (offsets, placed) = if min < 1.0 && pack_best() {
+        // `CLANCY_ALIAS_PACK_BEST`: packed again with fewer pairs allowed to overlap (a higher
+        // part of the smaller one's pages asked of each), the smallest kept ([`pick_pack`]).
+        let tried: Vec<(f64, (Vec<u64>, Vec<Vec<(u64, u64, usize)>>))> = pack_thresholds(min, true)
+            .into_iter()
+            .map(|t| {
+                if t == min {
+                    return (t, pack(&shares));
+                }
+                let mut s = vec![vec![false; ones.len()]; ones.len()];
+                for (&(i, j), &n) in &common {
+                    let part = f64::from(n) / f64::from(own_pages[i].min(own_pages[j]).max(1));
+                    if may_overlap(part, need(i, j), t) {
+                        s[i][j] = true;
+                        s[j][i] = true;
+                    }
+                }
+                (t, pack(&s))
+            })
+            .collect();
+        let sizes: Vec<(f64, u64)> = tried.iter().map(|(t, (_, placed))| (*t, tops(placed))).collect();
+        let k = pick_pack(&sizes);
+        tracing::info!(
+            "alias pool: packed asking {} of the smaller one's pages for an overlap, {} MB, against {} MB asking {} \
+             (CLANCY_ALIAS_PACK_BEST; tried {})",
+            sizes[k].0,
+            sizes[k].1 >> 20,
+            sizes[0].1 >> 20,
+            sizes[0].0,
+            sizes.iter().map(|(t, b)| format!("{t}: {} MB", b >> 20)).collect::<Vec<_>>().join(", "),
+        );
+        tried.into_iter().nth(k).map(|(_, packed)| packed).unwrap_or_else(|| pack(&shares))
+    } else {
+        pack(&shares)
+    };
     if tracing::enabled!(tracing::Level::DEBUG) {
         // What other limits would hold (the heaps' tops), for picking one.
-        let tops = |placed: &[Vec<(u64, u64, usize)>]| -> u64 { placed.iter().map(|t| t.iter().map(|p| p.1).max().unwrap_or(0)).sum() };
         let mut said = Vec::new();
         for limit in [0.0, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0] {
             let mut s = vec![vec![false; ones.len()]; ones.len()];
@@ -1108,7 +1143,8 @@ fn lay_out(
 /// See [`lay_out`].
 ///
 /// By default 1 (all of them) on a card with 10 GiB of its own or more, 0 (any page
-/// shared, as before 1.5.2) under that ([`share_min_for_card`]). With any page shared, the colour
+/// shared, as before 1.5.2) under that, a budget named under the card's own (`--card-budget` or
+/// the settings menu's) counting as the card's ([`share_min_default`]). With any page shared, the colour
 /// copy of the scene the water reads in the next frame (2560x1440
 /// R11G11B10, six mips) overlapped, as one range of the heap, the whole of
 /// members the title has it share 13 to 99% of its pages with, and the
@@ -1156,21 +1192,160 @@ fn the_water_copy_has_its_own_memory_by_default_and_the_variables_win() {
     assert_eq!(formats_named(Some("none"), &[26]), Vec::<i32>::new());
 }
 
-fn share_min() -> f64 {
-    static MIN: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-    *MIN.get_or_init(|| {
-        std::env::var("CLANCY_ALIAS_SHARE_MIN")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| v.is_finite())
-            .map_or_else(
-                || share_min_for_card(crate::host::host().map_or(0, |h| h.adapter_memory())),
-                |v| v.clamp(0.0, 1.0),
-            )
+/// `CLANCY_ALIAS_PACK_BEST` (off; `1` turns it on): where members overlap wherever the title has
+/// them share any of their pages ([`share_min`] under 1: cards under 10 GiB, or a budget named
+/// under that), the layout is also
+/// packed asking more of each pair ([`PACK_TRIES`]), and the packing whose heaps come to the
+/// least is kept. Each of those lets a subset of the pairs [`share_min`] lets overlap do so
+/// ([`may_overlap`]), so none overlaps where the title does not have it share pages. The heaps
+/// are packed largest member first at the lowest offset that fits, which is not the least they
+/// could come to: in the debug lines of four layouts (8 GB and 16 GB cards, 1080p and 1440p),
+/// asking a quarter of the pages packed 3.5 to 4.8% under asking any (498 MB against 516,
+/// 1102 against 1129 at a tenth, 1107 against 1158, 1977 against 2076). Not yet measured in a
+/// run: off until it has been on an 8 GB card's limits.
+fn pack_best() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = pack_best_asked(std::env::var("CLANCY_ALIAS_PACK_BEST").ok().as_deref());
+        if on {
+            tracing::info!("alias pool: each layout packed at several parts of the pages shared, the smallest kept (CLANCY_ALIAS_PACK_BEST)");
+        }
+        on
     })
 }
 
-/// [`share_min`]'s default for a card of `physical` bytes of its own: 1 at 10 GiB or more,
+fn pack_best_asked(var: Option<&str>) -> bool {
+    var.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// The parts of the smaller one's pages [`pack_best`] also asks for an overlap.
+const PACK_TRIES: [f64; 4] = [0.05, 0.1, 0.25, 0.5];
+
+/// The parts a layout is packed at: `min` ([`share_min`]) first, and with `best` each of
+/// [`PACK_TRIES`] above it.
+fn pack_thresholds(min: f64, best: bool) -> Vec<f64> {
+    let mut parts = vec![min];
+    if best {
+        parts.extend(PACK_TRIES.iter().copied().filter(|&t| t > min));
+    }
+    parts
+}
+
+/// Of packings by (part asked, bytes), the one kept: the fewest bytes, and at equal bytes the
+/// higher part (fewer pairs overlapping). The first where there are none.
+fn pick_pack(sizes: &[(f64, u64)]) -> usize {
+    (0..sizes.len())
+        .min_by(|&a, &b| sizes[a].1.cmp(&sizes[b].1).then(sizes[b].0.total_cmp(&sizes[a].0)))
+        .unwrap_or(0)
+}
+
+/// Whether two members, the smaller one with `part` of its pages shared with the other, may
+/// overlap on the host: `need` is what their formats ask (`CLANCY_ALIAS_OWN`, `CLANCY_ALIAS_WHOLE`
+/// or [`share_min`]), `floor` the part the packing asks ([`pack_thresholds`]). A higher floor
+/// lets only pairs a lower one lets.
+fn may_overlap(part: f64, need: f64, floor: f64) -> bool {
+    part >= need.max(floor)
+}
+
+#[test]
+fn packing_again_lets_overlap_only_pairs_the_title_shares_and_keeps_the_smallest() {
+    assert!(!pack_best_asked(None));
+    for off in ["", "0", "off", "no", "2"] {
+        assert!(!pack_best_asked(Some(off)), "{off:?}");
+    }
+    for on in ["1", " on ", "TRUE", "yes"] {
+        assert!(pack_best_asked(Some(on)), "{on:?}");
+    }
+    // Any page shared (cards under 10 GiB): packed again at each part above it; all pages: once.
+    assert_eq!(pack_thresholds(0.0, false), vec![0.0]);
+    assert_eq!(pack_thresholds(0.0, true), vec![0.0, 0.05, 0.1, 0.25, 0.5]);
+    assert_eq!(pack_thresholds(0.25, true), vec![0.25, 0.5]);
+    assert_eq!(pack_thresholds(1.0, true), vec![1.0]);
+    // A pair a higher part lets overlap, a lower one lets too: never more pairs than share_min's.
+    let parts = [0.0, 0.01, 0.05, 0.1, 0.13, 0.25, 0.5, 0.99, 1.0];
+    for &min in &[0.0, 0.1, 1.0] {
+        for &floor in &pack_thresholds(min, true) {
+            for &need in &[min, 1.0, 2.0] {
+                for &part in &parts {
+                    if may_overlap(part, need, floor) {
+                        assert!(may_overlap(part, need, min), "part {part} need {need} floor {floor} min {min}");
+                    }
+                }
+            }
+        }
+    }
+    // The member of its own memory (need 2) overlaps none at any part.
+    assert!(!may_overlap(1.0, 2.0, 0.0));
+    // The smallest kept; at equal size the higher part; the first with nothing to pick.
+    const MB: u64 = 1 << 20;
+    assert_eq!(pick_pack(&[(0.0, 1158 * MB), (0.05, 1135 * MB), (0.1, 1123 * MB), (0.25, 1107 * MB), (0.5, 1159 * MB)]), 3);
+    assert_eq!(pick_pack(&[(0.0, 516 * MB), (0.05, 498 * MB), (0.1, 498 * MB)]), 2);
+    assert_eq!(pick_pack(&[(0.0, 500 * MB), (0.05, 600 * MB)]), 0);
+    assert_eq!(pick_pack(&[]), 0);
+}
+
+fn share_min() -> f64 {
+    static MIN: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        let asked = std::env::var("CLANCY_ALIAS_SHARE_MIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0));
+        if let Some(min) = asked {
+            tracing::info!(min, "alias pool: targets overlap where the title has them share this part of the smaller one's pages, by CLANCY_ALIAS_SHARE_MIN");
+            return min;
+        }
+        let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
+        let (min, memory, from) = share_min_default(physical, crate::cardmem::asked(), crate::cardmem::asked_in_menu());
+        tracing::info!(
+            min,
+            memory_mb = memory >> 20,
+            card_mb = physical >> 20,
+            "alias pool: targets overlap where the title has them share this part of the smaller one's pages (1 at \
+             10 GiB or more, 0 under; CLANCY_ALIAS_SHARE_MIN sets it), by the card's memory from {}",
+            from.said()
+        );
+        min
+    })
+}
+
+/// Where the card's memory [`share_min`]'s default goes by came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MemoryFrom {
+    /// The card's own.
+    Card,
+    /// `--card-budget` on the command line.
+    CommandLine,
+    /// The settings menu's card budget (F10).
+    Menu,
+}
+
+impl MemoryFrom {
+    fn said(self) -> &'static str {
+        match self {
+            Self::Card => "the card's own",
+            Self::CommandLine => "--card-budget",
+            Self::Menu => "the settings menu's card budget (F10)",
+        }
+    }
+}
+
+/// [`share_min`]'s default: by the card's own memory `physical`, or by the budget the launch
+/// named (`named`, 0 for none; `in_menu` where the settings menu chose it) where that is lower,
+/// as every other rule for small cards goes (`crate::cardmem::small_card`). A 12 or 16 GB card
+/// run at a budget under 10 GiB packs as such a card does; with no budget named, or one at or
+/// over the card's, the card's own decides.
+fn share_min_default(physical: u64, named: u64, in_menu: bool) -> (f64, u64, MemoryFrom) {
+    let (memory, from) = if named != 0 && (physical == 0 || named < physical) {
+        (named, if in_menu { MemoryFrom::Menu } else { MemoryFrom::CommandLine })
+    } else {
+        (physical, MemoryFrom::Card)
+    };
+    (share_min_for_card(memory), memory, from)
+}
+
+/// [`share_min`]'s default for a card of `physical` bytes (its own, or a budget named under it): 1 at 10 GiB or more,
 /// 0 under (and with no figure). All pages shared costs about 0.9 GB of card memory (1129 to
 /// 2045 MB at 1440p), and on 8 GB cards the device-removed reports (#3, #36, #39, RX 6600)
 /// had the card's memory past its budget: there the dots at waterlines are kept as in 1.5.1
@@ -1243,7 +1418,7 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod share_min_tests {
-    use super::share_min_for_card;
+    use super::{MemoryFrom, share_min_default, share_min_for_card};
 
     #[test]
     fn all_pages_on_cards_of_ten_gib_or_more_any_page_under() {
@@ -1251,6 +1426,26 @@ mod share_min_tests {
         assert_eq!(share_min_for_card(10 << 30), 1.0);
         assert_eq!(share_min_for_card((8 << 30) - (46 << 20)), 0.0);
         assert_eq!(share_min_for_card(0), 0.0);
+    }
+
+    #[test]
+    fn a_budget_named_under_the_card_decides_as_a_card_of_that_memory() {
+        const MB: u64 = 1 << 20;
+        let (card16, card12, card8) = (16176 * MB, 12 << 30, 8 << 30);
+        // No budget named: the card's own, as before.
+        assert_eq!(share_min_default(card16, 0, false), (1.0, card16, MemoryFrom::Card));
+        assert_eq!(share_min_default(card8, 0, false), (0.0, card8, MemoryFrom::Card));
+        // A 16 or 12 GB card at a budget under 10,240 MB: a small card's, and where it came from.
+        assert_eq!(share_min_default(card16, 7178 * MB, false), (0.0, 7178 * MB, MemoryFrom::CommandLine));
+        assert_eq!(share_min_default(card12, 8192 * MB, true), (0.0, 8192 * MB, MemoryFrom::Menu));
+        assert_eq!(share_min_default(card16, 10239 * MB, true), (0.0, 10239 * MB, MemoryFrom::Menu));
+        // At 10,240 MB or more: all pages, as the card's own would.
+        assert_eq!(share_min_default(card16, 10240 * MB, false), (1.0, 10240 * MB, MemoryFrom::CommandLine));
+        assert_eq!(share_min_default(card16, 12288 * MB, true), (1.0, 12288 * MB, MemoryFrom::Menu));
+        // A budget over the card's own changes nothing.
+        assert_eq!(share_min_default(card8, 12288 * MB, true), (0.0, card8, MemoryFrom::Card));
+        // The card's memory not known: the budget named.
+        assert_eq!(share_min_default(0, 8192 * MB, false), (0.0, 8192 * MB, MemoryFrom::CommandLine));
     }
 }
 

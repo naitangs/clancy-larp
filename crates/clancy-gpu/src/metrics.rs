@@ -21,10 +21,34 @@
 //!   with its free MB;
 //! - `page_faults`: the process's page faults since the last line (soft
 //!   ones included: first touches of fresh memory, write-watch and guard
-//!   faults), the last column.
+//!   faults);
+//! - `aim`: 1 while a pad's left trigger is held past half at the input's
+//!   last poll with the player on foot (the title's aim, the mouse's right
+//!   button included), else 0 ([`note_aim`]): which frames of a run are
+//!   aimed. In a vehicle the trigger is the brake, reverse or throttle, and
+//!   is not counted;
+//! - `pipe_wait_ms`: the time the title's threads stood at pipelines being
+//!   made (waiting for one, or making it themselves), counted whole in the
+//!   line of the frame each wait ended in, summed over threads (two threads
+//!   at the same pipeline count twice);
+//!   `pipes_made`: host pipelines created since the last line, from their
+//!   blobs or compiled, by any thread. The last columns.
 
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
+
+/// A pad's left trigger held past half at the input's last poll ([`note_aim`]).
+static AIM: AtomicBool = AtomicBool::new(false);
+
+/// Called by the input's poll: whether a pad's left trigger (the title's
+/// aim, whatever presses it) is held past half now with the player on foot.
+/// The metrics line's `aim`.
+pub fn note_aim(held: bool) {
+    if AIM.load(Relaxed) != held {
+        AIM.store(held, Relaxed);
+    }
+}
 
 /// Presents between two readings of the card's memory (a system call each).
 const VRAM_EVERY: u64 = 15;
@@ -39,6 +63,9 @@ struct Out {
     lines: u64,
     /// The process's page-fault count at the last line.
     faults: u64,
+    /// Title threads' time at pipelines being made (us) and pipelines
+    /// created, since the start, at the last line.
+    pipes: (u64, u64),
 }
 
 /// The account's columns: a pool's name as in the code, lower case.
@@ -88,7 +115,7 @@ fn out() -> Option<&'static Mutex<Out>> {
         let mut file = std::io::BufWriter::new(std::fs::File::create(&path).ok()?);
         writeln!(
             file,
-            "frame,time_ms,frame_ms,draws,ram_commit_mb,ram_working_set_mb,vram_used_mb,vram_budget_mb,shared_used_mb,ab{},page_faults",
+            "frame,time_ms,frame_ms,draws,ram_commit_mb,ram_working_set_mb,vram_used_mb,vram_budget_mb,shared_used_mb,ab{},page_faults,aim,pipe_wait_ms,pipes_made",
             pool_columns()
         )
         .ok()?;
@@ -102,6 +129,7 @@ fn out() -> Option<&'static Mutex<Out>> {
             pools: vec![0; crate::hostmem::POOLS.len() + 6],
             lines: 0,
             faults: 0,
+            pipes: crate::pipeline::waited_and_made(),
         }))
     })
     .as_ref()
@@ -139,11 +167,16 @@ pub(crate) fn presented(frame: u64) {
     let faults = u64::from(c.PageFaultCount);
     let faulted = faults.saturating_sub(o.faults);
     o.faults = faults;
+    let aim = u8::from(AIM.load(Relaxed));
+    let pipes = crate::pipeline::waited_and_made();
+    let (waited_us, made) = (pipes.0.saturating_sub(o.pipes.0), pipes.1.saturating_sub(o.pipes.1));
+    o.pipes = pipes;
     let _ = writeln!(
         o.file,
-        "{frame},{now:.3},{dt:.3},{draws},{},{},{used},{budget},{shared},{ab}{pools},{faulted}",
+        "{frame},{now:.3},{dt:.3},{draws},{},{},{used},{budget},{shared},{ab}{pools},{faulted},{aim},{:.1},{made}",
         mb(c.PagefileUsage as u64),
         mb(c.WorkingSetSize as u64),
+        waited_us as f64 / 1e3,
     );
     // Whole lines on disk now and then: a run is often ended by force.
     if o.lines.is_multiple_of(60) {

@@ -186,6 +186,8 @@ pub(crate) struct HostHeap {
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
     changed: Mutex<std::collections::HashSet<u32>>,
+    /// This heap's part of the count of host heaps alive ([`alive_now`]).
+    _alive: Alive,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
@@ -502,20 +504,96 @@ pub(crate) static DEVICE_WRITES: [std::sync::atomic::AtomicU64; 2] =
 /// computed sampler index to.
 const SAMPLERS: u32 = 2048;
 
+/// Host shader-visible heaps alive now, view heaps then sampler heaps: how
+/// many and their bytes. A view heap's memory is on the card in no pool of
+/// the layer's account; the session watch says these (`crate::sessionwatch`).
+static ALIVE: [[std::sync::atomic::AtomicU64; 2]; 2] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; 2];
+
+/// One host heap's part of [`ALIVE`], taken back when the heap goes (after
+/// the lists that may bind it have run: `crate::host::retire`).
+struct Alive {
+    sampler: bool,
+    bytes: u64,
+}
+
+impl Alive {
+    fn new(sampler: bool, bytes: u64) -> Self {
+        let [n, b] = &ALIVE[usize::from(sampler)];
+        n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        b.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        Self { sampler, bytes }
+    }
+}
+
+impl Drop for Alive {
+    fn drop(&mut self) {
+        let [n, b] = &ALIVE[usize::from(self.sampler)];
+        n.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        b.fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Host view heaps (`sampler`: sampler heaps) alive now and their bytes.
+pub(crate) fn alive_now(sampler: bool) -> [u64; 2] {
+    ALIVE[usize::from(sampler)].each_ref().map(|a| a.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Bytes said in MB, or in KB under a MB.
+pub(crate) fn mb_or_kb(bytes: u64) -> String {
+    if bytes >= 1 << 20 {
+        format!("{} MB", bytes >> 20)
+    } else {
+        format!("{} KB", bytes.div_ceil(1 << 10))
+    }
+}
+
+/// The line a host heap's making says: a view heap (`sampler`: a sampler
+/// heap) of `slots` slots of `step` bytes for a title heap of `title_slots`,
+/// the card's own memory in use right before and right after it was made
+/// (`None`: the system said none), and the heaps of its kind alive now with
+/// their bytes ([`alive_now`]).
+fn made_line(sampler: bool, title_slots: u32, slots: u32, step: u32, used: [Option<u64>; 2], alive: [u64; 2]) -> String {
+    let kind = if sampler { "sampler" } else { "view" };
+    let bytes = u64::from(slots) * u64::from(step);
+    let around = match used {
+        [Some(before), Some(after)] => format!(
+            "the card's own in use {} MB right before, {} MB right after ({:+} MB)",
+            before >> 20,
+            after >> 20,
+            (after >> 20) as i64 - (before >> 20) as i64
+        ),
+        _ => "the card's own in use not reported".to_owned(),
+    };
+    format!(
+        "host {kind} heap made: {slots} slots of {step} B, {} on the card in no pool of the layer's (the title's heap \
+         has {title_slots}); {around}; host {kind} heaps alive {}, {}",
+        mb_or_kb(bytes),
+        alive[0],
+        mb_or_kb(alive[1]),
+    )
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
+        let title_slots = count;
         let kind = if sampler {
             D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
         } else {
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
         };
+        // The card's own memory in use by the system's count right before and
+        // right after the heap is made, for the line that says it.
+        let used_around = std::cell::Cell::new([None::<u64>; 2]);
+        let used_now = || host.video_memory_groups().map(|[own, _]| own[1]);
         let make = |count: u32| -> windows::core::Result<ID3D12DescriptorHeap> {
             // (A view heap's memory is in no pool of the account: the
             // system's figures around its making say what it takes.)
             if !sampler {
                 host.log_video_memory(&format!("right before a view heap of {count} is made"));
             }
+            let before = used_now();
             // SAFETY: plain heap creation.
             let heap = unsafe {
                 host.device
@@ -526,9 +604,13 @@ impl HostHeap {
                         NodeMask: 0,
                     })
             };
+            used_around.set([before, used_now()]);
             if !sampler {
                 host.log_video_memory("right after that view heap is made");
             }
+            // (A descriptor heap takes no residency priority: the switch that asked for one is
+            // refused with a warning here.)
+            crate::residency::refuse_view_heaps();
             heap
         };
         // A view heap: a null slot, the single slots and the staged views
@@ -621,7 +703,13 @@ impl HostHeap {
                 host.device.GetDescriptorHandleIncrementSize(kind),
             )
         };
-        tracing::debug!(count, sampler, "host descriptor heap: made");
+        let bytes = u64::from(size) * u64::from(step);
+        let alive = Alive::new(sampler, bytes);
+        tracing::info!("{}", made_line(sampler, title_slots, size, step, used_around.get(), alive_now(sampler)));
+        crate::sessionwatch::made(
+            if sampler { crate::sessionwatch::Made::SamplerHeap } else { crate::sessionwatch::Made::ViewHeap },
+            bytes,
+        );
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
         GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
@@ -715,6 +803,7 @@ impl HostHeap {
                 .collect(),
             held: HeldSlots::new(if sampler { 0 } else { count }),
             changed: Mutex::default(),
+            _alive: alive,
             #[cfg(feature = "diagnostics")]
             null_why: (0..if sampler { 0 } else { slots_end })
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
@@ -1315,6 +1404,21 @@ impl HostHeap {
     /// view, in units of 16 bytes, if they lie in it on 16 bytes: what a
     /// list's dword names with `clancy_shader::emit::CONSTANTS_IN_HEAP`
     /// or `BYTES_IN_HEAP`.
+    pub(crate) fn heap_view(&self, address: u64, size: u32) -> Option<u32> {
+        let at = self.heap_offset(address, size)?;
+        at.is_multiple_of(16).then(|| (at / 16) as u32)
+    }
+
+    /// [`Self::heap_view`] of a raw view's bytes on any 4 bytes: the bits of
+    /// a list's dword under `clancy_shader::emit::BYTES_IN_HEAP`, its units
+    /// of 16 bytes and its place (`BYTES_PLACE`), as the translation reads
+    /// them on AMD hosts.
+    pub(crate) fn heap_bytes(&self, address: u64, size: u32) -> Option<u32> {
+        placed_units(self.heap_offset(address, size)?)
+    }
+
+    /// The byte at which the `size` bytes at title address `address` begin
+    /// in the heap view, if they lie in it.
     ///
     /// The heap view is a raw view of the title's graphics heap fed in the
     /// card's memory (`crate::heapfeed`: its card buffer, from the heap's
@@ -1325,13 +1429,11 @@ impl HostHeap {
     /// names stands for the run. Memory outside it has no offset (none),
     /// nor has any memory before the card buffer is made, when the heap is
     /// not fed, or when the slot is not the one shaders know.
-    pub(crate) fn heap_view(&self, address: u64, size: u32) -> Option<u32> {
+    fn heap_offset(&self, address: u64, size: u32) -> Option<u64> {
         use std::sync::atomic::Ordering::{Acquire, Release};
         let (range, tried) = &self.heap_view;
-        let within = |start: u64, end: u64| {
-            (address >= start && address + u64::from(size) <= end && (address - start).is_multiple_of(16))
-                .then(|| ((address - start) / 16) as u32)
-        };
+        let within =
+            |start: u64, end: u64| (address >= start && address + u64::from(size) <= end).then(|| address - start);
         // (The end is stored last: with it, the start is there.)
         let end = range[1].load(Acquire);
         let start = range[0].load(Acquire);
@@ -4858,9 +4960,73 @@ fn give_back<T>(
     old
 }
 
+/// The bits under `clancy_shader::emit::BYTES_IN_HEAP` of a list's dword for
+/// bytes `at` bytes into the heap view, if `at` is on 4 bytes: its units of
+/// 16 bytes, and in `BYTES_PLACE` its steps of 4 bytes into the first.
+fn placed_units(at: u64) -> Option<u32> {
+    let place = clancy_shader::emit::BYTES_PLACE;
+    at.is_multiple_of(4).then(|| (at / 16) as u32 | ((at % 16 / 4) as u32) << place.trailing_zeros())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heap_words_name_bytes_on_4_bytes_as_shaders_read_them() {
+        // How translated programs read a heap word's bytes on AMD hosts (`heap_bytes` in
+        // clancy-shader's `emit::lower`): `word << 4 | (word >> 26 & 0xC)`.
+        let read = |word: u32| word << 4 | (word >> 26 & 0xC);
+        for at in [0u64, 4, 8, 12, 16, 20, 28, 0x1230, 0x123c, 0x7ffe_fffc] {
+            let units = placed_units(at).unwrap_or_else(|| panic!("{at:#x} is on 4 bytes"));
+            let word = clancy_shader::emit::BYTES_IN_HEAP | units;
+            assert_eq!(u64::from(read(word)), at, "word {word:#010x} for byte {at:#x}");
+            assert_eq!(units & 0x0fff_ffff, (at / 16) as u32, "units of byte {at:#x}");
+            // A word on 16 bytes is the one every host reads (no place).
+            if at % 16 == 0 {
+                assert_eq!(units & clancy_shader::emit::BYTES_PLACE, 0);
+            }
+        }
+        assert_eq!(placed_units(0x18), Some(2 << 28 | 1));
+        for at in [1u64, 2, 6, 0x1232] {
+            assert_eq!(placed_units(at), None, "byte {at:#x} is off 4");
+        }
+    }
+
+    /// A host heap's making is said with its size, the card's use around it and the heaps alive.
+    #[test]
+    fn a_host_heaps_making_is_said_with_its_size_and_the_cards_use() {
+        const MB: u64 = 1 << 20;
+        assert_eq!(
+            made_line(false, 1_245_184, 2_097_153, 64, [Some(6012 * MB), Some(6140 * MB + 5)], [2, 256 * MB + 128]),
+            "host view heap made: 2097153 slots of 64 B, 128 MB on the card in no pool of the layer's (the title's \
+             heap has 1245184); the card's own in use 6012 MB right before, 6140 MB right after (+128 MB); host \
+             view heaps alive 2, 256 MB"
+        );
+        assert_eq!(
+            made_line(true, 128, 2048, 32, [Some(6140 * MB), Some(6140 * MB)], [1, 64 << 10]),
+            "host sampler heap made: 2048 slots of 32 B, 64 KB on the card in no pool of the layer's (the title's \
+             heap has 128); the card's own in use 6140 MB right before, 6140 MB right after (+0 MB); host sampler \
+             heaps alive 1, 64 KB"
+        );
+        assert!(made_line(false, 1, 2, 32, [Some(MB), None], [1, 64]).contains("the card's own in use not reported; "));
+        // A use that fell while the heap was made is said as it was.
+        assert!(made_line(false, 1, 2, 32, [Some(900 * MB), Some(800 * MB)], [1, 64]).contains("(-100 MB)"));
+    }
+
+    /// The count of host heaps alive follows their making and their going.
+    #[test]
+    fn host_heaps_alive_are_counted_until_they_go() {
+        // Sampler heaps: no HostHeap is made in the tests without a card, so the count is this test's.
+        let at_start = alive_now(true);
+        let a = Alive::new(true, 64 << 10);
+        let b = Alive::new(true, 64 << 10);
+        assert_eq!(alive_now(true), [at_start[0] + 2, at_start[1] + (128 << 10)]);
+        drop(a);
+        assert_eq!(alive_now(true), [at_start[0] + 1, at_start[1] + (64 << 10)]);
+        drop(b);
+        assert_eq!(alive_now(true), at_start);
+    }
 
     /// The depth planes' ring takes the last single slots and leaves the heap's layout as it is.
     #[test]

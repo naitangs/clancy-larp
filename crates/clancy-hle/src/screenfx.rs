@@ -1,6 +1,6 @@
 //! The title's screen effects that can be turned off, build 1.0.2.1 only:
-//! the settings' `vignette`, `film_grain`, `lens_flares` and
-//! `depth_of_field` rows.
+//! the settings' `vignette`, `film_grain`, `lens_flares`, `depth_of_field`
+//! and `heat_haze` rows.
 //!
 //! Once a frame the title builds its post-processing settings from the
 //! frame's time-of-day values (one `f32` a variable) and the vignettes asked
@@ -24,13 +24,22 @@
 //!   time of day's by the variable before the three others of the lens
 //!   (0x298: 0 the camera's, 1 the time of day's), aiming and in scenes
 //!   too: 1 here, so the camera's is not used. The focus and the focal
-//!   length are left as they are.
+//!   length are left as they are;
+//! - the heat haze: the builder hands its four layers to the heat haze
+//!   settings (0x140668840), each layer's strength the two values of a pair
+//!   (0x4a2 and 0x4a3 the first layer's, then 0x4a4, 0x4a6, 0x4a8) times a
+//!   fade of the title's own. All eight 0, no layer is drawn: the title's
+//!   test (0x140aa1290) finds none, so the heat haze pass is not run and the
+//!   picture is not moved by it, which is what the title's own switch
+//!   (0x147659fe0, set by 0x145eb7280) does by making the same four pairs 0.
+//!   What the layers share and what the underwater view takes from its own
+//!   values are left as they are.
 //!
 //! How a variable's index is known: the title's table of them (0x1465d9a20,
 //! 24 bytes a variable: its index, its name's hash, its default) has the
 //! name's hash at that index, and the builder reads the value at that index
-//! itself (`VALUES + 4 * index`). The grain and the flares were not yet
-//! watched in game with their rows off, which their rows say.
+//! itself (`VALUES + 4 * index`). The grain, the flares and the heat haze
+//! were not yet watched in game with their rows off, which their rows say.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -73,6 +82,8 @@ const CLOSED: f32 = 1000.0;
 /// How much of the f-number is the time of day's rather than the camera's,
 /// and `postfx_dof_fnumber`.
 const DEPTH_OF_FIELD: &[Neutral] = &[(0x298, 1, 1.0), (0x29b, 1, CLOSED)];
+/// The four heat haze layers' strengths, two values each.
+const HEAT_HAZE: &[Neutral] = &[(0x4a2, 8, 0.0)];
 
 /// A screen effect of the title's with a row of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,10 +92,11 @@ pub enum Effect {
     FilmGrain,
     LensFlares,
     DepthOfField,
+    HeatHaze,
 }
 
 impl Effect {
-    pub const ALL: [Effect; 4] = [Effect::Vignette, Effect::FilmGrain, Effect::LensFlares, Effect::DepthOfField];
+    pub const ALL: [Effect; 5] = [Effect::Vignette, Effect::FilmGrain, Effect::LensFlares, Effect::DepthOfField, Effect::HeatHaze];
 
     /// The variables that leave it out, and their values.
     const fn neutral(self) -> &'static [Neutral] {
@@ -93,6 +105,7 @@ impl Effect {
             Effect::FilmGrain => FILM_GRAIN,
             Effect::LensFlares => LENS_FLARES,
             Effect::DepthOfField => DEPTH_OF_FIELD,
+            Effect::HeatHaze => HEAT_HAZE,
         }
     }
 }
@@ -247,13 +260,13 @@ unsafe extern "C" fn built(_rax: u64, back_to: *mut u64) {
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
-        tracing::warn!("screen effects: not for this build, the vignette, film grain, lens flares and depth of field options do nothing");
+        tracing::warn!("screen effects: not for this build, the vignette, film grain, lens flares, depth of field and heat haze options do nothing");
         return;
     }
     let stub = match callhook::after_stub(built) {
         Ok(stub) => stub,
         Err(e) => {
-            tracing::warn!(error = %e, "screen effects: no return stub, the vignette, film grain, lens flares and depth of field options do nothing");
+            tracing::warn!(error = %e, "screen effects: no return stub, the vignette, film grain, lens flares, depth of field and heat haze options do nothing");
             return;
         }
     };
@@ -261,8 +274,8 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     RETURN_STUB.store(stub, Ordering::Release);
     // SAFETY: the caller's promise; the bytes are checked to be that call first.
     match unsafe { callhook::redirect_call(base + BUILD_CALL_SITE, base + BUILDER, building) } {
-        Ok(()) => tracing::info!("screen effects: hook installed (F10: vignette, film grain, lens flares, depth of field)"),
-        Err(e) => tracing::warn!(error = %e, "screen effects: not hooked, the vignette, film grain, lens flares and depth of field options do nothing"),
+        Ok(()) => tracing::info!("screen effects: hook installed (F10: vignette, film grain, lens flares, depth of field, heat haze)"),
+        Err(e) => tracing::warn!(error = %e, "screen effects: not hooked, the vignette, film grain, lens flares, depth of field and heat haze options do nothing"),
     }
 }
 
@@ -328,11 +341,33 @@ mod tests {
     }
 
     #[test]
+    fn the_heat_haze_is_the_four_layers_strengths_made_zero() {
+        // 0x4a2..=0x4a9: each layer's pair, as the heat haze settings read
+        // them; what the layers share (0x4aa..=0x4af) is left.
+        assert_eq!(Effect::HeatHaze.neutral(), &[(0x4a2, 8, 0.0)]);
+        let before = values();
+        let mut now = before.clone();
+        let mut saved = Vec::new();
+        // SAFETY: an array holding every index named.
+        unsafe { neutralise(now.as_mut_ptr(), Effect::HeatHaze.neutral(), &mut saved) };
+        let changed: Vec<usize> = (0..now.len()).filter(|&i| now[i] != before[i]).collect();
+        assert_eq!(changed, (0x4a2..=0x4a9).collect::<Vec<_>>());
+        assert!(changed.iter().all(|&i| now[i] == 0.0));
+        // A layer is drawn only with a strength over 0: none is left.
+        for pair in now[0x4a2..=0x4a9].chunks(2) {
+            assert!(!pair.iter().any(|&v| v > 0.0));
+        }
+        // SAFETY: as above.
+        unsafe { put_back(now.as_mut_ptr(), &mut saved) };
+        assert_eq!(now, before);
+    }
+
+    #[test]
     fn several_effects_off_together_all_come_back() {
         let before = values();
         let mut now = before.clone();
         let mut saved = Vec::new();
-        let off = [true, false, true, true];
+        let off = [true, false, true, true, false];
         assert_eq!(left_out(off).collect::<Vec<_>>(), [Effect::Vignette, Effect::LensFlares, Effect::DepthOfField]);
         for effect in left_out(off) {
             // SAFETY: an array holding every index named.
@@ -343,7 +378,7 @@ mod tests {
         // SAFETY: as above.
         unsafe { put_back(now.as_mut_ptr(), &mut saved) };
         assert_eq!(now, before);
-        assert_eq!(left_out([false; 4]).count(), 0, "nothing is left out by default");
+        assert_eq!(left_out([false; 5]).count(), 0, "nothing is left out by default");
     }
 
     #[test]

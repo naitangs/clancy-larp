@@ -480,14 +480,36 @@ pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 
 /// The pipeline creations running now: thread, what (load, make), the
-/// pipeline, and since when (`crate::host::now_us`).
-static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new());
+/// pipeline, since when (`crate::host::now_us`), and the title pipeline key
+/// it is made for (`Pending::key`; empty for a pipeline of ours).
+static CALLS: Mutex<Vec<(u32, &'static str, String, u64, String)>> = Mutex::new(Vec::new());
 
 thread_local! {
     /// The pipeline this thread is making (its shaders), for [`CALLS`] and compiler-guard logs.
     static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     /// The title pipeline key (`Pending::key`) this thread is making.
     static PIPELINE_KEY: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// This thread is inside a driver creation call ([`call`]).
+    static IN_CALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Where the driver faulted inside this thread's creation call ([`driver_fault_seen`]); 0: it
+    /// did not.
+    static FAULTED_AT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Forgets the title pipeline key [`pipeline_key`] noted when dropped: a creation of ours made
+/// later on the same thread is not taken for the title's pipeline (`Pending::make_unguarded`).
+pub(crate) struct KeyNoted;
+
+impl Drop for KeyNoted {
+    fn drop(&mut self) {
+        let _ = PIPELINE_KEY.try_with(|k| k.borrow_mut().clear());
+    }
+}
+
+/// [`pipeline_key`], until what this returns is dropped.
+pub(crate) fn pipeline_key_while(key: &str) -> KeyNoted {
+    pipeline_key(key);
+    KeyNoted
 }
 
 /// Names the pipeline this thread makes next: its shaders.
@@ -711,6 +733,7 @@ where
 struct Call(u32, u64, #[allow(dead_code)] clancy_tracy::Zone);
 
 fn call(what: &'static str, name: &str) -> Call {
+    observe_driver_faults();
     let (thread, since) = (crate::host::thread_id(), crate::host::now_us());
     let label = LABEL.with(|l| l.borrow().clone());
     let zone = clancy_tracy::Zone::at(match what {
@@ -721,17 +744,242 @@ fn call(what: &'static str, name: &str) -> Call {
     CALLS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((thread, what, format!("{name} {label}"), since));
+        .push((thread, what, format!("{name} {label}"), since, pipeline_key_now()));
+    let _ = FAULTED_AT.try_with(|f| f.set(0));
+    let _ = IN_CALL.try_with(|c| c.set(true));
     Call(thread, since, zone)
 }
 
 impl Drop for Call {
     fn drop(&mut self) {
-        CALLS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|c| (c.0, c.3) != (self.0, self.1));
+        let _ = IN_CALL.try_with(|c| c.set(false));
+        let faulted_at = FAULTED_AT.try_with(|f| f.replace(0)).unwrap_or(0);
+        let mut calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(at) = calls.iter().position(|c| (c.0, c.3) == (self.0, self.1)) else { return };
+        let (thread, _, name, _, key) = calls.remove(at);
+        drop(calls);
+        if faulted_at != 0 {
+            forget_fault_of(thread);
+            let mut ended = ENDED_IN_FAULT.lock().unwrap_or_else(|e| e.into_inner());
+            if ended.len() >= 16 {
+                ended.remove(0);
+            }
+            ended.push(DriverFault { thread, key, name, at: locate_fault_address(faulted_at as usize), when: crate::host::now_us() });
+        }
     }
+}
+
+/// How many pipelines the driver may compile at once (`CLANCY_COMPILE_LANES`, a number from 1;
+/// unset, `0` or no number: no limit, as before): read once. Loads from a blob are not counted.
+/// Not on an AMD card, whose compiler guard leaves a worker the compiler crashed under asleep
+/// inside its call for good (`super::make`'s `lost`), lane and all. For the Intel Arc removals
+/// while pipelines are compiled (#1343: four at once and the compiler crashed on one; #1345:
+/// twelve mesh pipelines at once): with `1`, whether one at a time ends them.
+fn compile_lanes() -> usize {
+    static LANES: OnceLock<usize> = OnceLock::new();
+    *LANES.get_or_init(|| {
+        let asked = lanes_from(std::env::var("CLANCY_COMPILE_LANES").ok().as_deref());
+        let amd = crate::host::host().is_some_and(|h| h.is_amd());
+        let lanes = if amd { 0 } else { asked };
+        if asked != 0 {
+            tracing::info!(
+                asked,
+                lanes,
+                amd,
+                "pipelines: at most this many compiled by the driver at once (CLANCY_COMPILE_LANES; 0: no limit; never \
+                 on AMD)"
+            );
+        }
+        lanes
+    })
+}
+
+/// `CLANCY_COMPILE_LANES`'s value: a number, 0 (no limit) when unset or not a number.
+fn lanes_from(value: Option<&str>) -> usize {
+    value.and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+}
+
+/// Compiles running now under [`compile_lanes`], and the condition a compile waits on for one.
+static LANES_TAKEN: (Mutex<usize>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
+
+/// A lane held for one compile ([`compile_lane`]); given back when dropped.
+pub(crate) struct Lane;
+
+impl Drop for Lane {
+    fn drop(&mut self) {
+        let (taken, freed) = &LANES_TAKEN;
+        let mut taken = taken.lock().unwrap_or_else(|e| e.into_inner());
+        *taken = taken.saturating_sub(1);
+        freed.notify_one();
+    }
+}
+
+/// With [`compile_lanes`] set, waits for a lane and holds it; `None` with no limit.
+fn compile_lane() -> Option<Lane> {
+    let most = compile_lanes();
+    if most == 0 {
+        return None;
+    }
+    let (taken, freed) = &LANES_TAKEN;
+    let mut taken = taken.lock().unwrap_or_else(|e| e.into_inner());
+    if *taken >= most {
+        let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, 0);
+        while *taken >= most {
+            taken = freed.wait(taken).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    *taken += 1;
+    Some(Lane)
+}
+
+/// A driver creation call the driver faulted in (an access violation of code outside ours, on
+/// the thread inside the call: Intel's compiler `igc-default64.dll` in #1343), whether or not
+/// the driver went on after it.
+#[derive(Clone, Debug)]
+pub(crate) struct DriverFault {
+    /// The thread the call ran on.
+    pub(crate) thread: u32,
+    /// The title pipeline it made (`Pending::key`); empty for a pipeline of ours.
+    pub(crate) key: String,
+    /// Its blob's name and shaders, as [`removal_note`] says them.
+    pub(crate) name: String,
+    /// Where the fault was (module+offset).
+    pub(crate) at: String,
+    /// [`crate::host::now_us`] when the call ended; 0 while it runs.
+    pub(crate) when: u64,
+}
+
+/// Creation calls that ended after the driver faulted in them, the last 16 ([`Call`]'s drop).
+static ENDED_IN_FAULT: Mutex<Vec<DriverFault>> = Mutex::new(Vec::new());
+
+/// The threads the driver faulted on inside a creation call that has not ended yet, and where,
+/// stored by [`driver_fault_seen`] with no lock (0: a free slot).
+const FAULT_SLOTS: usize = 8;
+static FAULT_THREADS: [std::sync::atomic::AtomicU32; FAULT_SLOTS] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; FAULT_SLOTS];
+static FAULT_RIPS: [AtomicU64; FAULT_SLOTS] = [const { AtomicU64::new(0) }; FAULT_SLOTS];
+static FAULT_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Where our own image is mapped, `[base, end)`: a fault there is not the driver's.
+static OWN_IMAGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The slots of `thread` freed: its faulting call has ended.
+fn forget_fault_of(thread: u32) {
+    for slot in &FAULT_THREADS {
+        let _ = slot.compare_exchange(thread, 0, Relaxed, Relaxed);
+    }
+}
+
+/// The calls the driver faulted in: those still running, and those that ended within `within_us`
+/// of now (`crate::host::now_us`). For the report of a removal (`super::make::removed_while_making`):
+/// the pipeline whose creation the driver's compiler faulted in is the one to leave out, not every
+/// pipeline that was in the making with it.
+pub(crate) fn driver_faults(within_us: u64) -> Vec<DriverFault> {
+    let now = crate::host::now_us();
+    let mut faults: Vec<DriverFault> = ENDED_IN_FAULT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|f| now.saturating_sub(f.when) <= within_us)
+        .cloned()
+        .collect();
+    let running: Vec<(u32, u64)> = FAULT_THREADS
+        .iter()
+        .zip(&FAULT_RIPS)
+        .map(|(t, r)| (t.load(Relaxed), r.load(Relaxed)))
+        .filter(|&(t, _)| t != 0)
+        .collect();
+    if !running.is_empty() {
+        let calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+        for (thread, rip) in running {
+            if let Some(c) = calls.iter().find(|c| c.0 == thread) {
+                faults.push(DriverFault {
+                    thread,
+                    key: c.4.clone(),
+                    name: c.2.clone(),
+                    at: locate_fault_address(rip as usize),
+                    when: 0,
+                });
+            }
+        }
+    }
+    faults.sort_by(|a, b| (a.thread, &a.key).cmp(&(b.thread, &b.key)));
+    faults.dedup_by(|a, b| a.thread == b.thread && a.key == b.key);
+    faults
+}
+
+/// Installs, once, [`driver_fault_seen`] (`CLANCY_COMPILER_GUARD=0`: not). It handles nothing:
+/// it notes which creation call the driver faulted in, for the report of a removal that follows.
+fn observe_driver_faults() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if !super::make::guard_on() {
+            return;
+        }
+        use windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler;
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::System::ProcessStatus::{K32GetModuleInformation, MODULEINFO};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: our own image's handle and a query that fills `info`; the handler lives as long
+        // as the process and is added last, after the handlers that may take the exception.
+        unsafe {
+            let module = GetModuleHandleW(std::ptr::null());
+            let mut info: MODULEINFO = std::mem::zeroed();
+            if !module.is_null()
+                && K32GetModuleInformation(GetCurrentProcess(), module, &mut info, std::mem::size_of::<MODULEINFO>() as u32)
+                    != 0
+            {
+                let base = info.lpBaseOfDll as u64;
+                OWN_IMAGE[0].store(base, Relaxed);
+                OWN_IMAGE[1].store(base + u64::from(info.SizeOfImage), Relaxed);
+            }
+            AddVectoredExceptionHandler(0, Some(driver_fault_seen));
+        }
+    });
+}
+
+/// The handler [`observe_driver_faults`] adds: an access violation at an instruction outside our
+/// image, on a thread inside a creation call ([`call`]), is noted (the thread and where, in
+/// [`FAULT_THREADS`] and the thread's [`FAULTED_AT`]) and left to the handlers after it: the
+/// driver's own catches its compiler's crash and removes the device (#1343: `igc-default64.dll`,
+/// then DRIVER_INTERNAL_ERROR 60 ms later). No lock, no allocation.
+unsafe extern "system" fn driver_fault_seen(
+    info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+) -> i32 {
+    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+    use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_CONTINUE_SEARCH;
+    // SAFETY: the system passes live pointers; both are checked for null first.
+    unsafe {
+        if info.is_null() || (*info).ExceptionRecord.is_null() {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let record = &*(*info).ExceptionRecord;
+        if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        if !IN_CALL.try_with(std::cell::Cell::get).unwrap_or(false) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let rip = record.ExceptionAddress as u64;
+        if (OWN_IMAGE[0].load(Relaxed)..OWN_IMAGE[1].load(Relaxed)).contains(&rip) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let first = FAULTED_AT
+            .try_with(|f| {
+                let first = f.get() == 0;
+                if first {
+                    f.set(rip);
+                }
+                first
+            })
+            .unwrap_or(false);
+        if first {
+            let slot = FAULT_NEXT.fetch_add(1, Relaxed) % FAULT_SLOTS;
+            FAULT_RIPS[slot].store(rip, Relaxed);
+            FAULT_THREADS[slot].store(windows_sys::Win32::System::Threading::GetCurrentThreadId(), Relaxed);
+        }
+    }
+    EXCEPTION_CONTINUE_SEARCH
 }
 
 /// For the report when the host device is removed: the pipeline creations
@@ -744,7 +992,7 @@ pub(crate) fn removal_note() -> String {
     if calls.is_empty() {
         text.push_str("no creation running");
     }
-    for (i, (thread, what, name, since)) in calls.iter().enumerate() {
+    for (i, (thread, what, name, since, _)) in calls.iter().enumerate() {
         let _ = write!(
             text,
             "{}{what} of {name} running for {:.1} ms on thread {thread}",
@@ -755,10 +1003,20 @@ pub(crate) fn removal_note() -> String {
     text
 }
 
-/// The threads that are inside a driver creation call (a make, a load from a blob, a hydrate)
-/// now, as the Windows thread ids [`crate::host::thread_id`] gives.
-pub(crate) fn creating_threads() -> Vec<u32> {
-    CALLS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|c| c.0).collect()
+/// The title pipelines inside a driver creation call (a make, a load from a blob, a hydrate) now,
+/// on any thread: each key (`Pending::key`) once, with its blob's name and shaders. Creations of
+/// ours (no key) are not among them.
+pub(crate) fn creating_pipelines() -> Vec<(String, String)> {
+    let mut making: Vec<(String, String)> = CALLS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|c| !c.4.is_empty())
+        .map(|c| (c.4.clone(), c.2.clone()))
+        .collect();
+    making.sort();
+    making.dedup_by(|a, b| a.0 == b.0);
+    making
 }
 
 /// A pipeline's name on disk: the hash of what its host
@@ -923,10 +1181,27 @@ pub(crate) fn in_play<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+thread_local! {
+    /// This thread's last creation call into the driver since
+    /// [`last_driver_call`] took it: its microseconds shifted left by two,
+    /// with 1 for a load from the blob and 2 for a creation without one.
+    static LAST_DRIVER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Takes this thread's last creation call into the driver ([`LAST_DRIVER`];
+/// 0: none since the last take), for the pipeline being made
+/// (`make::Pending::driver`).
+pub(super) fn last_driver_call() -> u64 {
+    LAST_DRIVER.with(|d| d.replace(0))
+}
+
 /// Counts a creation towards the in-play split when this thread is in
 /// [`in_play`]: with its blob or compiled without one, and the time in the
-/// driver's creation call.
+/// driver's creation call. Notes the call for [`last_driver_call`] on every
+/// thread.
 fn note_in_play(from_blob: bool, driver: Duration) {
+    let us = u64::try_from(driver.as_micros()).unwrap_or(u64::MAX >> 2).min(u64::MAX >> 2);
+    LAST_DRIVER.with(|d| d.set((us << 2) | if from_blob { 1 } else { 2 }));
     if !IN_PLAY_NOW.with(std::cell::Cell::get) {
         return;
     }
@@ -1120,6 +1395,19 @@ pub(crate) fn creation_error(error: windows::core::Error, removed: impl FnOnce()
     }
 }
 
+/// When a title pipeline's creation last came back failed because the device was gone
+/// ([`crate::host::now_us`] plus one; 0: never). Such a call is out of the list of calls by the
+/// time the removal is reported, so "no creation running" then does not say that none was in the
+/// driver when the device went ([`lost_in_creation_within`]).
+static LOST_IN_CREATION: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a title pipeline's creation came back failed for a lost device less than `within_us`
+/// ago.
+pub(crate) fn lost_in_creation_within(within_us: u64) -> bool {
+    let at = LOST_IN_CREATION.load(Relaxed);
+    at != 0 && crate::host::now_us().saturating_sub(at - 1) <= within_us
+}
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses the blob) by
 /// `create(None)`, its blob then queued for the writer. Returned at once in
@@ -1136,7 +1424,13 @@ pub(crate) fn pipeline(
         kind,
         |cached| {
             // SAFETY: a plain query of the live device the creation was made on.
-            create(cached).map_err(|e| creation_error(e, || unsafe { device.GetDeviceRemovedReason() }))
+            create(cached).map_err(|e| {
+                let e = creation_error(e, || unsafe { device.GetDeviceRemovedReason() });
+                if device_lost(e.code()) {
+                    LOST_IN_CREATION.store(crate::host::now_us() + 1, Relaxed);
+                }
+                e
+            })
         },
         cached_blob,
     );
@@ -1247,6 +1541,7 @@ fn pipeline_in<T>(
             ("its blob damaged".to_owned(), true)
         }
     };
+    let _lane = compile_lane();
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);

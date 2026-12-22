@@ -158,7 +158,7 @@ impl Lower<'_> {
         name: &str,
         guard: Option<V>,
     ) -> Option<Result<(), Why>> {
-        if !super::super::native_f16() || self.mode16 == Some(3) {
+        if !super::super::native_f16() || self.float_mode.round16 == Some(3) {
             return None;
         }
         match name {
@@ -204,7 +204,7 @@ impl Lower<'_> {
         name: &str,
         guard: Option<V>,
     ) -> Option<Result<(), Why>> {
-        if !super::super::native_f16() || self.mode16 == Some(3) {
+        if !super::super::native_f16() || self.float_mode.round16 == Some(3) {
             return None;
         }
         if let Some(r) = self.try_cvt_f16_native(inst, name, guard) {
@@ -393,7 +393,7 @@ impl Lower<'_> {
         op: &str,
         guard: Option<V>,
     ) -> Option<Result<(), Why>> {
-        if !super::super::native_f16() || self.mode16 == Some(3) {
+        if !super::super::native_f16() || self.float_mode.round16 == Some(3) {
             return None;
         }
         let Fields::Valu(v) = &inst.fields else {

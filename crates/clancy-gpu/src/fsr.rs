@@ -271,6 +271,10 @@ fn past_maxima(render: [u32; 2], upscale: [u32; 2], max_render: [u32; 2], max_up
 struct Gap {
     missed: AtomicBool,
     last: crate::dlss::LastRun,
+    /// Made while the title runs in place of another upscaler's context
+    /// (`crate::dlss`'s live change): its first dispatch restarts the
+    /// history, which holds nothing yet, whatever the title asks.
+    replaced: AtomicBool,
 }
 
 impl Gap {
@@ -290,7 +294,8 @@ impl Gap {
     /// the last dispatch recorded, or that one is over a second old. Called
     /// under the context's lock, which orders it with the other dispatches.
     fn record(&self, title_reset: bool, now_us: u64, dispatch: impl FnOnce(bool) -> u32) -> (u32, bool) {
-        let reset = title_reset || self.missed.load(Relaxed) || self.last.stale(now_us);
+        let replaced = self.replaced.swap(false, Relaxed);
+        let reset = title_reset || replaced || self.missed.load(Relaxed) || self.last.stale(now_us);
         let result = dispatch(reset);
         self.missed.store(result != ffx::OK, Relaxed);
         self.last.ran(now_us);
@@ -317,8 +322,30 @@ impl Drop for Runtime {
 }
 
 /// The FSR side of a context the title made: the runtime's, if it made one.
+/// A copy shares the runtime's context (a dispatch takes one, so that a
+/// change of upscaler while it runs cannot end the context under it).
+#[derive(Clone)]
 pub(crate) struct Context {
     runtime: Option<Arc<Runtime>>,
+}
+
+/// What a context is made from, as the title described it at its making:
+/// its flags and maxima and the version of the headers it was built with.
+/// Kept by `crate::dlss`'s context so that another upscaler's context can
+/// be made from it while the title runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Made {
+    pub flags: u32,
+    pub max_render: [u32; 2],
+    pub max_upscale: [u32; 2],
+    pub version: Option<u32>,
+}
+
+/// What the title's `ffxCreateContextDescUpscale` asks.
+pub(crate) fn made_of(desc: *const u8) -> Made {
+    // SAFETY: the title's description of this type.
+    let title = unsafe { desc.cast::<CreateUpscale>().read_unaligned() };
+    Made { flags: title.flags, max_render: title.max_render, max_upscale: title.max_upscale, version: title_version(desc) }
 }
 
 /// Since the start: contexts made and destroyed, and refused.
@@ -369,16 +396,16 @@ fn title_version(desc: *const u8) -> Option<u32> {
     None
 }
 
-/// The title's `ffxCreateContextDescUpscale` made on the PC runtime: its
-/// flags and sizes, its version description, the host device's backend in
-/// place of its console's, and a message callback of ours (the title gives
-/// none). Returns the context and the runtime's result; a refused context
-/// has no runtime, and its dispatches record nothing.
-pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
+/// The title's `ffxCreateContextDescUpscale` ([`made_of`]) made on the PC
+/// runtime: its flags and sizes, its version description, the host device's
+/// backend in place of its console's, and a message callback of ours (the
+/// title gives none). `replaced`: made while the title runs, in place of
+/// another upscaler's context; its first dispatch restarts the history.
+/// Returns the context and the runtime's result; a refused context has no
+/// runtime, and its dispatches record nothing.
+pub(crate) fn create(library: ffx::Library, title: &Made, replaced: bool) -> (Context, u32) {
     let _zone = clancy_tracy::zone!("upscaler: FidelityFX context");
     let name = library.name();
-    // SAFETY: the title's description of this type.
-    let title = unsafe { desc.cast::<CreateUpscale>().read_unaligned() };
     let refused = |why: &str, result: u32| {
         REFUSED.fetch_add(1, Relaxed);
         tracing::error!(
@@ -399,7 +426,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     }
     let Some(api) = ffx::api(library) else { return refused("no FidelityFX runtime", ffx::ERROR) };
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
-    let version = title_version(desc);
+    let version = title.version;
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
     let asked = std::env::var("CLANCY_FSR_VERSION").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
     let (asked, requested_model) = match asked {
@@ -501,6 +528,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         return refused("the runtime refused it", result);
     }
     CREATED.fetch_add(1, Relaxed);
+    crate::sessionwatch::made(crate::sessionwatch::Made::Upscaler, 0);
     let running = ffx::provider(library, &mut context).map(|v| {
         if library == ffx::Library::Amd
             && v.starts_with("4.")
@@ -531,7 +559,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     (Context { runtime: Some(Arc::new(Runtime {
             library,
             context: Mutex::new(context),
-            gap: Gap::default(),
+            gap: Gap { replaced: AtomicBool::new(replaced), ..Gap::default() },
             max_render: title.max_render,
             max_upscale: title.max_upscale,
         })) }, ffx::OK)
@@ -691,12 +719,18 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             let now_us = crate::host::now_us();
             let paused = runtime.gap.paused(now_us);
+            let replaced = runtime.gap.replaced.load(Relaxed);
             result = Some(runtime.gap.record(title.reset != 0, now_us, |reset| {
                 if reset && title.reset == 0 {
                     // Said for the first few: a release build counts resets nowhere else.
                     static SAID: AtomicU64 = AtomicU64::new(0);
                     if SAID.fetch_add(1, Relaxed) < 3 {
-                        if paused {
+                        if replaced {
+                            tracing::info!(
+                                "upscaler (FidelityFX): history started, the upscaler was changed while the title runs \
+                                 (said 3 times at most)"
+                            );
+                        } else if paused {
                             tracing::info!(
                                 "upscaler (FidelityFX): history restarted after more than a second unused (said 3 times \
                                  at most)"
@@ -818,6 +852,19 @@ mod tests {
             ffx::OK
         });
         assert_eq!(told, Some(true));
+    }
+
+    #[test]
+    fn a_context_made_in_place_of_another_upscalers_restarts_at_its_first_dispatch() {
+        let gap = Gap { replaced: std::sync::atomic::AtomicBool::new(true), ..Gap::default() };
+        let reset = |gap: &Gap| gap.record(false, 0, |_| ffx::OK).1;
+        // Its history holds nothing yet, whatever the title asks.
+        assert!(reset(&gap));
+        // From then on only as any other context.
+        assert!(!reset(&gap));
+        assert!(!reset(&gap));
+        // A context the title made itself: the title's word alone.
+        assert!(!reset(&Gap::default()));
     }
 
     #[test]

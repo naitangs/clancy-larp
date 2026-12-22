@@ -640,9 +640,13 @@ fn is_log_text(path: &Path) -> bool {
 
 /// The text files the layer keeps beside its compiled pipelines, which a
 /// report on pipelines compiled again or drawn wrong needs and which are in
-/// no logs folder: the static samplers' order (Wine) and the pipelines
-/// lists.
-const PIPELINE_NOTES: [&str; 3] = ["static-samplers.txt", "quad-pipelines.txt", "drawn-pipelines.txt"];
+/// no logs folder: the static samplers' order (Wine), the pipelines lists,
+/// and the pipelines the driver's compiler crashed on or the device was
+/// removed under (`warm-bad.txt`: which ones, once or in two runs, and so
+/// which are left out of the next runs). A report of the compiler crashing
+/// or of a removal while pipelines were made had to ask for that file
+/// apart (#1238, #1274, #1343).
+const PIPELINE_NOTES: [&str; 4] = ["static-samplers.txt", "quad-pipelines.txt", "drawn-pipelines.txt", "warm-bad.txt"];
 /// The largest of them taken: they are lists of names, a few hundred KB.
 const PIPELINE_NOTE_MAX: u64 = 8 << 20;
 
@@ -1274,6 +1278,8 @@ mod contents_tests {
         std::fs::write(first.join("quad-pipelines.txt"), r"C:\Users\Example Name\x").unwrap();
         std::fs::write(second.join("quad-pipelines.txt"), "not this one").unwrap();
         std::fs::write(first.join("created-pipelines.bin"), [0u8; 8]).unwrap();
+        let bad = "# strike 2f86eb858a8b3666c09dd3702bf40f12 fp=0123456789abcdef ended the compiler once: [compute 7f05ddab771799a9]";
+        std::fs::write(second.join("warm-bad.txt"), bad).unwrap();
         let mut entries = Vec::new();
         add_pipeline_notes(&mut entries, &[first, second, root.join("missing")]);
         std::fs::remove_dir_all(&root).unwrap();
@@ -1282,6 +1288,7 @@ mod contents_tests {
             [
                 ("cache/pipelines/static-samplers.txt".to_owned(), b"second".to_vec()),
                 ("cache/pipelines/quad-pipelines.txt".to_owned(), br"C:\Users\<user>\x".to_vec()),
+                ("cache/pipelines/warm-bad.txt".to_owned(), bad.as_bytes().to_vec()),
             ]
         );
         assert!(PIPELINE_NOTES.contains(&"static-samplers.txt"));

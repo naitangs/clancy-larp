@@ -124,18 +124,20 @@ const SMALL_HEAPS_TILES: u64 = 16 << 20;
 const _: () = assert!(SMALL_HEAPS_CARD >= MOST && SMALL_HEAPS_CARD.is_multiple_of(STEP));
 const _: () = assert!(SMALL_HEAPS_TILES.is_multiple_of(STEP));
 
-/// `CLANCY_SMALL_HEAPS=1` on a card under [`SMALL_CARD`] (`crate::cardmem::small_card`, a
-/// `--card-budget` under it counts): the card's heaps made from then on are smaller
-/// ([`sized_for`]), and while the card's use is past its budget a quiet empty card heap goes
-/// after one sweep, not [`QUIET_SWEEPS`] ([`sweeps_to_go`]). Off by default, and until the card
-/// is known; settled once it is.
+/// On a card under [`SMALL_CARD`] (`crate::cardmem::small_card`, a `--card-budget` under it
+/// counts): the card's heaps made from then on are smaller ([`sized_for`]), and while the
+/// card's use is past its budget a quiet empty card heap goes after one sweep, not
+/// [`QUIET_SWEEPS`] ([`sweeps_to_go`]). On by default since 1.11 (8 GB simulation with the
+/// system's budget cut, four runs a side: the largest excess over the budget 405 MB against
+/// 592, frame rate, P99 and long frames alike); `CLANCY_SMALL_HEAPS=0` turns it off. Off until
+/// the card is known; settled once it is.
 fn small_heaps() -> bool {
     static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if let Some(&on) = ON.get() {
         return on;
     }
-    if !*ASKED.get_or_init(|| clancy_core::switch::on("CLANCY_SMALL_HEAPS")) {
+    if !*ASKED.get_or_init(|| std::env::var_os("CLANCY_SMALL_HEAPS").is_none() || clancy_core::switch::on("CLANCY_SMALL_HEAPS")) {
         return false;
     }
     let Some(small) = crate::cardmem::small_card() else { return false };

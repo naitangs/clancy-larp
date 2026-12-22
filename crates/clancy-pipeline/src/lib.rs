@@ -12,7 +12,7 @@
 mod cache;
 pub mod packfile;
 
-pub use cache::{Cache, CacheKey};
+pub use cache::{Cache, CacheKey, Durability, Entry, read_entry};
 pub use packfile::{
     CompactStats, OpenStats, PackfileOptions, PackfileShardWriter, PackfileStore, ReadOutcome, WriterHook,
 };

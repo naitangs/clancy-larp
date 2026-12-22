@@ -186,6 +186,7 @@ pub const SWITCHES: &[&str] = &[
 /// was made with only when set, so that, unset (their default), the host's settings and with them
 /// every player's kept translations stay as they were.
 pub const LATER_SWITCHES: &[&str] = &[
+    "CLANCY_AMD_HELPER_NARROW",
     "CLANCY_AMD_PLAIN_BRANCHES",
     "CLANCY_AMD_REPEAT_FIX",
     "CLANCY_MEMORY_40BIT",

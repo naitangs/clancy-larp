@@ -860,6 +860,243 @@ fn count(hash: &str, what: usize) {
         }
     }
 }
+
+/// What the layer did to its structures' memory, for the line said when the host device is
+/// removed ([`removal_note`]): each kind's count since the start and when it last happened
+/// (`crate::host::now_us`, 0: never). Unlike [`C`], never reset by the report: the line is
+/// said once, at the removal, and a stop in a ray-traced pass is read against what changed
+/// just before it (a compaction landed, a slab let go, a block freed, prebuilt structures
+/// ended with their memory). Recorded on the CPU, where the list that does it is recorded or
+/// the record changes, not where the card runs it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Ev {
+    /// A top-level build recorded.
+    Top,
+    /// A bottom-level full build recorded (not a rehydrate's).
+    Bottom,
+    /// A bottom-level update in place recorded.
+    Update,
+    /// A rehydrate's build recorded into a new range of a slab.
+    Rehydrate,
+    /// A rehydrate's build recorded into the range of the structure it replaces.
+    RehydrateInPlace,
+    /// The title's structure copy (a clone, or its own compaction) recorded.
+    TitleCopy,
+    /// Prebuilt structures' compaction copies recorded ([`compact_prebuilt`]).
+    CompactStarted,
+    /// A prebuilt structure's record moved to its compacted range ([`Compaction::land`]).
+    CompactLanded,
+    /// A slab of prebuilt structures emptied and let go ([`Lease`]'s drop).
+    SlabLetGo,
+    /// A block of the title's structure memory freed ([`freed`]).
+    BlockFreed,
+    /// A range of the title's arena given back, its record ended ([`freed`]).
+    ArenaFreed,
+    /// A prebuilt structure ended as streamed memory was taken back ([`released`]).
+    PrebuiltEnded,
+    /// A stale table of bottom levels let go ([`let_go_stale_table`]).
+    TableLetGo,
+    /// Structure records let go after the quarantine ([`quarantine_ms`]).
+    Unquarantined,
+}
+
+impl Ev {
+    const ALL: [Ev; 14] = [
+        Ev::Top,
+        Ev::Bottom,
+        Ev::Update,
+        Ev::Rehydrate,
+        Ev::RehydrateInPlace,
+        Ev::TitleCopy,
+        Ev::CompactStarted,
+        Ev::CompactLanded,
+        Ev::SlabLetGo,
+        Ev::BlockFreed,
+        Ev::ArenaFreed,
+        Ev::PrebuiltEnded,
+        Ev::TableLetGo,
+        Ev::Unquarantined,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Ev::Top => "top-level builds",
+            Ev::Bottom => "bottom-level builds",
+            Ev::Update => "updates",
+            Ev::Rehydrate => "rehydrates into a new range",
+            Ev::RehydrateInPlace => "rehydrates in place",
+            Ev::TitleCopy => "the title's copies",
+            Ev::CompactStarted => "prebuilt compactions recorded",
+            Ev::CompactLanded => "prebuilt compactions landed",
+            Ev::SlabLetGo => "slabs let go",
+            Ev::BlockFreed => "blocks freed",
+            Ev::ArenaFreed => "arena ranges freed",
+            Ev::PrebuiltEnded => "prebuilt structures ended with their memory",
+            Ev::TableLetGo => "stale tables let go",
+            Ev::Unquarantined => "records let go after the quarantine",
+        }
+    }
+}
+
+/// [`Ev`]'s counts and last times, by its order in [`Ev::ALL`].
+static EVENTS: [[AtomicU64; 2]; Ev::ALL.len()] = [const { [const { AtomicU64::new(0) }; 2] }; Ev::ALL.len()];
+
+/// `n` events of kind `e` now.
+fn event(e: Ev, n: u64) {
+    if n == 0 {
+        return;
+    }
+    let slot = &EVENTS[e as usize];
+    slot[0].fetch_add(n, Ordering::Relaxed);
+    slot[1].store(crate::host::now_us().max(1), Ordering::Relaxed);
+}
+
+/// How [`removal_note`]'s segment begins (a failure's text that has it is not given it again).
+pub(crate) const REMOVAL_NOTE: &str = "; ray tracing before the removal";
+
+/// The text of [`removal_note`] from each kind's (count, last time) at `now` (microseconds),
+/// and the structures alive (`None`: the map was locked) and slabs: the kinds that never
+/// happened are left out.
+fn removal_text(events: &[(Ev, u64, u64)], now: u64, alive: Option<(usize, usize)>, slabs: Option<usize>) -> String {
+    use std::fmt::Write;
+    let mut text = format!("{REMOVAL_NOTE} (recorded on the CPU):");
+    let mut any = false;
+    for &(e, n, last) in events {
+        if n == 0 {
+            continue;
+        }
+        let _ = write!(
+            text,
+            "{} {} {n} (last {:.1} ms before)",
+            if any { "," } else { "" },
+            e.name(),
+            now.saturating_sub(last) as f64 / 1000.0
+        );
+        any = true;
+    }
+    if !any {
+        text.push_str(" nothing");
+    }
+    match alive {
+        Some((n, tops)) => {
+            let _ = write!(text, "; structures alive {n} ({tops} top levels)");
+        }
+        None => text.push_str("; structures alive: the map was busy"),
+    }
+    if let Some(s) = slabs {
+        let _ = write!(text, ", slabs {s}");
+    }
+    let held = QUARANTINE.try_lock().map(|q| q.len()).ok();
+    if quarantine_ms() > 0
+        && let Some(q) = held
+    {
+        let _ = write!(text, ", records in the quarantine {q}");
+    }
+    text
+}
+
+/// What ray tracing did to its structures' memory before now, for the host device's removal
+/// (`crate::host`): one segment of the failure's text. Empty without host ray tracing. Takes
+/// no lock that waits: a map or slab list held by a recording thread is said as busy.
+pub(crate) fn removal_note() -> String {
+    if made().is_none() {
+        return String::new();
+    }
+    let events: Vec<(Ev, u64, u64)> = Ev::ALL
+        .iter()
+        .map(|&e| (e, EVENTS[e as usize][0].load(Ordering::Relaxed), EVENTS[e as usize][1].load(Ordering::Relaxed)))
+        .collect();
+    let alive = MAP
+        .try_read()
+        .ok()
+        .map(|m| m.as_ref().map_or((0, 0), |m| (m.len(), m.values().filter(|s| s.top).count())));
+    let slabs = SLABS.try_lock().ok().map(|s| s.by_id.len());
+    removal_text(&events, crate::host::now_us(), alive, slabs)
+}
+
+#[test]
+fn the_removal_note_says_what_happened_and_how_long_before() {
+    let events = [(Ev::Top, 3, 1_000_000), (Ev::Bottom, 0, 0), (Ev::SlabLetGo, 1, 1_990_000)];
+    let text = removal_text(&events, 2_000_000, Some((40, 2)), Some(5));
+    assert_eq!(
+        text,
+        "; ray tracing before the removal (recorded on the CPU): top-level builds 3 (last 1000.0 ms before), \
+         slabs let go 1 (last 10.0 ms before); structures alive 40 (2 top levels), slabs 5"
+    );
+    let none = removal_text(&[(Ev::Top, 0, 0)], 5, None, None);
+    assert_eq!(none, "; ray tracing before the removal (recorded on the CPU): nothing; structures alive: the map was busy");
+}
+
+/// `CLANCY_RT_QUARANTINE_MS` (a test, 0 by default: off): a structure record the map lets go
+/// of (ended by the title's free or by streamed memory taken back, replaced by a build, a copy
+/// or a compaction landing, refused) is kept this many milliseconds more before it is dropped,
+/// and with it what it holds: its range of a slab, the span of its bytes (its chunks stay
+/// mapped), its copy of positions, and a top level's bottom levels. Lists hold what they bind
+/// as before; this is on top. A stop that goes with it on is one where the card read a
+/// structure's memory after the layer gave it back. Costs the card memory of what is let go in
+/// that time. At most 60000.
+fn quarantine_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = quarantine_asked(std::env::var("CLANCY_RT_QUARANTINE_MS").ok().as_deref());
+        if ms > 0 {
+            tracing::warn!(
+                ms,
+                "host ray tracing: structure records let go are kept a while longer with what they hold \
+                 (CLANCY_RT_QUARANTINE_MS): a test"
+            );
+        }
+        ms
+    })
+}
+
+/// [`quarantine_ms`] for what the variable says: a number of milliseconds, at most 60000; 0,
+/// unset or anything else, none.
+fn quarantine_asked(asked: Option<&str>) -> u64 {
+    asked.and_then(|v| v.trim().parse::<u64>().ok()).map_or(0, |ms| ms.min(60_000))
+}
+
+#[test]
+fn the_quarantine_is_off_unless_a_number_is_given() {
+    assert_eq!(quarantine_asked(None), 0);
+    assert_eq!(quarantine_asked(Some("0")), 0);
+    assert_eq!(quarantine_asked(Some(" 5000 ")), 5000);
+    assert_eq!(quarantine_asked(Some("on")), 0);
+    assert_eq!(quarantine_asked(Some("999999")), 60_000);
+}
+
+/// Records let go waiting for their time ([`quarantine_ms`]), in the order they went, with the
+/// time (`crate::host::now_us`) they may be dropped from. Taken after [`MAP`]'s lock (a record
+/// is put here under it) and never before it; dropped outside it ([`let_go_quarantined`]).
+static QUARANTINE: Mutex<std::collections::VecDeque<(u64, Structure)>> = Mutex::new(std::collections::VecDeque::new());
+
+/// Drops `s`, a record the map let go of, or keeps it for [`quarantine_ms`] first.
+fn let_go(s: Structure) {
+    let ms = quarantine_ms();
+    if ms == 0 {
+        drop(s);
+        return;
+    }
+    let until = crate::host::now_us() + ms * 1000;
+    QUARANTINE.lock().unwrap_or_else(|e| e.into_inner()).push_back((until, s));
+}
+
+/// Once a host sweep: drops the records whose quarantine is over, outside its lock (a record's
+/// drop gives back slab ranges, spans and pool ranges, whose locks come after the map's).
+fn let_go_quarantined() {
+    if quarantine_ms() == 0 {
+        return;
+    }
+    let now = crate::host::now_us();
+    let due: Vec<(u64, Structure)> = {
+        let mut q = QUARANTINE.lock().unwrap_or_else(|e| e.into_inner());
+        let n = q.iter().take_while(|(until, _)| *until <= now).count();
+        q.drain(..n).collect()
+    };
+    event(Ev::Unquarantined, due.len() as u64);
+    drop(due);
+}
+
 /// Bytes of the layer's own scratch (a rehydrate call's builds) of one call, the most.
 static SCRATCH_MOST: AtomicU64 = AtomicU64::new(0);
 
@@ -1215,15 +1452,23 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
     if new != old.as_ref().and_then(bottom) {
         BOTTOMS.fetch_add(1, Ordering::Relaxed);
     }
+    if let Some(old) = old {
+        let_go(old);
+    }
 }
 
-/// Takes the structure mapped at `at` out.
-fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
+/// Takes the structure mapped at `at` out, for the caller to end ([`ended`]).
+fn take_out(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     let old = m.remove(&at);
     if old.as_ref().is_some_and(|s| !s.top) {
         BOTTOMS.fetch_add(1, Ordering::Relaxed);
     }
     old
+}
+
+/// Takes the structure mapped at `at` out and lets it go ([`let_go`]): `Some` if one was there.
+fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<()> {
+    take_out(m, at).map(let_go)
 }
 
 /// [`put`] of a structure whose build or copy is recorded on `l`: a top level it takes the
@@ -1413,11 +1658,13 @@ fn take_stale<T>(cache: &Mutex<Option<(u64, Arc<T>)>>, current: u64, previous: &
 /// level built from it, and a list that built or used one, hold what they need on their own.
 pub(crate) fn let_go_stale_table() {
     static PREVIOUS: AtomicU64 = AtomicU64::new(0);
+    let_go_quarantined();
     if !trim_live_on() {
         return;
     }
     if let Some(old) = take_stale(&LIVE, BOTTOMS.load(Ordering::Relaxed), &PREVIOUS) {
         TABLES_LET_GO.fetch_add(1, Ordering::Relaxed);
+        event(Ev::TableLetGo, 1);
         crate::host::retire(old);
     }
 }
@@ -1469,14 +1716,14 @@ fn keep_span(list: &HostList, span: &Option<Arc<Span>>) {
 /// The record at `at` ends, as the title gives the memory there back (counted: a structure
 /// was there, or none was).
 fn end_at(at: u64) {
-    let gone = map().as_mut().and_then(|m| gone(m, at));
+    let gone = map().as_mut().and_then(|m| take_out(m, at));
     C[if gone.is_some() { C_FREED } else { C_FREED_OTHER }].fetch_add(1, Ordering::Relaxed);
     ended(at, gone);
 }
 
 /// The structure at `at`, taken out of the map, ends: the heap slots that show it stop, and the
-/// diagnostics' records of it. Dropped here, with no lock of this module held: its buffer, and
-/// its range of a [`Slab`], live on while a top level or a list holds them.
+/// diagnostics' records of it. Let go here ([`let_go`]), with no lock of this module held: its
+/// buffer, and its range of a [`Slab`], live on while a top level or a list holds them.
 fn ended(at: u64, gone: Option<Structure>) {
     // The heap slots that show it keep it until the title writes them again. (Its micromap arrays
     // are the top levels' that were built over it, [`Holds`].)
@@ -1495,7 +1742,9 @@ fn ended(at: u64, gone: Option<Structure>) {
         with(&MADE, |m| m.remove(&at));
         with(&TOPS, |m| m.remove(&at));
     }
-    drop(gone);
+    if let Some(s) = gone {
+        let_go(s);
+    }
 }
 
 /// The streaming allocator takes back `[at, at + len)` of its arena (`crate::pager`, a block or
@@ -1518,8 +1767,9 @@ pub(crate) fn released(at: usize, len: usize) {
         let mut m = map();
         let Some(m) = m.as_mut() else { return };
         let names: Vec<u64> = m.range(from..to).map(|(&a, _)| a).collect();
-        names.into_iter().filter_map(|a| gone(m, a).map(|s| (a, s))).collect()
+        names.into_iter().filter_map(|a| take_out(m, a).map(|s| (a, s))).collect()
     };
+    event(Ev::PrebuiltEnded, ended_here.len() as u64);
     for (name, s) in ended_here {
         C[C_ENDED_WITH_MEMORY].fetch_add(1, Ordering::Relaxed);
         if s.lease.is_none() {
@@ -2044,8 +2294,9 @@ impl Compaction {
         PREBUILT_COMPACTED[0].fetch_add(1, Ordering::Relaxed);
         PREBUILT_COMPACTED[1].fetch_add(old.size, Ordering::Relaxed);
         PREBUILT_COMPACTED[2].fetch_add(self.size, Ordering::Relaxed);
+        event(Ev::CompactLanded, 1);
         // (with the map let go: the old range goes back here, once no top level holds it)
-        drop(old);
+        let_go(old);
     }
 }
 
@@ -2117,6 +2368,7 @@ fn compact_prebuilt(l: &crate::host::HostList) {
     if copies.is_empty() {
         return;
     }
+    event(Ev::CompactStarted, copies.len() as u64);
     let mut before: Vec<ID3D12Resource> = Vec::new();
     for (_, _, from, to) in &copies {
         for r in [from, to] {
@@ -2312,6 +2564,7 @@ impl Drop for Lease {
         };
         if let Some(b) = emptied {
             C[C_SLABS_RELEASED].fetch_add(1, Ordering::Relaxed);
+            event(Ev::SlabLetGo, 1);
             // With the hold of heaps on, once every list live now has run as well: one
             // recorded but not submitted yet may trace a top level whose instances are in it.
             crate::host::retire_as(crate::host::Retiring::RtPrebuilt, b.len, b.resource);
@@ -2490,6 +2743,7 @@ pub(crate) fn freed(at: u64) -> bool {
     }
     // The title's arena first: its entries take a lock of the title's.
     if crate::bvh::in_arena(at) && crate::bvh::handed_out(at) != 0 {
+        event(Ev::ArenaFreed, 1);
         end_at(at);
         arrays_end(at, 1);
         return true;
@@ -2506,7 +2760,7 @@ pub(crate) fn freed(at: u64) -> bool {
             let mut m = map();
             m.as_mut().map_or_else(Vec::new, |m| {
                 let names: Vec<u64> = m.range(at..at + block.len).map(|(&a, _)| a).collect();
-                names.into_iter().filter_map(|a| gone(m, a).map(|s| (a, s))).collect()
+                names.into_iter().filter_map(|a| take_out(m, a).map(|s| (a, s))).collect()
             })
         };
         for (name, s) in ended_here {
@@ -2514,6 +2768,7 @@ pub(crate) fn freed(at: u64) -> bool {
         }
         arrays_end(at, block.len);
         C[C_BLOCKS_RELEASED].fetch_add(1, Ordering::Relaxed);
+        event(Ev::BlockFreed, 1);
         // (a reserved block's memory goes once no span of it is left either)
         crate::host::retire_as(crate::host::Retiring::RtStructure, block.width, (block.resource, block.sparse));
         return false;
@@ -3402,6 +3657,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             crate::rt_omm_bake::move_blas_sources(source, dest);
         }
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
+        event(Ev::TitleCopy, 1);
         #[cfg(feature = "diagnostics")]
         if top {
             with(&TOPS, |m| {
@@ -4612,11 +4868,13 @@ fn record_jobs(
             // a new range, and the mapped one's goes back when the new one replaces it. A range
             // a compaction's copy may still read ([`Compaction`]) is not built into: the copy may
             // run on the other queue.
+            let mut in_place = false;
             let placed = match &job.block {
                 Some(block) => Some((block.clone(), job.dest, None)),
                 None => match mapped.filter(|s| s.0 == job.top && s.2 >= info.ResultDataMaxSizeInBytes && s.5.is_some() && !s.8) {
                     Some(s) => {
                         C[C_IN_PLACE].fetch_add(1, Ordering::Relaxed);
+                        in_place = true;
                         Some((s.3, s.4, s.5))
                     }
                     None => Lease::take(info.ResultDataMaxSizeInBytes)
@@ -4806,6 +5064,16 @@ fn record_jobs(
                 _ => C_BUILDS,
             };
             C[counter].fetch_add(1, Ordering::Relaxed);
+            event(
+                match (rehydrate, job.top, updating) {
+                    (true, ..) if in_place => Ev::RehydrateInPlace,
+                    (true, ..) => Ev::Rehydrate,
+                    (_, true, _) => Ev::Top,
+                    (_, _, true) => Ev::Update,
+                    _ => Ev::Bottom,
+                },
+                1,
+            );
             #[cfg(feature = "diagnostics")]
             if job.top {
                 let described = Arc::new(std::mem::take(&mut job.described));
@@ -7819,8 +8087,7 @@ mod compaction_tests {
     }
 
     fn end(at: u64) {
-        let gone = map().as_mut().and_then(|m| gone(m, at));
-        drop(gone);
+        map().as_mut().and_then(|m| gone(m, at));
     }
 
     #[test]

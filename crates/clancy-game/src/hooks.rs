@@ -405,6 +405,41 @@ pub struct UpscalerMode {
     /// Offset in the image of `g_frame_reset_request`, the byte the
     /// title's settings set to 1 to have the frame reset run.
     pub reset_request: usize,
+    /// The title's state around its frame reset: said at each reset, and
+    /// read before the layer raises the request (only while it is steady).
+    pub reset_watch: ResetWatch,
+    /// The frame reset's pass callback (`+0x577d3c0`, the 40th callback,
+    /// `+0x335a6e0`, ends with a jump to it; the renderer's second init
+    /// calls it once): it takes nothing and its result is not used, and it
+    /// makes the pass's four states and one object from the render target
+    /// and the effect of [`ResetWatch`], reading through both. Guarded at
+    /// its entry (`clancy_gpu::dlss::pass_states_may_remake`).
+    pub pass_states: Function,
+}
+
+/// Offsets in the image of what the layer says at each of the title's
+/// frame resets (`clancy_gpu::dlss::ResetWatch`): the state the reset ran
+/// in and what its callback that remakes a pass's states
+/// (`+0x577d3c0`, the 40th of the loop at `+0x24735e1`) reads first. A
+/// change of the render size while the title ran crashed there reading
+/// through one of the two pointers: at `+0x577d579` the render target's
+/// (`[rax+0x13]`), at `+0x577d480` the effect's (`[rsi+0xc68]`).
+#[derive(Debug, Clone, Copy)]
+pub struct ResetWatch {
+    /// The reset loop's (`+0x2473560`) byte "running", set around its
+    /// callbacks, the byte that runs them without its lock, and its
+    /// blockers (a u32 the loop runs only at 0).
+    pub running: usize,
+    pub forced: usize,
+    pub blockers: usize,
+    /// The pass's render target (`+0x577d590` returns it), made at start
+    /// and again by the reset's 18th callback (`+0x25f35a0`), which ends
+    /// it and makes it again only when the byte `target_made` is 1.
+    pub target: usize,
+    pub target_made: usize,
+    /// The pass's effect, found by name once at the renderer's second
+    /// init (`+0x15ddc0f`) and never written again.
+    pub effect: usize,
 }
 
 /// The textures the card writes and the title's CPU reads by address
@@ -1429,6 +1464,42 @@ pub struct Hooks {
     /// recording threads through (`apps/clancy` `phase_order`,
     /// `CLANCY_SUBRENDER_ORDER` and `CLANCY_SUBRENDER_BOOST`).
     pub phase_order: Option<PhaseOrder>,
+    /// The heap the title takes per-instance shader constants from, read
+    /// (never written) by `apps/clancy` `constant_heap`
+    /// (`CLANCY_CONSTANT_HEAP_WATCH`).
+    pub constant_heap: Option<ConstantHeap>,
+}
+
+/// The title's heap of per-instance shader constants: one block of memory
+/// handed out in units of 16 bytes by a bitmap allocator, one bit a unit,
+/// set while the unit is free. Its allocator `(out, bytes)` scans the bitmap
+/// from a cursor for a run of free units and claims it bit by bit with
+/// locked `and`s; its free (+0x4FB0330, `(block, bytes, 16)`) sets the bits
+/// again with locked `or`s and checks nothing. When the allocator finds no
+/// run it does not fail. With no run after two passes (+0xFA018, `mov r8d,
+/// -1`) it claims unit -1 (a bit of the word 512 MiB past the bitmap's
+/// start) and every unit from the first to where its search stopped, and
+/// hands out the 16 bytes before the heap, which no caller checks. With
+/// every word zero (+0xF9FE9, `mov r14d, -1`) it searches again from unit
+/// -1, reading that far word. Only the globals are named here: what reads
+/// them writes nothing.
+#[derive(Debug, Clone, Copy)]
+pub struct ConstantHeap {
+    /// The allocator (+0xF9F00): its pushes and the load of the unit count,
+    /// compared before any global is read. The displacement at 13 points
+    /// at `bitmap + 0xC`.
+    pub allocator: Function,
+    /// Offset in the image of the heap's first byte (a pointer), with its
+    /// size in bytes in the eight bytes after it.
+    pub heap: usize,
+    /// Offset in the image of the bitmap: a pointer to its 32-bit words
+    /// (from the title's general heap), the count of words (u32) at +8 and
+    /// of units (u32) at +0xC. The title's teardown (+0x2472AE0) frees the
+    /// words and zeroes the three.
+    pub bitmap: usize,
+    /// Offset in the image of the byte the heap's start (+0x5ACF0E0) sets
+    /// once the heap and its bitmap are made.
+    pub made: usize,
 }
 
 /// `frame_run_render_phases` (title+0x43C38A0) and the recording threads'
@@ -1953,6 +2024,24 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[],
         },
         reset_request: 0x75D_E420,
+        // cmp byte [rip], 1 at +0x24735b6 (request), mov byte [rip], 1 at
+        // +0x24735a4, cmp byte [rip], 1 at +0x2473590, cmp dword [rip], 0
+        // at +0x2473587; mov rax, [rip] at +0x577d590; mov rsi, [rip] at
+        // +0x577d44d.
+        reset_watch: ResetWatch {
+            running: 0x75D_E421,
+            forced: 0x75D_E422,
+            blockers: 0x75D_E448,
+            target: 0x7B9_7610,
+            target_made: 0x7B9_77B0,
+            effect: 0x861_5FE8,
+        },
+        pass_states: Function {
+            rva: 0x577_D3C0,
+            // push r14, rsi, rdi, rbp.
+            entry: &[0x41, 0x56, 0x56, 0x57, 0x55],
+            rip_relative: &[],
+        },
     }),
     // sub rsp, 28h; mov dl, 1.
     bvh_alloc: Some(Function { rva: 0x56A_BF90, entry: &[0x48, 0x83, 0xEC, 0x28, 0xB2, 0x01], rip_relative: &[] }),
@@ -2349,6 +2438,22 @@ const HOOKS: &[Hooks] = &[Hooks {
             0x8B, 0x9A, 0x08, 0x8B, 0x45, 0xF0, 0x0F, 0xB6, 0xC9, 0x83, 0xE1, 0x01, 0xC1, 0xE1, 0x1C, 0xEB, 0x05,
         ],
     }),
+    // The allocator's own loads name the globals: the unit count (+0xF9F0A),
+    // the word count (+0xF9F21), the words (+0xF9F28), the heap's first byte
+    // (+0xFA093). The heap's start (+0x5ACF100) stores the heap and its size
+    // and makes the bitmap; its caller (+0x5ACF0E0) then sets the byte at
+    // +0x760E1E0.
+    constant_heap: Some(ConstantHeap {
+        // push r15, r14, r12, rsi, rdi, rbp, rbx; mov r9d, [rip+disp] (the unit count).
+        allocator: Function {
+            rva: 0xF_9F00,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x44, 0x8B, 0x0D, 0x6B, 0x42, 0x51, 0x07],
+            rip_relative: &[13],
+        },
+        heap: 0x760_E158,
+        bitmap: 0x760_E170,
+        made: 0x760_E1E0,
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2533,5 +2638,21 @@ mod tests {
         for pair in phases.names.windows(2) {
             assert!(pair[0].0 < pair[1].0, "phase IDs must stay strictly sorted and unique");
         }
+    }
+
+    /// The allocator's first load is of the bitmap's unit count, which sits
+    /// at +0xC of the bitmap's global; the heap's first byte is 0x18 before
+    /// the bitmap and the made byte after both.
+    #[test]
+    fn the_constant_heap_globals_are_the_allocators() {
+        let c = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.constant_heap)
+            .expect("1.0.2.1 constant heap entry");
+        let f = c.allocator;
+        assert_eq!(f.rip_relative, &[13]);
+        let disp = i32::from_le_bytes(f.entry[13..17].try_into().unwrap()) as isize;
+        let next = f.rva + f.entry.len();
+        assert_eq!(next.checked_add_signed(disp), Some(c.bitmap + 0xC), "mov r9d, [units]");
+        assert_eq!((c.heap, c.bitmap, c.made), (0x760_E158, 0x760_E170, 0x760_E1E0));
     }
 }

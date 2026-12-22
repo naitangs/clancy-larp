@@ -501,12 +501,18 @@ fn pictures_folder() -> Option<PathBuf> {
     (!path.as_os_str().is_empty()).then_some(path)
 }
 
-/// The name of a photo taken now: the local date and time, then a count for photos of the same second.
-fn photo_path(folder: &std::path::Path) -> PathBuf {
+/// A photo's name taken now, without extension: `Clancy` and the local date and time
+/// (`Clancy 2026-12-18 01-34-21`). The phone's photos are named from it too.
+pub fn photo_stem_now() -> String {
     let mut t = windows_sys::Win32::Foundation::SYSTEMTIME::default();
     // SAFETY: a plain query into a structure of ours.
     unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
-    let stem = format!("Clancy {:04}-{:02}-{:02} {:02}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    format!("Clancy {:04}-{:02}-{:02} {:02}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
+}
+
+/// The name of a photo taken now: the local date and time, then a count for photos of the same second.
+fn photo_path(folder: &std::path::Path) -> PathBuf {
+    let stem = photo_stem_now();
     (1..)
         .map(|n| folder.join(if n == 1 { format!("{stem}.png") } else { format!("{stem} ({n}).png") }))
         .find(|p| !p.exists())

@@ -9,7 +9,9 @@
 //! under `shaders/`), or the compiler; and a `.views` or `.interface` file
 //! beside a source of the same name is copied beside the output. A file that fails,
 //! is misnamed, or names no source, and a subdirectory under
-//! `shaders/replace`, fails the build.
+//! `shaders/replace`, fails the build. The sources of `shaders/replace-unguarded`
+//! (each named as one of `shaders/replace`, its includes taken from there) are
+//! compiled into the output's `unguarded/` folder, for `CLANCY_RT_HIT_GUARD=0`.
 //!
 //! The compiler is dxc: the one `DXC` names, else on a Windows host the
 //! newest of the Windows Kits, else `dxc` on the path. Flags: `-O3` (dxc's
@@ -178,10 +180,15 @@ fn compile(
     profile: &str,
     heap_size: Option<u32>,
     opt_flag: &str,
+    include: Option<&Path>,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
     command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt_flag, "-Qstrip_reflect", "-Qstrip_debug"]);
+    if let Some(dir) = include {
+        // A source kept outside `shaders/replace` finds the includes there.
+        command.arg("-I").arg(dir);
+    }
     if let Some(size) = heap_size {
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.
@@ -254,7 +261,16 @@ fn replacements() {
         include = include.max(modified(&compiler));
     }
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
+    // `shaders/replace-unguarded` (its README.md): replacements as they were before their reads
+    // of a committed hit's instance, geometry, primitive, face and barycentrics were put behind
+    // the hit test, each beside the source of the same name here. They are compiled into
+    // `unguarded/` (and `unguarded/heap-2097152/`) for `CLANCY_RT_HIT_GUARD=0`.
+    let unguarded_sources = shaders.join("replace-unguarded");
+    let mut unguarded = source_files(&unguarded_sources).unwrap_or_else(|e| {
+        panic!("{e}; include `shaders/replace-unguarded` (also in sparse checkouts); refusing incomplete build")
+    });
+    unguarded.sort();
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, Option<&Path>)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -310,7 +326,56 @@ fn replacements() {
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag));
+            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, None));
+        }
+    }
+    for path in &unguarded {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if name == "README.md" {
+            continue;
+        }
+        let Some(stem) = name.strip_suffix(".hlsl").filter(|stem| profile(stem).is_some()) else {
+            failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.hlsl", path.display()));
+            continue;
+        };
+        let profile = profile(stem).expect("checked above");
+        // Only a program with a replacement: the loader takes this build as that one's variant.
+        let guarded = sources.join(name);
+        if !guarded.is_file() {
+            failed.push(format!("{}: no source named {}", path.display(), guarded.display()));
+            continue;
+        }
+        let from = modified(path);
+        let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let uses_layout = source.lines().any(|line| {
+            line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
+        });
+        let dir = out.join("unguarded");
+        let variants = [(dir.clone(), uses_layout.then_some(1_000_000))]
+            .into_iter()
+            .chain(uses_layout.then(|| (dir.join("heap-2097152"), Some(2_097_152))));
+        for (dir, heap_size) in variants {
+            std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+            let to = dir.join(format!("{stem}.dxil"));
+            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+                continue;
+            }
+            jobs.push((path.as_path(), to, profile, heap_size, "-O3", Some(sources.as_path())));
+        }
+    }
+    // An unguarded build whose source left `shaders/replace-unguarded` goes too: the loader
+    // would take it as its program's variant for `CLANCY_RT_HIT_GUARD=0`.
+    for dir in [out.join("unguarded"), out.join("unguarded").join("heap-2097152")] {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let built = entry.path();
+            let Some(stem) = built.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".dxil")) else {
+                continue;
+            };
+            if !unguarded_sources.join(format!("{stem}.hlsl")).is_file()
+                && let Err(e) = std::fs::remove_file(&built)
+            {
+                failed.push(format!("{}: {e}", built.display()));
+            }
         }
     }
     if !jobs.is_empty() {
@@ -325,10 +390,10 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag)) = jobs.get(index) else {
+                        let Some(&(from, ref to, profile, heap_size, opt_flag, include)) = jobs.get(index) else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag) {
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, include) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }
