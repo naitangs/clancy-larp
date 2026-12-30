@@ -107,6 +107,13 @@ pub type WriteRing = unsafe extern "system" fn(*mut Ring, *const i16, u32, u32, 
 /// With fewer samples than this in the engine's ring, and none of ours, a frame is decoded on the engine's own thread: four steps of its mixer.
 const LOW: usize = 1024;
 
+/// Low-water sample threshold for synchronous decode fallback on the mixer thread.
+/// Clamped to half the ring's usable sample capacity so low-latency rings do not force in-place decodes every tick.
+fn low_water_samples(ring_bytes: u32) -> usize {
+    let usable = (ring_bytes as usize / 2).saturating_sub(1);
+    LOW.min(usable / 2).max(usize::from(usable > 0))
+}
+
 impl Decoder {
     fn held(&self) -> usize {
         // SAFETY: the engine made the ring with its readers.
@@ -197,7 +204,7 @@ impl Decoder {
             // SAFETY: by contract.
             unsafe {
                 self.bring(sound, write, place);
-                if self.held() < LOW {
+                if self.held() < low_water_samples(self.ring.room) {
                     sound.decode_in_place(number);
                     self.bring(sound, write, place);
                 }
@@ -465,6 +472,14 @@ mod tests {
         assert_eq!(silent, 0);
         assert!(engine.heard == whole);
         assert_eq!(sound.counts.in_place.load(std::sync::atomic::Ordering::Relaxed), 20);
+    }
+
+    #[test]
+    fn low_water_samples_clamps_for_small_rings() {
+        assert_eq!(low_water_samples(0x1F00), LOW);
+        assert_eq!(low_water_samples(2048), 511);
+        assert_eq!(low_water_samples(1024), 255);
+        assert_eq!(low_water_samples(0), 0);
     }
 
     #[test]

@@ -403,6 +403,7 @@ impl Submission {
         }
         // (Behind that: a batch that is through finds the words it wrote in memory before its own is.)
         self.signals.look(&self.mapper);
+        let mut returned = Vec::new();
         for (card, &done) in self.cards.iter().zip(&done) {
             loop {
                 let l = {
@@ -412,11 +413,13 @@ impl Submission {
                     }
                     landing.pop_front().expect("just seen")
                 };
+                returned.clear();
                 for (pair, marks) in &l.ran {
                     clock::landed(card.kind, *pair, marks);
                     super::work::landed(card.kind, *pair);
-                    self.give_back(*pair);
+                    returned.push(*pair);
                 }
+                self.give_back_batch(card.kind, &returned);
                 for &(address, value) in &l.notes {
                     if word(address & !7).is_some() {
                         // SAFETY: memory of the title's, which its card's queue was told to write.
@@ -484,6 +487,26 @@ impl Submission {
             pair.kind
         };
         lock(&self.free[kind]).push(pair);
+        *lock(&self.more.0) = true;
+        self.more.1.notify_one();
+    }
+
+    fn give_back_batch(&self, kind: usize, pairs: &[usize]) {
+        if pairs.is_empty() {
+            return;
+        }
+        let mut longest = 0u64;
+        {
+            let mut all = lock(&self.pairs);
+            for &pair in pairs {
+                let p = &mut all[pair];
+                debug_assert_eq!(p.kind, kind);
+                (p.begun, p.sent) = (false, false);
+                longest = longest.max(p.since.elapsed().as_micros() as u64);
+            }
+        }
+        self.counts.longest.fetch_max(longest, Relaxed);
+        lock(&self.free[kind]).extend_from_slice(pairs);
         *lock(&self.more.0) = true;
         self.more.1.notify_one();
     }

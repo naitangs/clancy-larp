@@ -534,7 +534,8 @@ impl Views {
             v.null(slot, 4);
         }
         for s in 0..SAMPLER_SLOTS {
-            v.sampler(s, &[0x15, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0x7f7f_ffff]);
+            // Clamp unwritten sampler slots (AddressU/V/W = 3) so out-of-range reads do not wrap edges.
+            v.sampler(s, &[0x15, 3, 3, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0x7f7f_ffff]);
         }
         let (window, at) = v.space.place_of_any(0).ok_or("the space has no first window")?;
         debug_assert_eq!(at, 0);
@@ -2023,6 +2024,7 @@ impl Hears for Views {
         if drawn {
             self.textures.make_room();
             self.textures.made_at(address, object);
+            super::rows_asked::forget(object);
         }
         if !files::is_handle(address) {
             self.files.memory_written(address);
@@ -2040,6 +2042,7 @@ impl Hears for Views {
         self.unborn().remove(&object);
         self.seen_in().remove(&object);
         self.no_stand_in(object);
+        super::rows_asked::forget(object);
         self.textures.let_go(object, address);
         if files::is_handle(address) {
             self.files.object_gone(address);

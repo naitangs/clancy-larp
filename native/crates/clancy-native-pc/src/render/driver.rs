@@ -200,7 +200,7 @@ impl Place {
     }
 
     fn is_in(&self, local: &Path) -> bool {
-        number(&self.name) && Self::now(local, &self.name).is_some_and(|now| now.made == self.made && now.bytes >= self.bytes)
+        number(&self.name) && Self::now(local, &self.name).is_some_and(|now| now.made == self.made && now.bytes > 0)
     }
 }
 
@@ -340,7 +340,10 @@ mod tests {
         file("6F75_VEN_10DE&DEV_2F04.dxcache", 1200);
         assert!(place.is_in(&local), "it grew");
         file("6F75_VEN_10DE&DEV_2F04.dxcache", 900);
-        assert!(!place.is_in(&local));
+        assert!(place.is_in(&local), "compacted in place with same creation time");
+        file("6F75_VEN_10DE&DEV_2F04.dxcache", 0);
+        assert!(!place.is_in(&local), "truncated empty file is invalid");
+        file("6F75_VEN_10DE&DEV_2F04.dxcache", 900);
         // (Made anew, Windows gives it the time of the one before if that is only just gone.)
         let other = Place { made: place.made - 1, bytes: 900, ..place.clone() };
         assert!(!other.is_in(&local) && Place { bytes: 900, ..place.clone() }.is_in(&local));

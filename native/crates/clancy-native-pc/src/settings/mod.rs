@@ -529,6 +529,7 @@ fn tell(o: &Opt) {
         Target::Sharpener => crate::render::sharpen::ask_kind(value.map_or(0, |v| v as u32)),
         Target::Field { .. } if o.def.key == "sync_interval" => crate::render::refresh::set_interval(value.map(|v| v as u32)),
         Target::Field { .. } if o.def.key == "scaling_mode" => crate::scale::set(o.pick.and_then(|i| crate::scale::part(o.def.choices[i].text))),
+        Target::Field { .. } if o.def.key == "vrs_enabled" => crate::render::vrs::set(value == Some(1.0)),
         Target::Ours(what) => tell_ours(what, value),
         _ => {}
     }

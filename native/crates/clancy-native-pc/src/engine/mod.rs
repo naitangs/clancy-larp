@@ -148,6 +148,8 @@ pub(crate) fn stays_on(name: &str) -> bool {
 /// # Safety
 /// As [`install`], and nothing else is put in after it.
 pub unsafe fn finish(base: usize, info: &clancy_native_pe::ImageInfo) {
+    // Check scheduler signatures before spins::install replaces QueuePop at +0x70.
+    hotspots::install_priority_scan(base, info);
     spins::install(base);
     hotspots::install(base, info);
 }

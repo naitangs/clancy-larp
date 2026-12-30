@@ -634,6 +634,55 @@ struct Fixed {
     bounds: Option<[u32; 2]>,
     topology: Option<i32>,
     index: Option<(u64, u32, bool)>,
+    shading_rate: Option<D3D12_SHADING_RATE>,
+}
+
+const PROGRAM_CACHE_SETS: usize = 32;
+
+struct ProgramCache<T> {
+    sets: [[Option<(usize, T)>; 2]; PROGRAM_CACHE_SETS],
+}
+
+impl<T: Clone> ProgramCache<T> {
+    fn new() -> Self {
+        Self { sets: std::array::from_fn(|_| [None, None]) }
+    }
+
+    fn clear(&mut self) {
+        self.sets = std::array::from_fn(|_| [None, None]);
+    }
+
+    #[inline]
+    fn set_index(object: usize) -> usize {
+        ((object >> 4) ^ (object >> 9) ^ (object >> 14)) & (PROGRAM_CACHE_SETS - 1)
+    }
+
+    fn get(&mut self, object: usize) -> Option<T> {
+        let set = &mut self.sets[Self::set_index(object)];
+        if let Some((o, v)) = &set[0]
+            && *o == object
+        {
+            return Some(v.clone());
+        }
+        if let Some((o, v)) = &set[1]
+            && *o == object
+        {
+            let v = v.clone();
+            set.swap(0, 1);
+            return Some(v);
+        }
+        None
+    }
+
+    fn insert(&mut self, object: usize, value: T) {
+        let set = &mut self.sets[Self::set_index(object)];
+        if set[0].as_ref().is_some_and(|(o, _)| *o == object) {
+            set[0] = Some((object, value));
+            return;
+        }
+        set[1] = set[0].take();
+        set[0] = Some((object, value));
+    }
 }
 
 /// See the module.
@@ -674,7 +723,7 @@ pub(crate) struct Recorder {
     object: usize,
     program: Option<(usize, Arc<Program>)>,
     /// Recent programs by API object, so alternating pipelines need no lookup each time (cleared between segments).
-    program_cache: [Option<(usize, Arc<Program>)>; 16],
+    program_cache: ProgramCache<Arc<Program>>,
     /// The runs of views copied in a frame, by the slots they were copied from: most draws with other tables show the same ones.
     copies: Rows,
     /// How often textures went from under the views so far ([`Views::let_go_of`]): copies from before that may show one.
@@ -758,7 +807,7 @@ impl Recorder {
             bound: Vec::new(),
             object: 0,
             program: None,
-            program_cache: std::array::from_fn(|_| None),
+            program_cache: ProgramCache::new(),
             copies: Rows::default(),
             went: 0,
             frame: 0,
@@ -1017,7 +1066,7 @@ impl Recorder {
         self.bound.clear();
         self.skin = None;
         self.program = None;
-        self.program_cache = std::array::from_fn(|_| None);
+        self.program_cache.clear();
         self.object = 0;
     }
 
@@ -1627,17 +1676,13 @@ impl Recorder {
         {
             return Some(of(p));
         }
-        let slot = (object >> 4 ^ object >> 9 ^ object >> 14) & (self.program_cache.len() - 1);
-        if let Some((o, p)) = &self.program_cache[slot]
-            && *o == object
-        {
-            let p = p.clone();
+        if let Some(p) = self.program_cache.get(object) {
             self.program = Some((object, p));
             return Some(of(&self.program.as_ref()?.1));
         }
         match self.r.programs.of(object) {
             Some(p) => {
-                self.program_cache[slot] = Some((object, p.clone()));
+                self.program_cache.insert(object, p.clone());
                 self.program = Some((object, p));
                 Some(of(&self.program.as_ref()?.1))
             }
@@ -1722,6 +1767,13 @@ impl Recorder {
             // SAFETY: descriptors of our own heaps, read during the call.
             unsafe {
                 list.OMSetRenderTargets(colours, (colours != 0).then_some(handles.as_ptr()), false, depth.as_ref().map(std::ptr::from_ref));
+                if !self.compute_queue {
+                    let want = super::vrs::rate_for(colours, depth.is_some(), super::card::vrs_tier());
+                    if (want != D3D12_SHADING_RATE_1X1 || self.fixed.shading_rate.is_some()) && self.fixed.shading_rate != Some(want) {
+                        self.fixed.shading_rate = Some(want);
+                        list.RSSetShadingRate(want, None);
+                    }
+                }
             }
             self.targets_of = Some((views, colours));
             if rr::makes() || super::rayregen::tracking() {

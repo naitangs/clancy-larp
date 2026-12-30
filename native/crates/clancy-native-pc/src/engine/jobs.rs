@@ -95,6 +95,14 @@ struct Look {
 const USUAL: Look = Look { micros: 30, at_once: ALL };
 const ALL: u32 = 64;
 
+/// When no explicit worker cap is configured (`at_once >= ALL`), all workers poll briefly before excess threads yield to sleep.
+const QUIET_SPLIT_US: u32 = 8;
+const MAX_QUIET_POLLERS: u32 = 2;
+
+fn quiet_poll_split_ticks(look: Look, ticks_per_us: u64) -> Option<u64> {
+    (look.at_once >= ALL && look.micros > QUIET_SPLIT_US).then_some(u64::from(QUIET_SPLIT_US) * ticks_per_us)
+}
+
 /// So many of them can take turns, and each has so long.
 const MOST: usize = 4;
 const TURN: Duration = Duration::from_secs(10);
@@ -195,6 +203,8 @@ struct State {
     since: Mutex<(Instant, Vec<u32>)>,
     /// How many look on just now.
     looking: Alone,
+    /// How many workers are allowed to continue polling past the brief quiet-pool split.
+    quiet_pollers: Alone,
 }
 
 /// (On a line of its own: all of the workers write it.)
@@ -215,7 +225,15 @@ impl State {
             std::hint::spin_loop();
         }
         let ticks = (ticks() - from) as f64 / (at.elapsed().as_secs_f64() * 1e6);
-        State { looks, ticks: ticks.max(1.0) as u64, base, now: AtomicUsize::new(LOADING), since: Mutex::new((at, Vec::new())), looking: Alone(AtomicU32::new(0)) }
+        State {
+            looks,
+            ticks: ticks.max(1.0) as u64,
+            base,
+            now: AtomicUsize::new(LOADING),
+            since: Mutex::new((at, Vec::new())),
+            looking: Alone(AtomicU32::new(0)),
+            quiet_pollers: Alone(AtomicU32::new(0)),
+        }
     }
 
     fn look(&self, turn: usize) -> Look {
@@ -336,6 +354,8 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
     let mut found = 0;
     // (Only a limit reads how many look on. Without one the two locked writes to a line all workers share are left out.)
     let counted = look.at_once < ALL;
+    let quiet_split = quiet_poll_split_ticks(look, state.ticks);
+    let mut quiet_slot = false;
     if !counted || state.looking.0.fetch_add(1, Relaxed) < look.at_once {
         // SAFETY: the engine's own, or none.
         let second = unsafe { pool.second.as_ref() };
@@ -354,10 +374,24 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
             if found != 0 || gone >= most || pool.runs.load(Relaxed) == 0 {
                 break gone;
             }
+            if !quiet_slot
+                && let Some(split) = quiet_split
+                && gone >= split
+            {
+                let prev = state.quiet_pollers.0.fetch_add(1, Relaxed);
+                if prev >= MAX_QUIET_POLLERS {
+                    state.quiet_pollers.0.fetch_sub(1, Relaxed);
+                    break gone;
+                }
+                quiet_slot = true;
+            }
             for _ in 0..PAUSES {
                 _mm_pause();
             }
         };
+        if quiet_slot {
+            state.quiet_pollers.0.fetch_sub(1, Relaxed);
+        }
         count(if found != 0 { What::Found } else { What::Nothing }, 1);
         count(What::Looked, gone);
     }
@@ -565,5 +599,13 @@ mod tests {
             state.frame(Duration::from_millis(16));
             assert_eq!(state.now.load(Relaxed), turn);
         }
+    }
+
+    #[test]
+    fn quiet_poll_split_applies_only_to_uncapped_long_looks() {
+        assert_eq!(quiet_poll_split_ticks(USUAL, 3_600), Some(u64::from(QUIET_SPLIT_US) * 3_600));
+        assert_eq!(quiet_poll_split_ticks(Look { micros: QUIET_SPLIT_US, at_once: ALL }, 3_600), None);
+        assert_eq!(quiet_poll_split_ticks(Look { micros: 0, at_once: ALL }, 3_600), None);
+        assert_eq!(quiet_poll_split_ticks(Look { micros: 30, at_once: 4 }, 3_600), None);
     }
 }

@@ -1580,3 +1580,29 @@ fn constants_are_copied_longer_where_a_program_reads_past_them() {
     assert_eq!([padded(256, 260), padded(16, 16), padded(16, 256), padded(32, 0x1_0000)], [512, 0, 256, 0x1_0000]);
     assert_eq!([padded(260, 260), padded(32, 0x1_0010), padded(0, 100), padded(300, 0)], [0; 4]);
 }
+
+#[test]
+fn program_cache_handles_two_way_conflicts_and_mru_eviction() {
+    let mut cache = ProgramCache::<u32>::new();
+    // Same set index under ((addr >> 4) ^ (addr >> 9) ^ (addr >> 14)) & 31.
+    let a = 0x1_0000_0000usize;
+    let b = a + 0x10_0000;
+    let c = a + 0x20_0000;
+    assert_eq!(ProgramCache::<u32>::set_index(a), ProgramCache::<u32>::set_index(b));
+    assert_eq!(ProgramCache::<u32>::set_index(a), ProgramCache::<u32>::set_index(c));
+
+    cache.insert(a, 1);
+    cache.insert(b, 2);
+    assert_eq!(cache.get(a), Some(1));
+    assert_eq!(cache.get(b), Some(2));
+    // Touch `a` so it becomes MRU; inserting `c` must evict `b` (LRU).
+    assert_eq!(cache.get(a), Some(1));
+    cache.insert(c, 3);
+    assert_eq!(cache.get(a), Some(1));
+    assert_eq!(cache.get(c), Some(3));
+    assert_eq!(cache.get(b), None);
+
+    cache.clear();
+    assert_eq!(cache.get(a), None);
+    assert_eq!(cache.get(c), None);
+}

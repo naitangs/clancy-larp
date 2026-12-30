@@ -51,12 +51,22 @@ fn raw_form(of: &Pipeline) -> Pipeline {
 
 type Known = (Arc<[u8]>, Option<Arc<Program>>);
 
+const OBJECT_SHARDS: usize = 8;
+
+#[repr(align(64))]
+struct ObjectShard(RwLock<Map<usize, Known>>);
+
+#[inline]
+fn object_shard_index(object: usize) -> usize {
+    ((object >> 4) ^ (object >> 11) ^ (object >> 18)) & (OBJECT_SHARDS - 1)
+}
+
 pub(crate) struct Programs {
     pub(crate) pipelines: Pipelines,
     /// Whether a compute program has a raw form.
     has_raw: Box<dyn Fn(u64) -> bool + Send + Sync>,
     describe: Describe,
-    by_object: RwLock<Map<usize, Known>>,
+    by_object: [ObjectShard; OBJECT_SHARDS],
     /// Draws wait this long for a pipeline that is not made yet; then they are left out.
     wait: Duration,
     /// The list of what is drawn with, for the next start.
@@ -100,6 +110,29 @@ impl Program {
     }
 }
 
+/// Default maximum wait for graphics material pipelines before deferring the draw.
+const DEFAULT_GRAPHICS_GRACE_MS: u64 = 4;
+
+fn graphics_wait_for(is_graphics_material: bool, base_wait: Duration, env_grace: Option<&str>) -> Duration {
+    if !is_graphics_material || base_wait.is_zero() {
+        return base_wait;
+    }
+    match env_grace.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("off" | "none" | "full") => base_wait,
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(ms) => Duration::from_millis(ms).min(base_wait),
+            Err(_) => Duration::from_millis(DEFAULT_GRAPHICS_GRACE_MS).min(base_wait),
+        },
+        None => Duration::from_millis(DEFAULT_GRAPHICS_GRACE_MS).min(base_wait),
+    }
+}
+
+fn graphics_wait(base_wait: Duration) -> Duration {
+    static GRACE: OnceLock<Option<String>> = OnceLock::new();
+    let raw = GRACE.get_or_init(|| std::env::var("CLANCY_PIPELINE_GRACE_MS").ok()).as_deref();
+    graphics_wait_for(true, base_wait, raw)
+}
+
 /// So many of this PC's own list are compiled in a start.
 const A_START: usize = 256;
 
@@ -110,7 +143,16 @@ fn some_of(made: impl Iterator<Item = bool>, most: usize) -> usize {
 
 impl Programs {
     pub(crate) fn new(pipelines: Pipelines, describe: Describe, wait: Duration) -> Programs {
-        Programs { pipelines, has_raw: Box::new(|_| false), describe, by_object: RwLock::default(), wait, drawn: None, counts: Counts::default(), failed: Mutex::default() }
+        Programs {
+            pipelines,
+            has_raw: Box::new(|_| false),
+            describe,
+            by_object: std::array::from_fn(|_| ObjectShard(RwLock::default())),
+            wait,
+            drawn: None,
+            counts: Counts::default(),
+            failed: Mutex::default(),
+        }
     }
 
     /// With the raw forms of `pack`.
@@ -182,7 +224,8 @@ impl Programs {
     /// What an API object of the engine's draws with. `None`: nobody knows it.
     pub(crate) fn of(&self, object: usize) -> Option<Arc<Program>> {
         let words = (self.describe)(object)?;
-        if let Some((w, p)) = self.by_object.read().unwrap_or_else(|e| e.into_inner()).get(&object)
+        let shard = &self.by_object[object_shard_index(object)].0;
+        if let Some((w, p)) = shard.read().unwrap_or_else(|e| e.into_inner()).get(&object)
             && Arc::ptr_eq(w, &words)
         {
             return p.clone();
@@ -204,7 +247,7 @@ impl Programs {
                 None
             }
         };
-        self.by_object.write().unwrap_or_else(|e| e.into_inner()).insert(object, (words, program.clone()));
+        shard.write().unwrap_or_else(|e| e.into_inner()).insert(object, (words, program.clone()));
         program
     }
 
@@ -246,8 +289,10 @@ impl Programs {
             return None;
         }
         let began = Instant::now();
+        let is_material = p.of.graphics.is_some() && p.of.pixel.is_some();
+        let limit = if is_material { graphics_wait(self.wait) } else { self.wait };
         self.counts.standing.fetch_add(1, Relaxed);
-        let there = !self.wait.is_zero() && made.wait(self.wait).is_some();
+        let there = !limit.is_zero() && made.wait(limit).is_some();
         self.counts.standing.fetch_sub(1, Relaxed);
         self.counts.waited_us.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         slow::spent(On::Programs, began.elapsed());
@@ -329,5 +374,31 @@ mod keep_tests {
         });
         assert_eq!((some_of(list, A_START), asked.get()), (A_START, 2 * A_START - 1));
         assert_eq!(some_of([true, false, true].into_iter(), A_START), 2);
+    }
+
+    #[test]
+    fn graphics_material_pipelines_use_grace_window_while_compute_waits() {
+        let full = Duration::from_secs(20);
+        assert_eq!(graphics_wait_for(true, full, None), Duration::from_millis(DEFAULT_GRAPHICS_GRACE_MS));
+        assert_eq!(graphics_wait_for(true, full, Some("0")), Duration::ZERO);
+        assert_eq!(graphics_wait_for(true, full, Some("12")), Duration::from_millis(12));
+        assert_eq!(graphics_wait_for(true, Duration::from_millis(2), Some("12")), Duration::from_millis(2));
+        assert_eq!(graphics_wait_for(true, full, Some("off")), full);
+        assert_eq!(graphics_wait_for(true, full, Some("full")), full);
+        assert_eq!(graphics_wait_for(false, full, None), full);
+        assert_eq!(graphics_wait_for(false, full, Some("0")), full);
+        assert_eq!(graphics_wait_for(true, Duration::ZERO, Some("12")), Duration::ZERO);
+    }
+
+    #[test]
+    fn object_shard_index_spreads_aligned_addresses() {
+        let mut seen = [false; OBJECT_SHARDS];
+        for i in 0..64 {
+            let addr = 0x1_0000_0000usize + i * 16;
+            let idx = object_shard_index(addr);
+            assert!(idx < OBJECT_SHARDS);
+            seen[idx] = true;
+        }
+        assert!(seen.iter().all(|&hit| hit));
     }
 }
