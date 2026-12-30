@@ -2404,6 +2404,8 @@ struct GameplayControls {
     sprint_tap_release: bool,
     /// What [`eval_pad`] is told of as a wheel is the phone.
     phone: bool,
+    /// Dedicated roll actions bound for aircraft piloting (`flight_roll_left`, `flight_roll_right`).
+    rolls: [bool; 2],
 }
 
 // Read from the original mask, so swaps and cycles cannot cascade.
@@ -2554,8 +2556,13 @@ fn eval_pad(
     };
     let lt_base = trigger(0);
     let rt_base = trigger(1);
-    let move_left = axis_any(&b.axes[2], &[]);
-    let move_right = axis_any(&b.axes[3], &[]);
+    let roll_axis = |i: usize| {
+        let has_other_roll = gameplay_controls.rolls[i - 2]
+            || b.axes[i].iter().copied().any(|vk| vk != 0 && !yaw_skip.contains(&vk) && b.flight.remaining(vk) != 0);
+        axis_any(&b.axes[i], if piloting && has_other_roll { &yaw_skip } else { &[] })
+    };
+    let move_left = roll_axis(2);
+    let move_right = roll_axis(3);
     let axis = |vks: &[u8]| f32::from(u8::from(vks.iter().copied().any(&held)));
     let move_down = axis(&b.axes[4]);
     let move_up = axis(&b.axes[5]);
@@ -2972,6 +2979,7 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
         gameplay_controls.blocked_triggers = m.triggers.held_over;
     }
     gameplay_controls.phone = phone_up;
+    gameplay_controls.rolls = took.rolls;
     let mut pad = eval_pad(
         b,
         held,
@@ -5569,5 +5577,64 @@ mod tests {
         assert_eq!(off.vehicle.auto_center_key, 0);
         let remapped = decode_bindings("VehicleAutoCenterKey = F9\n").b;
         assert_eq!(remapped.vehicle.auto_center_key, 0x78);
+    }
+
+    #[test]
+    fn aircraft_rudder_skips_roll_only_when_another_roll_key_exists() {
+        let mut b = decode_bindings("").b;
+        b.aircraft_yaw_left = b'A';
+        b.aircraft_yaw_right = b'D';
+        b.axes[2] = vec![b'A'];
+        b.axes[3] = vec![b'D'];
+
+        // Without another roll binding, A/D keep rolling while pressing yaw X/B.
+        let shared = eval_pad(
+            &b,
+            |vk| vk == b'A',
+            ks(b"A"),
+            Seat::AircraftPilot,
+            false,
+            false,
+            UiMode::None,
+            PadState::default(),
+            0,
+            [0.0; 2],
+            GameplayControls::default(),
+        );
+        assert_eq!((shared.buttons & X, shared.left_x), (X, -1.0));
+
+        // When dedicated roll bindings exist via `controls.ini`, A/D yaw without rolling.
+        let separate_action = eval_pad(
+            &b,
+            |vk| vk == b'A',
+            ks(b"A"),
+            Seat::AircraftPilot,
+            false,
+            false,
+            UiMode::None,
+            PadState::default(),
+            0,
+            [0.0; 2],
+            GameplayControls { rolls: [true, true], ..GameplayControls::default() },
+        );
+        assert_eq!((separate_action.buttons & X, separate_action.left_x), (X, 0.0));
+
+        // When another key shares the roll axis, A/D yaw without rolling.
+        b.axes[2].push(b'Q');
+        b.axes[3].push(b'E');
+        let separate_axis = eval_pad(
+            &b,
+            |vk| vk == b'D',
+            ks(b"D"),
+            Seat::AircraftPilot,
+            false,
+            false,
+            UiMode::None,
+            PadState::default(),
+            0,
+            [0.0; 2],
+            GameplayControls::default(),
+        );
+        assert_eq!((separate_axis.buttons & B, separate_axis.left_x), (B, 0.0));
     }
 }

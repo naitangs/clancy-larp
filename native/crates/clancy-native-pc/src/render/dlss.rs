@@ -309,8 +309,53 @@ static LEFT: Mutex<Vec<(Instant, usize, usize)>> = Mutex::new(Vec::new());
 static LEFT_FSR: Mutex<Vec<(Instant, fsr::Context)>> = Mutex::new(Vec::new());
 /// The same of Intel's.
 static LEFT_XESS: Mutex<Vec<xess::Side>> = Mutex::new(Vec::new());
+/// Fast-path flag so per-frame retirement skips locks when no upscaler context is pending release.
+static HAS_RETIRED: AtomicBool = AtomicBool::new(false);
 static NEXT: AtomicUsize = AtomicUsize::new(1);
 static MADE: AtomicU64 = AtomicU64::new(0);
+
+/// Moves ready entries out of `list` under its mutex and returns them so callers drop them after unlocking.
+fn retire_from<T>(list: &Mutex<Vec<(Instant, T)>>, is_ready: impl Fn(&Instant, &T) -> bool) -> (Vec<T>, bool) {
+    let mut ready = Vec::new();
+    let mut guard = list.lock().unwrap_or_else(|e| e.into_inner());
+    let mut i = 0;
+    while i < guard.len() {
+        if is_ready(&guard[i].0, &guard[i].1) {
+            ready.push(guard.swap_remove(i).1);
+        } else {
+            i += 1;
+        }
+    }
+    let remaining = !guard.is_empty();
+    drop(guard);
+    (ready, remaining)
+}
+
+/// Retires idle FSR and XeSS contexts whose grace period has elapsed, dropping them outside every lock.
+pub(super) fn retire_idle() {
+    if !HAS_RETIRED.load(Relaxed) {
+        return;
+    }
+    let mut xess_done = Vec::new();
+    let xess_left = {
+        let mut guard = held(&LEFT_XESS);
+        let mut i = 0;
+        while i < guard.len() {
+            if guard[i].is_gone() {
+                xess_done.push(guard.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        !guard.is_empty()
+    };
+    let (fsr_done, fsr_left) = retire_from(&LEFT_FSR, |since, _| since.elapsed() >= GONE);
+    if !xess_left && !fsr_left {
+        HAS_RETIRED.store(false, Relaxed);
+    }
+    drop(xess_done);
+    drop(fsr_done);
+}
 
 pub(super) fn held<T>(lock: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     lock.lock().unwrap_or_else(|e| e.into_inner())
@@ -363,11 +408,10 @@ extern "system" fn create(context: *mut usize, desc: *const u8, _memory: usize) 
             return UNKNOWN;
         }
         let mut asked = Asked { flags: field(desc, 0x10), most: [field(desc, 0x14), field(desc, 0x18)], ..Asked::default() };
-        held(&LEFT_XESS).retain_mut(|side| !side.is_gone());
+        retire_idle();
         // (The engine begins anew with every reset, which is when another upscaler counts.)
         asked.xess = (upscaler::who() == Who::Xess).then(xess::Side::default);
         if upscaler::who() == Who::Fsr {
-            held(&LEFT_FSR).retain(|(since, _)| since.elapsed() < GONE);
             let device = super::card::get().map(|card| card.device.clone());
             match device.ok_or("there is no card".to_owned()).and_then(|device| fsr::Context::new(&device, desc)) {
                 Ok(context) => asked.fsr = Some(context),
@@ -392,11 +436,19 @@ extern "system" fn destroy(context: *mut usize, _memory: usize) -> u32 {
         Some(asked) => {
             leave(asked.feature);
             leave(asked.rays);
-            held(&LEFT_FSR).extend(asked.fsr.map(|context| (Instant::now(), context)));
-            held(&LEFT_XESS).extend(asked.xess.map(|mut side| {
+            let mut queued = false;
+            if let Some(context) = asked.fsr {
+                held(&LEFT_FSR).push((Instant::now(), context));
+                queued = true;
+            }
+            if let Some(mut side) = asked.xess {
                 side.leave();
-                side
-            }));
+                held(&LEFT_XESS).push(side);
+                queued = true;
+            }
+            if queued {
+                HAS_RETIRED.store(true, Relaxed);
+            }
         }
         None => return WRONG,
     }
@@ -1019,6 +1071,39 @@ mod tests {
         assert_eq!([true, false].map(|auto_exposure| marks(flags, auto_exposure, false)), [1 | 2 | 8 | 64, 1 | 2 | 8]);
         assert_eq!([true, false].map(|auto_exposure| marks(flags, auto_exposure, true)), [1 | 2 | 8; 2]);
         assert_eq!(marks(VECTORS_AT_OUTPUT | VECTORS_JITTERED, false, true), 4);
+    }
+
+    #[test]
+    fn retired_contexts_drop_after_releasing_the_lock() {
+        use std::sync::Arc;
+        type Queue = Arc<Mutex<Vec<(Instant, Probe)>>>;
+        struct Probe {
+            list: Queue,
+            unlocked_on_drop: Arc<AtomicBool>,
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                self.unlocked_on_drop.store(self.list.try_lock().is_ok(), Relaxed);
+                self.dropped.store(true, Relaxed);
+            }
+        }
+        let list: Queue = Arc::new(Mutex::new(Vec::new()));
+        let unlocked = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let kept_unlocked = Arc::new(AtomicBool::new(false));
+        let kept_dropped = Arc::new(AtomicBool::new(false));
+        list.lock().unwrap().push((Instant::now() - GONE - Duration::from_secs(1), Probe { list: list.clone(), unlocked_on_drop: unlocked.clone(), dropped: dropped.clone() }));
+        list.lock().unwrap().push((Instant::now(), Probe { list: list.clone(), unlocked_on_drop: kept_unlocked.clone(), dropped: kept_dropped.clone() }));
+
+        let (ready, remaining) = retire_from(&list, |since, _| since.elapsed() >= GONE);
+        assert!(remaining);
+        assert!(!dropped.load(Relaxed), "item waits for caller drop outside mutex");
+        assert!(!kept_dropped.load(Relaxed));
+        drop(ready);
+        assert!(dropped.load(Relaxed));
+        assert!(unlocked.load(Relaxed), "mutex must not be held during drop");
+        assert!(!kept_dropped.load(Relaxed));
     }
 
     #[test]

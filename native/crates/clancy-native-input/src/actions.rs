@@ -113,6 +113,8 @@ pub(crate) struct Taken {
     /// RT and LT, and the left stick to the side, of a pilot.
     throttle: [f32; 2],
     roll: f32,
+    /// Whether dedicated `flight_roll_left` / `flight_roll_right` bindings exist in `controls.ini`.
+    pub rolls: [bool; 2],
 }
 
 /// Which of the sticks (left, right) the mouse places while a key for that is held.
@@ -174,6 +176,7 @@ pub(crate) fn poll(held: impl Fn(u8) -> bool, focus: &[u8], seat: Seat, world: b
         let [up, down, left, right, fire] = std::array::from_fn(|i| claims(&mut taken, &bound.others[PILOT.start + i]));
         let push = |on| f32::from(u8::from(on));
         (taken.throttle, taken.roll) = ([push(up), push(down)], push(right) - push(left));
+        taken.rolls = [2, 3].map(|i| !bound.others[PILOT.start + i].is_empty());
         buttons |= if fire { RIGHT_SHOULDER } else { 0 };
     }
     if place == 1 && wheel && ways::on("wheel_hold") && held(2) {
@@ -239,5 +242,23 @@ mod tests {
         assert_eq!(on(PadLayout::default()), [Some(X), Some(LEFT_STICK), Some(RIGHT_SHOULDER), None]);
         // Sprint, crouch, jump and reload of the game's layout "Default".
         assert_eq!(on(PadLayout::with_routes(&[(6, 10), (10, 5), (7, 6), (5, 7)])), [Some(crate::pad::A), Some(B), Some(RIGHT_SHOULDER), None]);
+    }
+
+    #[test]
+    fn pilot_rolls_report_bound_roll_actions() {
+        let old_left = BOUND.read().unwrap().others[PILOT.start + 2].clone();
+        let old_right = BOUND.read().unwrap().others[PILOT.start + 3].clone();
+        {
+            let mut b = BOUND.write().unwrap();
+            b.others[PILOT.start + 2] = vec![b'Q'];
+            b.others[PILOT.start + 3] = Vec::new();
+        }
+        let taken = poll(|_| false, &[], Seat::AircraftPilot, true, false);
+        assert_eq!(taken.rolls, [true, false]);
+        {
+            let mut b = BOUND.write().unwrap();
+            b.others[PILOT.start + 2] = old_left;
+            b.others[PILOT.start + 3] = old_right;
+        }
     }
 }

@@ -4,7 +4,7 @@
 //! 256 only. They lie in memory of the card, which the processor reads a thousand times slower than its own, and change seldom: a copy
 //! serves every list until the memory behind it is written again ([`Space::stamp`]).
 
-use std::collections::HashMap;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -17,14 +17,73 @@ const SHARDS: usize = 64;
 const IDLE: u64 = 600;
 /// Memory is taken in pieces of this.
 const CHUNK: u64 = 4 << 20;
+/// Smallest block alignment and buddy order: 256 bytes.
+const MIN_ORDER: u32 = 8;
+/// Number of power-of-two size classes from 256 B up to `CHUNK` (4 MiB).
+const ORDERS: usize = (CHUNK.trailing_zeros() - MIN_ORDER) as usize + 1;
 /// How much of a copy is compared when one is looked at again.
 const LOOK: usize = 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct SlabBlock {
+    chunk: usize,
+    at: u32,
+}
+
+/// Power-of-two buddy allocator over fixed `CHUNK`-sized slabs so freed constant
+/// copies can split for smaller requests and coalesce back into larger ones.
+struct BuddyPool {
+    free: [BTreeSet<SlabBlock>; ORDERS],
+}
+
+impl Default for BuddyPool {
+    fn default() -> Self {
+        Self { free: std::array::from_fn(|_| BTreeSet::new()) }
+    }
+}
+
+impl BuddyPool {
+    fn order_for(size: u32) -> Option<usize> {
+        let rounded = size.max(1 << MIN_ORDER).checked_next_power_of_two()?;
+        let order = (rounded.trailing_zeros() - MIN_ORDER) as usize;
+        (order < ORDERS).then_some(order)
+    }
+
+    fn add_chunk(&mut self, chunk: usize) {
+        self.free[ORDERS - 1].insert(SlabBlock { chunk, at: 0 });
+    }
+
+    fn take(&mut self, size: u32) -> Option<SlabBlock> {
+        let need = Self::order_for(size)?;
+        let from = (need..ORDERS).find(|&o| !self.free[o].is_empty())?;
+        let block = self.free[from].pop_first()?;
+        for cur in (need..from).rev() {
+            let buddy_at = block.at + (1u32 << (MIN_ORDER + cur as u32));
+            self.free[cur].insert(SlabBlock { chunk: block.chunk, at: buddy_at });
+        }
+        Some(block)
+    }
+
+    fn give_back(&mut self, mut block: SlabBlock, size: u32) {
+        let Some(mut order) = Self::order_for(size) else { return };
+        while order + 1 < ORDERS {
+            let buddy = SlabBlock { chunk: block.chunk, at: block.at ^ (1u32 << (MIN_ORDER + order as u32)) };
+            if !self.free[order].remove(&buddy) {
+                break;
+            }
+            block.at = block.at.min(buddy.at);
+            order += 1;
+        }
+        self.free[order].insert(block);
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Place {
     va: u64,
     short: u64,
     cpu: usize,
+    slab: SlabBlock,
 }
 
 struct Copy {
@@ -36,10 +95,8 @@ struct Copy {
 
 #[derive(Default)]
 struct Rooms {
-    free: HashMap<u32, Vec<Place>>,
+    pool: BuddyPool,
     chunks: Vec<Mapped>,
-    /// Of the last chunk.
-    used: u64,
 }
 
 /// Keep each request counter alongside its own lock. Recording threads
@@ -114,18 +171,20 @@ impl Kept {
 
     fn place(&self, room: u32) -> Option<Place> {
         let mut r = locked(&self.rooms);
-        if let Some(p) = r.free.get_mut(&room).and_then(Vec::pop) {
-            return Some(p);
-        }
-        if r.chunks.last().is_none_or(|c| r.used + u64::from(room) > c.bytes) {
-            let chunk = self.space.near(CHUNK).ok()?;
-            r.chunks.push(chunk);
-            r.used = 0;
-        }
-        let (at, chunk) = (r.used, r.chunks.last()?);
-        let place = Place { va: chunk.va + at, short: chunk.short + at, cpu: chunk.cpu + at as usize };
-        r.used += u64::from(room);
-        Some(place)
+        let slab = match r.pool.take(room) {
+            Some(block) => block,
+            None => {
+                BuddyPool::order_for(room)?;
+                let chunk = self.space.near(CHUNK).ok()?;
+                let index = r.chunks.len();
+                r.chunks.push(chunk);
+                r.pool.add_chunk(index);
+                r.pool.take(room)?
+            }
+        };
+        let chunk = r.chunks.get(slab.chunk)?;
+        let at = u64::from(slab.at);
+        Some(Place { va: chunk.va + at, short: chunk.short + at, cpu: chunk.cpu + slab.at as usize, slab })
     }
 
     /// The card's address of a copy of the constants at a title address, a multiple of 256, and its short one. `None`: nobody sees when their
@@ -155,7 +214,7 @@ impl Kept {
         let at = self.place(room)?;
         // SAFETY: as above.
         if !unsafe { self.space.read(address, at.cpu as *mut u8, u64::from(size)) } {
-            locked(&self.rooms).free.entry(room).or_default().push(at);
+            locked(&self.rooms).pool.give_back(at.slab, room);
             return None;
         }
         shard.insert((address, size), Copy { at, room, stamp, used: now });
@@ -186,7 +245,7 @@ impl Kept {
             self.gone.fetch_add(gone.len() as u64, Relaxed);
             let mut r = locked(&self.rooms);
             for (room, at) in gone {
-                r.free.entry(room).or_default().push(at);
+                r.pool.give_back(at.slab, room);
             }
         }
     }
@@ -273,6 +332,33 @@ mod tests {
         // Each once, however often it is asked for.
         assert_eq!((kept.numbers(), locked(&kept.rooms).chunks.len()), ((u64::from(count) - 1, 0, 0), 3));
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn freed_blocks_split_and_merge_across_size_classes() {
+        let mut pool = BuddyPool::default();
+        pool.add_chunk(0);
+
+        // Take 64 KiB and split it down into two 32 KiB halves after returning it.
+        let large = pool.take(64 << 10).expect("64 KiB");
+        assert_eq!(large, SlabBlock { chunk: 0, at: 0 });
+        pool.give_back(large, 64 << 10);
+        assert_eq!(pool.free[ORDERS - 1].len(), 1, "merged back into a full 4 MiB chunk");
+
+        let a = pool.take(32 << 10).expect("32 KiB a");
+        let b = pool.take(32 << 10).expect("32 KiB b");
+        assert_eq!((a.at, b.at), (0, 32 << 10));
+
+        // Return in reverse order; buddies coalesce so a 64 KiB request reuses offset 0.
+        pool.give_back(b, 32 << 10);
+        pool.give_back(a, 32 << 10);
+        let merged = pool.take(64 << 10).expect("reused 64 KiB");
+        assert_eq!(merged, SlabBlock { chunk: 0, at: 0 });
+
+        // Returning the whole block restores a single free chunk across all orders.
+        pool.give_back(merged, 64 << 10);
+        assert_eq!(pool.free[ORDERS - 1].len(), 1);
+        assert!(pool.free[..ORDERS - 1].iter().all(BTreeSet::is_empty));
     }
 
     #[test]

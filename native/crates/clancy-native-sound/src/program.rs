@@ -46,6 +46,10 @@ places! {
     0x11D_4750 [0x48 0x83 0xEC 0x28 0x4C 0x89 0xC0] reverb::begin_room;
     0x116_6020 [0xE9 0xEB 0x9E 0xDD 0x04] reverb::end_room;
     0x4E5_B200 [0x48 0x83 0xEC 0x28 0x48 0x89 0xC8] reverb::give_block;
+
+    // Windows endpoint notifications: device state and default device changes.
+    0x43A_D530 [0x48 0x83 0xEC 0x28 0x41 0x83 0xF8 0x08 0x77 0x17] endpoint::on_device_state;
+    0x43A_D560 [0x48 0x83 0xEC 0x28 0x48 0x81 0xC1 0xE0 0x31 0xFC 0xFF] endpoint::on_default_device;
 }
 
 /// The one call that sets memory aside for the hardware. (Its function is an import's; the caller begins the whole mixer.)
@@ -126,6 +130,8 @@ pub fn streams() -> opus::Table {
 const CHANGED: (usize, [u8; 6]) = (0x43A_D600, [0x8A, 0x81, 0xBB, 0xCE, 0x03, 0x00]);
 /// Where the part the output belongs to is in the engine's object for sound. (The instruction that hands it over to [`ENDPOINT`].)
 const PART: usize = 0x3_CED0;
+/// Where the `IMMNotificationClient` listener sub-object sits inside the engine's object for sound.
+const LISTENER: usize = 0x3_CE20;
 #[cfg(test)]
 const HANDS_OVER: (usize, [u8; 3]) = (0x5C5_9562, [0x48, 0x8D, 0x8E]);
 
@@ -134,6 +140,15 @@ const HANDS_OVER: (usize, [u8; 3]) = (0x5C5_9562, [0x48, 0x8D, 0x8E]);
 pub fn outputs_changed(object: usize) {
     // SAFETY: the engine's function, which Windows' own thread for such messages calls too, and its own object: that is never freed.
     unsafe { std::mem::transmute::<usize, extern "system" fn(usize)>(at(CHANGED.0))(object - PART) };
+}
+
+/// Forwards a filtered `IMMNotificationClient` callback to the engine's output-changed handler.
+pub fn notify_output_changed(listener: usize) {
+    if listener == 0 || BASE.load(Acquire) == 0 {
+        return;
+    }
+    // SAFETY: `listener` is the notification client sub-object within the engine's sound object, which lives for the session.
+    unsafe { std::mem::transmute::<usize, extern "system" fn(usize)>(at(CHANGED.0))(listener.wrapping_sub(LISTENER)) };
 }
 
 /// Which layout of loudspeakers the engine mixes for: a number of its own.

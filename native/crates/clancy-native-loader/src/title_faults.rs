@@ -184,14 +184,24 @@ fn context_free(ctx: &CONTEXT) -> bool {
         && u64::from_le_bytes(head) & 0xffff_ffff != NONE_FREE
 }
 
-static PLACES: [Place; 29] = [
+/// Whether `0x56_edab` was called from one of the callers that treat kind `0xff` as "none".
+/// Pack registration must stay a crash rather than indexing out of bounds.
+fn none_is_an_answer(ctx: &CONTEXT) -> bool {
+    const CALLERS: [(u64, usize); 2] = [(0x38, 0x258_e252), (0xc8, 0x1de_eaef)];
+    CALLERS.into_iter().any(|(offset, ret)| {
+        let expected = ctx.Rip.wrapping_add(ret as u64).wrapping_sub(0x56_edab);
+        number::<8>(ctx.Rsp.wrapping_add(offset)).is_some_and(|bytes| u64::from_le_bytes(bytes) == expected)
+    })
+}
+
+static PLACES: [Place; 31] = [
     // The kind of a streamed object: three tables are asked for its number, and only the first two answers are tested.
     // Met at the end of the loading, on some PCs at every start. The caller asks a table with the kind; 255 is the one
     // number that table answers "none" for, and the caller then leaves by its own way out.
     Place {
         name: "kind",
         at: 0x56_edab,
-        fault: reads(rax, 0xe),
+        fault: Fault::ReadsWhere { register: rax, field: 0xe, so: none_is_an_answer },
         answer: Answer::At(0x56_edae, Some(0xff)),
         code: &[
             (0x56_eda1, Code::new(23, 0x6fbc_1b16_733c_4bdc)),
@@ -434,6 +444,24 @@ static PLACES: [Place; 29] = [
             (0x4ba_e5ff, Code::new(6, 0x9397_ec04_b950_36fa)),
         ],
         what: "a thread came to help with moving bodies when that work was over and gone: it leaves again",
+    },
+    // Walking an attachment chain whose final parent lost its object: zeroes end the walk cleanly.
+    Place {
+        name: "chain",
+        at: 0x73_6546,
+        fault: reads(rax, 0x1a),
+        answer: Answer::Instead(&ZEROS),
+        code: &[(0x73_6546, Code::new(4, 0x33f9_682b_7065_05d9))],
+        what: "the last parent in an attachment chain lost its object: the walk ends",
+    },
+    // Reading a streamed object's size when it belongs to none of the three streaming tables: size 0.
+    Place {
+        name: "kind",
+        at: 0x28c_debd,
+        fault: reads(rax, 0xf),
+        answer: Answer::Instead(&ZEROS),
+        code: &[(0x28c_deb8, Code::new(13, 0x10f0_261d_d730_6937))],
+        what: "a streamed object is in none of the three tables when reading its size: size 0",
     },
 ];
 
@@ -738,7 +766,43 @@ mod tests {
 
     #[test]
     fn an_object_of_no_known_kind_has_the_title_s_kind_for_none() {
-        assert_eq!(goes_on(0x56_edab), (0x56_edae, 0xff));
+        for offset in [0x38usize, 0xc8] {
+            let ret = match offset {
+                0x38 => 0x258_e252usize,
+                _ => 0x1de_eaefusize,
+            };
+            let mut stack = [0u64; 0x100 / 8];
+            stack[offset / 8] = (BASE_AT + ret) as u64;
+            let (fault, mut ctx) = faulting(place(0x56_edab));
+            ctx.Rsp = stack.as_ptr() as u64;
+            assert!(answer(place(0x56_edab), BASE_AT, &fault, &mut ctx, there));
+            assert_eq!((ctx.Rip as usize - BASE_AT, ctx.Rax), (0x56_edae, 0xff));
+        }
+    }
+
+    #[test]
+    fn a_pack_itself_without_a_kind_stays_a_crash() {
+        let mut stack = [0u64; 0x100 / 8];
+        stack[0x38 / 8] = (BASE_AT + 0x123_4567) as u64;
+        stack[0xc8 / 8] = (BASE_AT + 0x123_4567) as u64;
+        let (fault, mut ctx) = faulting(place(0x56_edab));
+        ctx.Rsp = stack.as_ptr() as u64;
+        assert!(!answer(place(0x56_edab), BASE_AT, &fault, &mut ctx, there));
+        assert_eq!(ctx.Rip as usize - BASE_AT, 0x56_edab);
+    }
+
+    #[test]
+    fn the_last_of_a_chain_without_its_object_ends_it() {
+        let (at, ptr) = goes_on(0x73_6546);
+        assert_eq!(at, 0x73_6546);
+        assert_eq!(ptr, ZEROS.0.as_ptr() as u64);
+    }
+
+    #[test]
+    fn an_object_in_no_table_has_no_size() {
+        let (at, ptr) = goes_on(0x28c_debd);
+        assert_eq!(at, 0x28c_debd);
+        assert_eq!(ptr, ZEROS.0.as_ptr() as u64);
     }
 
     /// The list of contacts is gone: the two that ask for the ground answer no, the search its first place.
@@ -969,7 +1033,8 @@ mod tests {
     #[test]
     fn the_places_to_leave_alone_go_by_their_names() {
         assert_eq!(skipped(""), (0, vec![]));
-        assert_eq!(skipped(" Kind, ,nothing"), (1, vec!["nothing"]));
+        let kind_mask = PLACES.iter().enumerate().filter(|(_, p)| p.name == "kind").fold(0u64, |m, (i, _)| m | (1 << i));
+        assert_eq!(skipped(" Kind, ,nothing"), (kind_mask, vec!["nothing"]));
         assert!(PLACES.len() <= 64, "a bit each");
         for (i, place) in PLACES.iter().enumerate() {
             assert!(PLACES[..i].iter().all(|other| other.at != place.at), "{:#x} twice", place.at);

@@ -13,17 +13,17 @@
 //! another program had the right output for itself and gives it back. So somebody here tells the engine then ([`watch`]).
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::Media::Audio::{
-    AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, IAudioClient, IMMDevice, IMMDeviceEnumerator, ISpatialAudioClient, MMDeviceEnumerator, eRender,
+    AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, IAudioClient, IMMDevice, IMMDeviceEnumerator, ISpatialAudioClient, MMDeviceEnumerator, eConsole, eRender,
 };
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
 use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, STGM_READ};
 use windows::Win32::System::Variant::{VT_LPWSTR, VT_UI4};
-use windows::core::{GUID, HSTRING, Interface};
+use windows::core::{GUID, HSTRING, Interface, PCWSTR};
 
 use crate::{guard, lock, program};
 
@@ -77,6 +77,7 @@ unsafe fn begin_with(engines: Begin, this: *mut c_void, output: *mut c_void, wor
         if let Some(named) = named {
             guard((), || {
                 let (output, _) = look_at(named);
+                set_active_output(output.id.clone());
                 tracing::info!("sound: {} (form {:?}, {} spatial formats): {}", output.name(), output.form, output.formats, layout(there, program::layout()));
             });
         }
@@ -92,6 +93,87 @@ unsafe fn begin_with(engines: Begin, this: *mut c_void, output: *mut c_void, wor
         FAILED.store(0, Relaxed);
     }
     answer
+}
+
+/// The Windows endpoint ID currently carrying active playback, if known.
+static ACTIVE_OUTPUT: Mutex<Option<String>> = Mutex::new(None);
+
+fn set_active_output(id: Option<String>) {
+    *lock(&ACTIVE_OUTPUT) = id;
+}
+
+fn active_output() -> Option<String> {
+    lock(&ACTIVE_OUTPUT).clone()
+}
+
+/// Optional escape hatch to restore legacy behavior that restarts playback on any endpoint notification.
+fn restart_any() -> bool {
+    static ANY: OnceLock<bool> = OnceLock::new();
+    *ANY.get_or_init(|| std::env::var("CLANCY_AUDIO_RESTART_ANY").ok().is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES")))
+}
+
+fn should_restart_on_state(active: Option<&str>, changed_id: Option<&str>, new_state: u32, restart_any: bool) -> bool {
+    if new_state > 8 {
+        return false;
+    }
+    if restart_any {
+        return true;
+    }
+    match active {
+        None => new_state == DEVICE_STATE_ACTIVE.0,
+        Some(active_id) => {
+            new_state != DEVICE_STATE_ACTIVE.0 && changed_id.is_none_or(|id| id.eq_ignore_ascii_case(active_id))
+        }
+    }
+}
+
+fn should_restart_on_default(active: Option<&str>, flow: u32, role: u32, default_id: Option<&str>, restart_any: bool) -> bool {
+    if restart_any {
+        return true;
+    }
+    if flow != eRender.0 as u32 || role != eConsole.0 as u32 {
+        return false;
+    }
+    match active {
+        None => true,
+        Some(active_id) => default_id.is_none_or(|id| !id.eq_ignore_ascii_case(active_id)),
+    }
+}
+
+/// Replacement for `IMMNotificationClient::OnDeviceStateChanged`: ignores unrelated device changes.
+///
+/// # Safety
+/// Called by Windows MMDevice notification thread with a valid listener pointer and optional UTF-16 device ID.
+pub unsafe extern "system" fn on_device_state(this: *mut c_void, device_id: PCWSTR, new_state: u32) -> i32 {
+    guard((), || {
+        // SAFETY: Windows passes either null or a NUL-terminated UTF-16 string for the duration of the callback.
+        let changed_id = unsafe { (!device_id.is_null()).then(|| device_id.to_string().ok()).flatten() };
+        let active = active_output();
+        if should_restart_on_state(active.as_deref(), changed_id.as_deref(), new_state, restart_any()) {
+            program::notify_output_changed(this as usize);
+        } else {
+            tracing::debug!("sound: ignoring unrelated device state change (state={new_state}, id={changed_id:?})");
+        }
+    });
+    0
+}
+
+/// Replacement for `IMMNotificationClient::OnDefaultDeviceChanged`: ignores non-render, non-console, or redundant updates.
+///
+/// # Safety
+/// Called by Windows MMDevice notification thread with a valid listener pointer and optional UTF-16 device ID.
+pub unsafe extern "system" fn on_default_device(this: *mut c_void, flow: u32, role: u32, default_id: PCWSTR) -> i32 {
+    guard((), || {
+        // SAFETY: Windows passes either null or a NUL-terminated UTF-16 string for the duration of the callback.
+        let new_default = unsafe { (!default_id.is_null()).then(|| default_id.to_string().ok()).flatten() };
+        let active = active_output();
+        if should_restart_on_default(active.as_deref(), flow, role, new_default.as_deref(), restart_any()) {
+            program::notify_output_changed(this as usize);
+        } else {
+            tracing::debug!("sound: ignoring unrelated default device change (flow={flow}, role={role}, id={new_default:?})");
+        }
+    });
+    0
 }
 
 // ---- Who tells the engine that it could begin again --------------------------------------------------------------------------------------
@@ -327,6 +409,7 @@ fn elsewhere(named: Option<&IMMDevice>, worn: u32, switch: *mut u8, begin: &dyn 
             if yes(answer) {
                 tracing::info!("sound: plays on {} in stereo", output.name());
                 stereo_for(&output);
+                set_active_output(output.id.clone());
                 return (answer, Now::Plays);
             }
         }
@@ -338,6 +421,7 @@ fn elsewhere(named: Option<&IMMDevice>, worn: u32, switch: *mut u8, begin: &dyn 
             if say {
                 tracing::warn!("sound: Windows does not tell which other outputs there are: {e}");
             }
+            set_active_output(None);
             return (0, Now::Silent);
         }
     };
@@ -355,6 +439,7 @@ fn elsewhere(named: Option<&IMMDevice>, worn: u32, switch: *mut u8, begin: &dyn 
         }
         if yes(answer) {
             tracing::info!("sound: plays on {} instead (form {:?}, worn on the head: {})", output.name(), output.form, yes(worn));
+            set_active_output(output.id.clone());
             // (Only what is in the way of the right one can go.)
             let right = failed.filter(|_| named.is_some_and(|named| !lets_others(named)));
             return (answer, right.map_or(Now::Plays, Now::Elsewhere));
@@ -363,6 +448,7 @@ fn elsewhere(named: Option<&IMMDevice>, worn: u32, switch: *mut u8, begin: &dyn 
     if say {
         tracing::error!("sound: none of {} outputs has spatial sound: the game is silent until one has", outputs.len());
     }
+    set_active_output(None);
     (0, Now::Silent)
 }
 
@@ -434,6 +520,31 @@ mod tests {
 
     fn output(id: &str, form: Option<u32>, formats: u32) -> Output {
         Output { id: Some(id.into()), name: None, form, formats }
+    }
+
+    #[test]
+    fn unrelated_device_events_do_not_restart_active_output() {
+        let active = Some("{OUTPUT-MAIN}");
+        assert!(!should_restart_on_state(active, Some("{OTHER-PAD}"), 8, false));
+        assert!(!should_restart_on_state(active, Some("{OTHER-PAD}"), 1, false));
+        assert!(!should_restart_on_state(active, Some("{output-main}"), 1, false));
+        assert!(should_restart_on_state(active, Some("{output-main}"), 8, false));
+        assert!(should_restart_on_state(active, None, 4, false));
+        assert!(should_restart_on_state(None, Some("{NEW-SPK}"), 1, false));
+        assert!(!should_restart_on_state(None, Some("{NEW-SPK}"), 8, false));
+        assert!(!should_restart_on_state(active, Some("{OUTPUT-MAIN}"), 9, false));
+        assert!(should_restart_on_state(active, Some("{OTHER-PAD}"), 8, true));
+
+        let render = eRender.0 as u32;
+        let capture = 1u32;
+        let console = eConsole.0 as u32;
+        let comms = 2u32;
+        assert!(!should_restart_on_default(active, capture, console, Some("{MIC}"), false));
+        assert!(!should_restart_on_default(active, render, comms, Some("{HEADSET}"), false));
+        assert!(!should_restart_on_default(active, render, console, Some("{output-main}"), false));
+        assert!(should_restart_on_default(active, render, console, Some("{HDMI}"), false));
+        assert!(should_restart_on_default(None, render, console, Some("{HDMI}"), false));
+        assert!(should_restart_on_default(active, capture, comms, Some("{MIC}"), true));
     }
 
     #[test]
