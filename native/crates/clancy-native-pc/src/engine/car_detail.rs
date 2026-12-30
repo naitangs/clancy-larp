@@ -10,11 +10,30 @@ pub const LEAST: f32 = 0.1;
 pub const MOST: f32 = 1.5;
 
 static SHARE: AtomicU32 = AtomicU32::new(1f32.to_bits());
+static PLAYER: AtomicU32 = AtomicU32::new(1f32.to_bits());
+static PRESSURE: AtomicU32 = AtomicU32::new(1f32.to_bits());
+
+fn refresh() {
+    let player = f32::from_bits(PLAYER.load(std::sync::atomic::Ordering::Acquire));
+    let pressure = f32::from_bits(PRESSURE.load(std::sync::atomic::Ordering::Acquire));
+    let effective = (player * pressure).clamp(LEAST, MOST);
+    SHARE.store(effective.to_bits(), Release);
+}
 
 /// The distance as a share of the engine's own (none: its own).
 pub fn set(asked: Option<f32>) {
     let share = asked.filter(|s| s.is_finite()).map_or(1.0, |s| s.clamp(LEAST, MOST));
-    SHARE.store(share.to_bits(), Release);
+    PLAYER.store(share.to_bits(), Release);
+    refresh();
+}
+
+/// Dynamic memory-pressure scale (clamped to `0.5..=1.0`, composed with the player's share).
+pub(crate) fn set_pressure(scale: f32) {
+    if !scale.is_finite() {
+        return;
+    }
+    PRESSURE.store(scale.clamp(0.5, 1.0).to_bits(), Release);
+    refresh();
 }
 
 super::crowds::times! {
@@ -53,6 +72,16 @@ mod tests {
         set(Some(f32::NAN));
         is(0.8);
         set(Some(0.25));
+        set(None);
+        is(0.8);
+        set(Some(0.8));
+        set_pressure(0.7);
+        is(0.8 * 0.8 * 0.7);
+        set_pressure(f32::NAN);
+        is(0.8 * 0.8 * 0.7);
+        set_pressure(0.1);
+        is(0.8 * 0.8 * 0.5);
+        set_pressure(1.0);
         set(None);
         is(0.8);
     }

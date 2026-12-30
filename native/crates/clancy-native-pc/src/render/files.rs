@@ -1180,6 +1180,11 @@ impl Files {
         slow::locked(&self.books, On::TextureBooks)
     }
 
+    /// Locks the books for foreground callers, lending priority rank to background texture workers if contended.
+    fn books_lending(&self) -> MutexGuard<'_, Books> {
+        slow::locked_lending(&self.books, On::TextureBooks, || self.ranks.lend())
+    }
+
     /// Counts something that should not be, and says the first of its kind whole.
     fn odd(&self, what: &'static str, whole: impl FnOnce() -> String) {
         let n = {
@@ -1494,7 +1499,7 @@ impl Files {
     pub(crate) fn plain(&self, address: u64, desc: &[u32; 14]) -> Option<u64> {
         let key = tiles::key(desc);
         let layout = self.layout(&key).filter(|_| address != 0)?;
-        let mut books = self.books();
+        let mut books = self.books_lending();
         let handle = match books.plain.get(&(address, key)) {
             Some(&handle) => handle,
             None => {
@@ -1516,7 +1521,7 @@ impl Files {
 
     /// The same if somebody asked for it before.
     pub(crate) fn known(&self, address: u64, desc: &[u32; 14]) -> Option<u64> {
-        self.books().plain.get(&(address, tiles::key(desc))).copied()
+        self.books_lending().plain.get(&(address, tiles::key(desc))).copied()
     }
 
     /// What lies in the title's memory now is on its way to the card: at once, or behind the one that is. (One nobody has begun to read yet takes
@@ -2001,7 +2006,7 @@ impl Files {
     pub(crate) fn now(&self, handle: u64, words: Option<&[u32; 10]>, limit: Duration) -> Option<FileTexture> {
         let mut first = None;
         let mut ready = || {
-            let mut books = self.books();
+            let mut books = self.books_lending();
             let Some(r) = books.get(handle) else { return true };
             let first = *first.get_or_insert(r.came);
             // (One the title writes faster than it is brought: the next may have been read before the last write, the one behind it was not.)
@@ -2233,7 +2238,7 @@ impl Files {
     }
 
     pub(super) fn release(&self, handle: u64) {
-        let gone = self.books().remove(handle, self.frame.load(Relaxed));
+        let gone = self.books_lending().remove(handle, self.frame.load(Relaxed));
         match gone {
             Some(r) => {
                 self.counts.released.fetch_add(1, Relaxed);
@@ -2355,7 +2360,7 @@ impl Files {
     pub(super) fn memory_written(&self, address: u64) {
         let mut told = Vec::new();
         {
-            let mut books = self.books();
+            let mut books = self.books_lending();
             let all: Vec<u64> = books.plain.range((address, [0; 14])..=(address, [u32::MAX; 14])).map(|(_, &h)| h).collect();
             for handle in all {
                 let Some(r) = books.get(handle) else { continue };

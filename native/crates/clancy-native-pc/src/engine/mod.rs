@@ -8,6 +8,9 @@ use std::sync::atomic::AtomicUsize;
 use clancy_native_game::hooks::{Function, Hooks};
 
 pub(crate) mod bones;
+mod beside;
+mod image;
+mod patch_pair;
 mod joinwake;
 mod futex;
 mod spins;
@@ -162,6 +165,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     let hooks = places()?;
     // SAFETY: by contract.
     unsafe {
+        threads::activate(base)?;
         ray_scene::install(base);
         ranges::install(base, hooks)?;
         tables::install(base, hooks)?;
@@ -172,10 +176,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         joinwake::install(crate::title::BUILD, base);
         jobs::install(base)?;
         job_share::install(base);
-        // (The lighting in parts comes with an order of its own.)
-        if !split::active() {
-            order::install(base, hooks)?;
-        }
+        order::install(base, hooks)?;
         effects::install(base)?;
         first_person::install(base, hooks)?;
         view_angle::install(base)?;

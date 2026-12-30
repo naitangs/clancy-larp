@@ -425,6 +425,21 @@ pub(crate) fn is_one(key: &str) -> bool {
     SETTINGS.iter().any(|d| d.key == key)
 }
 
+/// The current numeric value of a setting, if loaded.
+pub(crate) fn value_of(key: &str) -> Option<f64> {
+    STATE.lock().unwrap_or_else(PoisonError::into_inner).as_ref()?.opts.iter().find(|o| o.def.key == key).and_then(Opt::value)
+}
+
+/// Whether the title should start with asynchronous compute enabled.
+pub(crate) fn begins_async() -> bool {
+    if std::env::var("CLANCY_ASYNC_COMPUTE")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    {
+        return false;
+    }
+    value_of("async_compute_enabled").is_none_or(|v| v != 0.0)
+}
+
 /// Beside the settings: the next start writes down what the card is at.
 fn watch(path: &Path) -> PathBuf {
     path.with_file_name("watch-the-card.txt")

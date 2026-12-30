@@ -105,6 +105,22 @@ pub(super) fn locked<T>(books: &std::sync::Mutex<T>, on: On) -> std::sync::Mutex
     }
 }
 
+/// Locks books, calling `lend` before blocking so background workers can temporarily receive a priority boost.
+#[inline]
+pub(super) fn locked_lending<T, G>(books: &std::sync::Mutex<T>, on: On, lend: impl FnOnce() -> G) -> std::sync::MutexGuard<'_, T> {
+    match books.try_lock() {
+        Ok(books) => books,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let began = Instant::now();
+            let _lent = lend();
+            let books = books.lock().unwrap_or_else(|e| e.into_inner());
+            spent(on, began.elapsed());
+            books
+        }
+    }
+}
+
 /// How long since the start, of each kind (nanoseconds, all threads together).
 pub(super) fn sums() -> [u64; KINDS] {
     SPENT.each_ref().map(|[all, _]| all.load(Relaxed))

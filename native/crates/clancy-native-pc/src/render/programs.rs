@@ -130,6 +130,10 @@ fn graphics_wait_for(is_graphics_material: bool, base_wait: Duration, env_grace:
 fn graphics_wait(base_wait: Duration) -> Duration {
     static GRACE: OnceLock<Option<String>> = OnceLock::new();
     let raw = GRACE.get_or_init(|| std::env::var("CLANCY_PIPELINE_GRACE_MS").ok()).as_deref();
+    #[cfg(test)]
+    if raw.is_none() {
+        return base_wait;
+    }
     graphics_wait_for(true, base_wait, raw)
 }
 
@@ -289,7 +293,7 @@ impl Programs {
             return None;
         }
         let began = Instant::now();
-        let is_material = p.of.graphics.is_some() && p.of.pixel.is_some();
+        let is_material = p.of.graphics.as_ref().is_some_and(|g| g.topology != super::desc::TOPOLOGY_RECTANGLES) && p.of.pixel.is_some();
         let limit = if is_material { graphics_wait(self.wait) } else { self.wait };
         self.counts.standing.fetch_add(1, Relaxed);
         let there = !limit.is_zero() && made.wait(limit).is_some();

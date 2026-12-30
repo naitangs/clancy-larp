@@ -47,9 +47,11 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::{OnceLock, RwLock};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use clancy_native_game::subrender::{Act, By, Fill, Subrender, Table};
+use clancy_native_game::subrender::{Act, By, Fill, Site, Subrender, Table};
+
+use super::{beside, patch_pair::SavedPatch};
 
 /// The build's recording threads, and the elements it has by slot.
 const BUILT: usize = 5;
@@ -61,17 +63,28 @@ struct Live {
     homes: Vec<usize>,
     /// The index bytes of the threads added.
     added: &'static [u8],
+    /// The adapter check made at activation, even when lending was explicitly requested.
+    discrete: bool,
 }
 
 static LIVE: OnceLock<Live> = OnceLock::new();
 
-/// See [`one_queue`].
-static ONE_QUEUE: AtomicBool = AtomicBool::new(false);
+// Moving arrays runs alongside device creation. Defer activation until the selected adapter is known.
+static PREPARED: std::sync::Mutex<Option<Live>> = std::sync::Mutex::new(None);
 
-/// Async compute was switched off with the threads: all the title draws and computes goes to the graphics queue. For good, once [`recording_threads`]
-/// is through; `false` where the title keeps its own threads.
+// Only used to decide whether expansion precludes async compute.
+// A pool with lent contexts still supports the title's switch.
+static FORCES_SYNC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Async compute was switched off with the threads: all work goes to the graphics queue.
+/// Remains `false` when lending async contexts through [`beside`].
 pub(crate) fn one_queue() -> bool {
-    ONE_QUEUE.load(Ordering::Relaxed)
+    FORCES_SYNC.load(Ordering::Acquire)
+}
+
+#[allow(dead_code)]
+pub(crate) fn expanded() -> bool {
+    FORCES_SYNC.load(Ordering::Acquire)
 }
 
 /// The element of an added thread (its number among the added ones, its
@@ -101,6 +114,11 @@ fn room(t: &Table, highest: u8) -> usize {
 }
 
 impl Live {
+    #[allow(dead_code)]
+    fn discrete_lending_workers(&self, published: bool) -> Option<usize> {
+        (self.discrete && published).then_some(BUILT + self.added.len())
+    }
+
     /// Calls `each` with the address of every added thread's element in
     /// every row of array `i`, and of the build's last element in that row.
     fn added_elements(&self, i: usize, mut each: impl FnMut(usize, usize)) {
@@ -116,7 +134,7 @@ impl Live {
 }
 
 const SHARDS: usize = 64;
-const TRACK_CACHE_LEN: usize = 256;
+const TRACK_CACHE_LEN: usize = 1024;
 const VIEW_CACHE_LEN: usize = 64;
 
 #[derive(Default)]
@@ -289,6 +307,18 @@ mod tests {
     }
 
     #[test]
+    fn larger_cache_separates_records_that_shared_a_slot() {
+        TRACK_CACHE.with(|cache| assert_eq!(size_of_val(cache), 16 << 10));
+        let entries = (1..=4096).map(|i| i * 64);
+        let mut slots = [false; TRACK_CACHE_LEN];
+        for entry in entries {
+            let slot = cache_slot((entry >> 4) as u64, TRACK_CACHE_LEN);
+            slots[slot] = true;
+        }
+        assert!(slots.into_iter().all(|used| used));
+    }
+
+    #[test]
     fn default_recording_workers_scale_without_oversubscribing_six_core_cpus() {
         // <= 12T (4C/8T, 6C/12T, 6P+8E bound) -> 6 recording threads; 16T+ -> 8.
         assert_eq!(default_workers(8, 8), Some(6));
@@ -306,6 +336,37 @@ mod tests {
         assert_eq!(resolve_workers(Some("12"), 8, 12), Some(8));
         assert_eq!(resolve_workers(Some("bad"), 8, 12), Some(6));
         assert_eq!(resolve_workers(None, 8, 12), Some(6));
+    }
+
+    #[test]
+    fn lending_scales_with_the_frame_pool_and_honours_explicit_counts() {
+        for auto in [None, Some("auto"), Some(""), Some("bad")] {
+            assert_eq!([8, 12, 13, 14, 16, 24].map(|n| workers(auto, true, true, 8, n)), [6, 6, 6, 7, 7, 7].map(Some));
+            assert_eq!(workers(auto, true, false, 8, 24), None);
+            assert_eq!(workers(auto, false, false, 8, 24), Some(8));
+        }
+        assert_eq!([Some("8"), Some(" 6 "), Some("5")].map(|asked| workers(asked, true, true, 8, 24)), [Some(8), Some(6), None]);
+        assert_eq!(workers(None, true, true, 5, 24), None);
+        assert_eq!(workers(None, true, true, 6, 24), Some(6));
+        let t = &super::super::places().unwrap().subrender.unwrap().beside;
+        assert_eq!(kinds(t, None, true), Some(vec![0x5c43]));
+        assert_eq!(kinds(t, None, false), None);
+        assert_eq!(kinds(t, Some("on"), false), Some(vec![t.all_kinds]));
+        for off in ["0", " OFF ", "bad mask"] {
+            assert_eq!(kinds(t, Some(off), true), None);
+        }
+    }
+
+    #[test]
+    fn lighting_uses_the_activated_adapter_and_only_published_lending_contexts() {
+        let table = super::super::places().unwrap().subrender.unwrap();
+        for workers in [6, 7] {
+            let mut live = Live { table, base: 0, homes: Vec::new(), added: &table.added[..workers - BUILT], discrete: false };
+            assert_eq!(live.discrete_lending_workers(true), None, "forcing lending on UMA cannot enable automatic splitting");
+            live.discrete = true;
+            assert_eq!(live.discrete_lending_workers(false), None, "private or failed installation");
+            assert_eq!(live.discrete_lending_workers(true), Some(workers));
+        }
     }
 }
 
@@ -860,16 +921,48 @@ fn resolve_workers(asked: Option<&str>, most: usize, logical_frame_threads: usiz
     }
 }
 
-/// The recording threads to run, if more than the build's: what
-/// `CLANCY_SUBRENDER_WORKERS` asks for, else [`default_workers`] for the
-/// effective title/frame processor pool.
-fn asked(most: usize) -> Option<usize> {
-    let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
-    resolve_workers(std::env::var("CLANCY_SUBRENDER_WORKERS").ok().as_deref(), most, logical)
+/// The recording threads to run when async compute context lending is active
+/// or disabled. On discrete adapters with lending, reserves 3-5 slots out of the
+/// engine's 12 context slots so the render thread, recording threads, and lent
+/// async compute contexts all fit without disabling async compute.
+fn workers(asked: Option<&str>, asynchronous: bool, lend: bool, most: usize, logical: usize) -> Option<usize> {
+    if !asynchronous || is_count(asked) {
+        return resolve_workers(asked, most, logical);
+    }
+    if !lend || most <= BUILT {
+        return None;
+    }
+    let count = (logical / 2).clamp(BUILT + 1, most.min(7));
+    if let Some(text) = asked.filter(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("auto")) {
+        tracing::warn!("recording threads: invalid CLANCY_SUBRENDER_WORKERS={text}, using {count}");
+    }
+    Some(count)
+}
+
+fn kinds(table: &clancy_native_game::subrender::Beside, asked: Option<&str>, discrete: bool) -> Option<Vec<u32>> {
+    match asked {
+        None => discrete.then(|| vec![table.good_kinds]),
+        Some(text) => {
+            let masks = beside::asked(text, table.all_kinds);
+            if masks.is_none() && !matches!(text.trim().to_ascii_lowercase().as_str(), "" | "0" | "off") {
+                tracing::warn!("recording threads: invalid CLANCY_NATIVE_BESIDE={text}, keeping private contexts");
+            }
+            masks
+        }
+    }
+}
+
+fn is_count(asked: Option<&str>) -> bool {
+    asked.is_some_and(|text| text.trim().parse::<usize>().is_ok())
+}
+
+/// Whether somebody asked for a number of recording threads.
+pub(crate) fn counted() -> bool {
+    is_count(std::env::var("CLANCY_SUBRENDER_WORKERS").ok().as_deref())
 }
 
 /// Gives the title in the image at `base` the recording threads
-/// [`asked`] says, if it is a build we have the table
+/// requested, if it is a build we have the table
 /// for. Call before any other hook is placed (a detour's moved
 /// instructions would keep an address this aims elsewhere) and before the
 /// title runs.
@@ -879,9 +972,15 @@ pub fn recording_threads(base: usize) {
         return;
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(clancy_native_loader::MAX_ADDED)).min(8)) else { return };
+    let most = (BUILT + s.added.len().min(clancy_native_loader::MAX_ADDED)).min(8);
+    let asked = std::env::var("CLANCY_SUBRENDER_WORKERS").ok();
+    let asynchronous = crate::settings::begins_async();
+    let option = std::env::var("CLANCY_NATIVE_BESIDE").ok();
+    let lend = asynchronous && kinds(&s.beside, option.as_deref(), true).is_some();
+    let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
+    let Some(threads) = workers(asked.as_deref(), asynchronous, lend, most, logical) else { return };
     let added = &s.added[..threads - BUILT];
-    let Some(tls) = clancy_native_loader::title_tls_index() else {
+    if clancy_native_loader::title_tls_index().is_none() {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
         return;
     };
@@ -904,7 +1003,53 @@ pub fn recording_threads(base: usize) {
     };
     let sites: u32 = s.tables.iter().map(|t| t.sites).sum();
     tracing::debug!("hook: recording threads: {} arrays moved, {sites} instructions aimed at them", s.tables.len());
-    let live = LIVE.get_or_init(|| Live { table: s, base, homes, added });
+    *PREPARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Live { table: s, base, homes, added, discrete: false });
+}
+
+/// Device creation and array relocation have both completed. DXGI exposes a non-local
+/// video memory budget on discrete adapters. On UMA or a failed query keep private contexts.
+///
+/// # Safety
+/// The same verified image as recording_threads, before the title runs.
+pub(super) unsafe fn activate(base: usize) -> Result<(), String> {
+    // SAFETY: the same verified, idle image. Resolve lending before deciding which pool will split.
+    unsafe { activate_prepared(base)? };
+    if active_pool().is_none() && super::split::wanted() {
+        install_split_on_built(base);
+    }
+    Ok(())
+}
+
+/// # Safety
+/// As for [`activate`].
+unsafe fn activate_prepared(base: usize) -> Result<(), String> {
+    let Some(mut live) = PREPARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() else { return Ok(()) };
+    if live.base != base {
+        return Err("recording threads: another image was prepared".into());
+    }
+    let (s, added) = (live.table, live.added);
+    let threads = BUILT + added.len();
+    let tls = clancy_native_loader::title_tls_index().ok_or("recording threads: lost the title's TLS index")?;
+    let may = if crate::settings::begins_async() {
+        let option = std::env::var("CLANCY_NATIVE_BESIDE").ok();
+        live.discrete = crate::render::figures::memory().is_some_and(|[_, [_, non_local]]| non_local != 0);
+        kinds(&s.beside, option.as_deref(), live.discrete)
+    } else {
+        None
+    };
+    if may.is_none() && crate::settings::begins_async() && !counted() {
+        tracing::info!("recording threads: keeping the title's five private async contexts");
+        return Ok(());
+    }
+    if may.is_some() {
+        let phases = super::known(super::places()?.render_phases.as_ref(), "the recording jobs")?;
+        if let Err(why) = beside::verify(base, s, &phases.ring.take) {
+            tracing::warn!("recording threads: {why}, keeping the title's five private async contexts");
+            return Ok(());
+        }
+    }
+    LIVE.set(live).map_err(|_| "recording threads: already installed")?;
+    let live = LIVE.get().ok_or("recording threads: lost what was just installed")?;
     for (i, t) in s.tables.iter().enumerate() {
         if t.fill == Fill::Ones {
             // SAFETY: elements of an array of ours.
@@ -912,21 +1057,99 @@ pub fn recording_threads(base: usize) {
         }
     }
 
-    match place(s, base, tls, threads) {
-        Ok(replayed) => {
-            ONE_QUEUE.store(true, Ordering::Relaxed);
-            tracing::info!("recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off");
-            if super::split::wanted() {
-                super::split::install(crate::title::BUILD, s, base, threads);
-            }
+    if let Err(why) = place(s, base, tls) {
+        tracing::warn!("recording threads: {why}, keeping the title's {BUILT}");
+        return Ok(());
+    }
+    let mut saved = Vec::new();
+    let commit = || -> Result<_, String> {
+        // SAFETY: verified idle image. Save each successful change before attempting the next.
+        let sender = may.map(|masks| unsafe { beside::install(&s.beside, base, threads, masks, &mut saved) }).transpose()?;
+        let mut patch = |site: &Site, last: &[u8]| -> Result<(), String> {
+            let mut bytes = site.old.to_vec();
+            let at = bytes.len() - last.len();
+            bytes[at..].copy_from_slice(last);
+            unsafe { super::change(base, site.rva, site.old, &bytes, "recording threads") }?;
+            saved.push(SavedPatch { addr: base + site.rva, orig: site.old.to_vec() });
+            Ok(())
+        };
+        if sender.is_none() {
+            patch(&s.async_compute, &[0])?;
         }
-        Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
+        patch(&s.context_slots, &[((1u32 << threads) - 1) as u8])?;
+        patch(&s.count, &(threads as u32).to_le_bytes())?;
+        Ok(sender)
+    };
+    match commit() {
+        Ok(Some(sender)) => {
+            tracing::info!(threads, contexts = sender.contexts(), kinds = format_args!("{:#x}", sender.may()), "recording threads: lending async contexts");
+            beside::publish(sender)?;
+        }
+        Ok(None) => {
+            FORCES_SYNC.store(true, Ordering::Release);
+            tracing::info!("recording threads: {threads}, async compute off");
+        }
+        Err(why) => {
+            for patch in saved.iter().rev() {
+                // SAFETY: exclusively owned changes to the idle image.
+                unsafe { patch.restore() }.map_err(|e| format!("recording threads: {why}, rollback failed: {e}"))?;
+            }
+            tracing::warn!("recording threads: {why}, restored the title's {BUILT}");
+            return Ok(());
+        }
+    }
+    tracing::debug!(?added, replayed = s.replay.len(), "recording threads: arrays and setters installed");
+    Ok(())
+}
+
+fn active_pool() -> Option<&'static Live> {
+    if expanded() || beside::get().is_some() { LIVE.get() } else { None }
+}
+
+/// With five private workers only the frame hook is needed here. order::install owns
+/// the worker lock and installs the split scheduler once, after checking its original bytes.
+fn install_split_on_built(base: usize) {
+    // A failed count or context patch can leave the frame hook in place.
+    if RUN_PHASES.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let Some(s) = clancy_native_game::hooks::hooks(crate::title::BUILD).and_then(|h| h.subrender) else { return };
+    if let Err(why) = place_run_phases(s, base) {
+        tracing::warn!("lighting split: {why}, keeping default job order");
     }
 }
 
-/// Steps 3 to 5, the count last: with any of them missing the title keeps
-/// its five threads.
-fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result<usize, String> {
+fn split_workers(pool: Option<usize>, phases_ready: bool) -> Option<usize> {
+    phases_ready.then(|| pool.unwrap_or(BUILT))
+}
+
+/// How many workers the optional lighting scheduler may use once the frame hook is live.
+pub(super) fn installed_workers() -> Option<usize> {
+    let pool = active_pool().map(|live| BUILT + live.added.len());
+    split_workers(pool, RUN_PHASES.load(Ordering::Acquire) != 0)
+}
+
+/// Only a published lender qualifies. Preparation and even LIVE can precede a failed installation.
+#[allow(dead_code)]
+pub(super) fn discrete_lending_workers() -> Option<usize> {
+    LIVE.get()?.discrete_lending_workers(beside::get().is_some())
+}
+
+fn place_run_phases(s: &Subrender, base: usize) -> Result<(), String> {
+    let rva = s.run_phases;
+    // SAFETY: the verified image is mapped at base and no title thread runs yet.
+    let end = unsafe { clancy_native_loader::function_ends(base, &[rva as u32]) }[0]
+        .ok_or_else(|| format!("frame_run_render_phases at title+{rva:#x} is no function of the image"))?;
+    let original = AtomicUsize::new(0);
+    // SAFETY: the whole function above, with the same signature as run_phases.
+    unsafe { clancy_native_loader::detour_found(base + rva, base + end as usize, run_phases as *const () as usize, &original) }
+        .map_err(|e| format!("frame_run_render_phases at title+{rva:#x} not placed: {e}"))?;
+    RUN_PHASES.store(original.load(Ordering::Acquire), Ordering::Release);
+    Ok(())
+}
+
+/// Expand per-worker data before the sender, mask and worker count are committed.
+fn place(s: &'static Subrender, base: usize, tls: u32) -> Result<(), String> {
     // SAFETY (every call below): the table is for this exact image (its
     // hash), mapped at `base`; each patch compares the bytes it replaces,
     // each detour decodes the function it is placed in, and no title code
@@ -1026,9 +1249,5 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     }
     unsafe { clancy_native_loader::call_after(base + s.track_made.rva, &s.track_made.bytes, track_made, 0) }
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
-    patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
-    detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
-    patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
-    Ok(s.replay.len())
+    place_run_phases(s, base)
 }

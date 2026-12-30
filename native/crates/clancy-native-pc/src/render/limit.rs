@@ -92,6 +92,78 @@ fn comfort_by(most: i64, asked: bool, over: bool) -> i64 {
     if over && !asked { COMFORT_CLOSE } else { most }
 }
 
+/// Hysteresis thresholds for dynamic detail scaling when local VRAM tightens on constrained cards.
+const LOD_WARN_FREE: u64 = 256 << 20;
+const LOD_RECOVER_FREE: u64 = 512 << 20;
+const LOD_WARN_AFTER: Duration = Duration::from_secs(2);
+const LOD_OVER_AFTER: Duration = Duration::from_secs(1);
+const LOD_RECOVER_AFTER: Duration = Duration::from_secs(8);
+
+#[derive(Clone, Copy, Debug)]
+struct LodGovernor {
+    scale: f32,
+    warn_since: Option<Instant>,
+    over_since: Option<Instant>,
+    roomy_since: Option<Instant>,
+}
+
+impl Default for LodGovernor {
+    fn default() -> Self {
+        LodGovernor { scale: 1.0, warn_since: None, over_since: None, roomy_since: None }
+    }
+}
+
+impl LodGovernor {
+    fn step(&mut self, [used, room]: [u64; 2], now: Instant, constrained: bool) -> Option<f32> {
+        if !constrained || room == 0 {
+            return None;
+        }
+        let prev = self.scale;
+        let over = used > room;
+        let warn = used.saturating_add(LOD_WARN_FREE) > room;
+        let roomy = used.saturating_add(LOD_RECOVER_FREE) <= room;
+
+        if over {
+            self.roomy_since = None;
+            let since = *self.over_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= LOD_OVER_AFTER && self.scale > 0.70 {
+                self.scale = 0.70;
+                self.warn_since = None;
+            }
+        } else {
+            self.over_since = None;
+        }
+
+        if warn && self.scale > 0.85 {
+            self.roomy_since = None;
+            let since = *self.warn_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= LOD_WARN_AFTER {
+                self.scale = 0.85;
+                self.warn_since = None;
+            }
+        } else if !warn {
+            self.warn_since = None;
+        }
+
+        if roomy && self.scale < 1.0 {
+            let since = *self.roomy_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= LOD_RECOVER_AFTER {
+                self.scale = if self.scale < 0.85 { 0.85 } else { 1.0 };
+                self.roomy_since = None;
+            }
+        } else if !roomy {
+            self.roomy_since = None;
+        }
+
+        (self.scale != prev).then_some(self.scale)
+    }
+}
+
+fn lod_governor_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("CLANCY_LOD_GOVERNOR").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
+}
+
 /// Since when the card has been too full, or roomy again.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Fullness {
@@ -115,13 +187,22 @@ impl Fullness {
     /// The same for the whole game. (`CLANCY_CARD_RELIEF=0`: never.)
     pub(super) fn look(&mut self, memory: [u64; 2]) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static LOD: std::sync::Mutex<LodGovernor> = std::sync::Mutex::new(LodGovernor { scale: 1.0, warn_since: None, over_since: None, roomy_since: None });
         if !*ON.get_or_init(|| !std::env::var("CLANCY_CARD_RELIEF").is_ok_and(|v| matches!(v.trim(), "0" | "off"))) {
             return;
         }
-        let over = self.step(memory, Instant::now());
+        let now = Instant::now();
+        let over = self.step(memory, now);
         if OVER.swap(over, Relaxed) != over {
             let [used, room] = memory.map(|bytes| bytes >> 20);
             tracing::info!("PC renderer: the card is {} ({used} of {room} MiB): the files' textures {}", if over { "too full" } else { "roomy again" }, if over { "go beside it, a few at a time, until the rest fits" } else { "stay on it" });
+        }
+        if lod_governor_on()
+            && let Some(scale) = LOD.lock().unwrap_or_else(|e| e.into_inner()).step(memory, now, super::card::small())
+        {
+            crate::engine::car_detail::set_pressure(scale);
+            let [used, room] = memory.map(|bytes| bytes >> 20);
+            tracing::info!("PC renderer: VRAM pressure ({used} of {room} MiB): car detail scale set to {scale:.2}");
         }
     }
 }
@@ -222,5 +303,22 @@ mod tests {
         assert_eq!(left([4 * GIB, 10 * GIB]), 5 * GIB as i64);
         assert_eq!(left([4 * GIB, 4 * GIB]), -(FREE as i64));
         assert_eq!(left([GIB, 0]), -(GIB as i64));
+    }
+
+    #[test]
+    fn lod_governor_steps_down_and_recovers_with_hysteresis() {
+        const MIB: u64 = 1 << 20;
+        let room = 7200 * MIB;
+        let start = Instant::now();
+        let mut g = LodGovernor::default();
+        assert_eq!(g.step([room, room], start, false), None);
+        assert_eq!(g.step([room - 200 * MIB, room], start, true), None);
+        assert_eq!(g.step([room - 200 * MIB, room], start + Duration::from_secs(2), true), Some(0.85));
+        assert_eq!(g.step([room + 100 * MIB, room], start + Duration::from_secs(3), true), None);
+        assert_eq!(g.step([room + 100 * MIB, room], start + Duration::from_secs(4), true), Some(0.70));
+        assert_eq!(g.step([room - 600 * MIB, room], start + Duration::from_secs(5), true), None);
+        assert_eq!(g.step([room - 600 * MIB, room], start + Duration::from_secs(13), true), Some(0.85));
+        assert_eq!(g.step([room - 600 * MIB, room], start + Duration::from_secs(14), true), None);
+        assert_eq!(g.step([room - 600 * MIB, room], start + Duration::from_secs(22), true), Some(1.0));
     }
 }

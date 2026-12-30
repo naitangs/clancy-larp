@@ -45,6 +45,20 @@ const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 /// Formats the title writes as whole numbers and reads as another family (written, read).
 const CASTS: [(u32, u32); 1] = [(42, 67)];
 
+/// Strips `TARGET` from unordered-access 3D volumes on AMD where it inflates allocation size unnecessarily.
+fn volume_flags(is_volume: bool, flags: u32, is_amd: bool, lean_enabled: bool) -> u32 {
+    if lean_enabled && is_amd && is_volume && (flags & UNORDERED != 0) && (flags & DEPTH == 0) {
+        flags & !TARGET
+    } else {
+        flags
+    }
+}
+
+fn lean_volumes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("CLANCY_LEAN_VOLUMES").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
+}
+
 /// Clamps out-of-range SRV mip selections to the texture's smallest valid level instead of failing view creation.
 fn clamp_srv_mips(w: &mut [u32; 10], mips: u32) {
     if mips == 0 || !matches!(w[1], 2 | 3 | 4 | 5 | 8 | 9 | 10) {
@@ -609,6 +623,7 @@ impl Textures {
         if flags & UNORDERED != 0 {
             casts.extend(CASTS.iter().filter(|c| c.0 == format).map(|c| c.1));
         }
+        flags = volume_flags(t.volume(), flags, super::card::radeon().is_some(), lean_volumes());
         (format, casts, flags)
     }
 
@@ -1442,6 +1457,17 @@ mod tests {
 
     fn cases_first() -> [u32; 14] {
         words(3, 256, 256, 1, 1, 10, 1, TARGET | UNORDERED)
+    }
+
+    #[test]
+    fn volume_flags_strips_target_only_for_amd_uav_volumes() {
+        let both = TARGET | UNORDERED;
+        assert_eq!(volume_flags(true, both, true, true), UNORDERED);
+        assert_eq!(volume_flags(true, both, false, true), both);
+        assert_eq!(volume_flags(true, both, true, false), both);
+        assert_eq!(volume_flags(false, both, true, true), both);
+        assert_eq!(volume_flags(true, TARGET, true, true), TARGET);
+        assert_eq!(volume_flags(true, both | DEPTH, true, true), both | DEPTH);
     }
 
     #[test]
