@@ -693,6 +693,23 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         vectors_jittered: asked.flags & VECTORS_JITTERED != 0,
     };
     let area = if vectors_at_output { output } else { render };
+    let record_sparkles = |list: &ID3D12GraphicsCommandList7, seen: [&ID3D12Resource; 2]| {
+        super::sparkles::record(
+            &renderer.device,
+            list,
+            &super::sparkles::Picture {
+                colour: (seen[0], plain(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(color.view_format(0, false, 0).unwrap_or(color.format) as i32))),
+                depth: &depth.resource,
+                vectors: seen[1],
+                render,
+                vectors_scale: [number(0x170), number(0x174)],
+                vectors_at_output,
+                inverted: said.inverted,
+                reset,
+                pre_exposure: number(0x194),
+            },
+        )
+    };
     let record = |list: &ID3D12GraphicsCommandList7| {
         turn(list, &out.resource, Is::Home, Is::Written);
         if let Some(context) = &mut asked.fsr {
@@ -700,9 +717,11 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             let mut read: Vec<_> = textures.into_iter().flatten().collect();
             read.sort_by_key(|t| t.id);
             read.dedup_by_key(|t| t.id);
-            let clean = super::clean::clean(&renderer.device, list, [(&color, render), (&vectors, area)]);
+            let clean = super::clean::clean(&renderer.device, list, [(&color, render), (&vectors, area)], true);
+            let seen = [clean[0].as_ref().unwrap_or(&color.resource), clean[1].as_ref().unwrap_or(&vectors.resource)];
+            let calm = record_sparkles(list, seen);
             let denoised = regen.as_ref().and_then(|(surfaces, view)| {
-                let color_tex = clean[0].as_ref().unwrap_or(&color.resource);
+                let color_tex = calm.as_ref().or(clean[0].as_ref()).unwrap_or(&color.resource);
                 let vec_tex = clean[1].as_ref().unwrap_or(&vectors.resource);
                 let color_fmt = super::passes::plain(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(color.format as i32));
                 let vec_fmt = super::passes::plain(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(vectors.format as i32));
@@ -726,12 +745,14 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                     },
                 )
             });
-            read.iter().map(|t| &t.resource).chain(clean.iter().flatten()).chain(&denoised).for_each(|t| turn(list, t, Is::Home, Is::Read));
+            let color_in = denoised.as_ref().or(calm.as_ref()).or(clean[0].as_ref());
+            let vec_in = clean[1].as_ref();
+            read.iter().map(|t| &t.resource).chain([color_in, vec_in].into_iter().flatten()).for_each(|t| turn(list, t, Is::Home, Is::Read));
             let [a, b, c, d, e, f] = textures.map(|t| t.map(|t| &t.resource));
-            let (a, c) = (denoised.as_ref().or(clean[0].as_ref()).or(a), clean[1].as_ref().or(c));
+            let (a, c) = (color_in.or(a), vec_in.or(c));
             // SAFETY: the engine's description; an open list of ours, which keeps the textures.
             done = unsafe { context.record(list, desc, [a, b, c, d, e, f, Some(&out.resource)], sharpen::strength(), old) };
-            read.iter().map(|t| &t.resource).chain(clean.iter().flatten()).chain(&denoised).for_each(|t| turn(list, t, Is::Read, Is::Home));
+            read.iter().map(|t| &t.resource).chain([color_in, vec_in].into_iter().flatten()).for_each(|t| turn(list, t, Is::Read, Is::Home));
             turn(list, &out.resource, Is::Written, Is::Home);
             if done.is_ok() {
                 inputs = super::generate::copied(list, &depth, &vectors, said);
@@ -749,13 +770,17 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             let mut read: Vec<_> = [&color, &depth, &vectors].into_iter().chain(&exposure).collect();
             read.sort_by_key(|t| t.id);
             read.dedup_by_key(|t| t.id);
-            let clean = super::clean::clean(&renderer.device, list, [(&color, render), (&vectors, area)]);
-            read.iter().map(|t| &t.resource).chain(clean.iter().flatten()).for_each(|t| turn(list, t, Is::Home, Is::Read));
+            let clean = super::clean::clean(&renderer.device, list, [(&color, render), (&vectors, area)], true);
+            let seen = [clean[0].as_ref().unwrap_or(&color.resource), clean[1].as_ref().unwrap_or(&vectors.resource)];
+            let calm = record_sparkles(list, seen);
+            let color_in = calm.as_ref().or(clean[0].as_ref());
+            let vec_in = clean[1].as_ref();
+            read.iter().map(|t| &t.resource).chain([color_in, vec_in].into_iter().flatten()).for_each(|t| turn(list, t, Is::Home, Is::Read));
             let picture = xess::Picture {
                 flags: asked.flags,
-                color: clean[0].as_ref().unwrap_or(&color.resource),
+                color: color_in.unwrap_or(&color.resource),
                 depth: &depth.resource,
-                vectors: clean[1].as_ref().unwrap_or(&vectors.resource),
+                vectors: vec_in.unwrap_or(&vectors.resource),
                 exposure: exposure.as_ref().map(|t| &t.resource),
                 out: between.as_ref().unwrap_or(&out.resource),
                 render,
@@ -766,7 +791,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
                 reset,
             };
             done = side.record(&renderer.device, list, &picture);
-            read.iter().map(|t| &t.resource).chain(clean.iter().flatten()).for_each(|t| turn(list, t, Is::Read, Is::Home));
+            read.iter().map(|t| &t.resource).chain([color_in, vec_in].into_iter().flatten()).for_each(|t| turn(list, t, Is::Read, Is::Home));
             match &between {
                 Some(between) if done.is_ok() => sharpen::record(&renderer.device, list, between, &out, output, hdr),
                 Some(between) => turn(list, between, Is::Written, Is::Home),
@@ -792,7 +817,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             turn(list, between, Is::Home, Is::Written);
         }
         let most = [asked.most[0].max(render[0]), asked.most[1].max(render[1])];
-        let clean = super::clean::clean(&renderer.device, list, [(&color, render), (&vectors, area)]);
+        let clean = super::clean::clean(&renderer.device, list, [(&color, render), (&vectors, area)], false);
         let seen = [clean[0].as_ref().unwrap_or(&color.resource), clean[1].as_ref().unwrap_or(&vectors.resource)];
         // What both of its kinds are told; the answer of the library.
         let make = |f: &Feature, fresh: bool, picture: &ID3D12Resource| {
@@ -824,21 +849,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             if well(said) { Ok(()) } else { Err(format!("the library refuses a picture ({said:#x})")) }
         };
         // (Points that flash go first, if the player wants that: the library gets a picture of ours then.)
-        let calm = super::sparkles::record(
-            &renderer.device,
-            list,
-            &super::sparkles::Picture {
-                colour: (seen[0], plain(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(color.view_format(0, false, 0).unwrap_or(color.format) as i32))),
-                depth: &depth.resource,
-                vectors: seen[1],
-                render,
-                vectors_scale: [number(0x170), number(0x174)],
-                vectors_at_output,
-                inverted: said.inverted,
-                reset,
-                pre_exposure: number(0x194),
-            },
-        );
+        let calm = record_sparkles(list, seen);
         let picture = calm.as_ref().unwrap_or(seen[0]);
         done = (|| {
             if let Some(found) = &found {
