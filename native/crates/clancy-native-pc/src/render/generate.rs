@@ -743,6 +743,9 @@ struct Turn<T> {
     next: u32,
 }
 
+/// Frame gap threshold (ms) treated as a stall or load, resetting frame-generation temporal history.
+pub(super) const HITCH_RESET_MS: f32 = 250.0;
+
 /// The frames whose pictures wait for their time. The steps begin when the card has made them, not when the engine shows the frame: with all it can do it is
 /// frames behind, and what was sent to it at even steps would come out all at once.
 pub(super) struct Pace<T> {
@@ -813,7 +816,7 @@ impl<T: Clone> Pace<T> {
         let (of, one) = (turn.of.clone(), if turn.next < turn.each { One::Generated(turn.next as usize) } else { One::Real });
         turn.next += 1;
         if one == One::Real {
-            self.free = Some(from + step * (turn.each + 1));
+            self.free = Some((from + step * (turn.each + 1)).max(now + step));
             self.turns.pop_front();
         }
         Next::Show(of, one)

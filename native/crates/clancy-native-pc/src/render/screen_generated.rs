@@ -285,7 +285,7 @@ impl State {
                 return Ok(false);
             }
         };
-        let reset = inputs.said.reset || earlier.is_none();
+        let reset = inputs.said.reset || earlier.is_none() || milliseconds >= generate::HITCH_RESET_MS;
         let bright_white = self.chain.as_ref().filter(|_| of.bright).map(|c| c.white);
         let n = self.air.open(&self.device)?;
         let list = self.air.all[n].list.clone();

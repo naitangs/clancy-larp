@@ -378,7 +378,27 @@ struct Now {
     told: Option<Instant>,
     /// Since the last line: presents, those told of, pictures it says it showed.
     figures: [u64; 3],
+    /// Consecutive frames with inputs since the last pause.
+    streak: u32,
+    /// Median frame time in ms from [`pace::presents`] (`0.0`: unknown).
+    frame_ms: f32,
     rhythm: pace::Rhythm,
+}
+
+/// After a pause, wait for two consecutive frames with inputs before resuming generation so a
+/// single menu/load transition frame is not fed into XeSS FG.
+fn resumes(on: bool, streak: u32) -> bool {
+    on || streak >= 2
+}
+
+/// Value for `xefg_swapchain_frame_constant_data_t::frameRenderTime` (ms; `0.0` = unknown).
+/// Passing raw wall-clock present intervals at 2x (`!paces`) feeds `Present()`/`xellSleep()`
+/// waits back into Intel's pacer and locks the frame rate after any transient hitch.
+fn frame_render_time_ms(paces: bool, each: u32, frame_ms: f32, reset: bool) -> f32 {
+    if !paces || each == 0 || reset || !frame_ms.is_finite() || frame_ms <= 0.0 {
+        return 0.0;
+    }
+    frame_ms.min(generate::HITCH_RESET_MS)
 }
 
 /// Its swap chain's keeper. Whoever has buffers of that lets them go first, and then this. Used under the window's lock.
@@ -468,7 +488,7 @@ impl Proxy {
             HERE.store(most.min(generate::MOST), Relaxed);
             let paces = paces && pace::in_place();
             tracing::info!("frame generation: the window's buffers are XeSS's, which makes up to {most} to a frame here and shows them {}", if paces { "at times of ours" } else { "itself" });
-            let now = Now { id: 0, last: 0, count: 0, on: false, troubles: 0, trouble: String::new(), first: true, told: None, figures: Default::default(), rhythm: pace::Rhythm::default() };
+            let now = Now { id: 0, last: 0, count: 0, on: false, troubles: 0, trouble: String::new(), first: true, told: None, figures: Default::default(), streak: 0, frame_ms: 0.0, rhythm: pace::Rhythm::default() };
             Ok((swap.cast().map_err(crate::d3d::err("XeSS's swap chain"))?, Proxy { api, flags, paces, now: RefCell::new(now), fg, xell }))
         }
     }
@@ -487,8 +507,16 @@ impl Proxy {
         Ok(())
     }
 
+    fn pause(&self, now: &mut Now) -> Result<(), String> {
+        now.streak = 0;
+        now.told = None;
+        now.frame_ms = 0.0;
+        now.rhythm = pace::Rhythm::default();
+        self.switch(now, false)
+    }
+
     fn has_trouble(&self, now: &mut Now, why: String) {
-        let _ = self.switch(now, false);
+        let _ = self.pause(now);
         now.troubles += 1;
         if now.trouble != why {
             tracing::warn!("frame generation: XeSS: a frame without generated pictures: {why}");
@@ -512,26 +540,37 @@ impl Proxy {
         now.last = now.last.max(now.id);
         let of = work.and_then(|work| work.inputs.view.filter(|_| work.each > 0).map(|view| (work, view)));
         let Some((work, view)) = of else {
-            if let Err(why) = self.switch(now, false) {
+            if let Err(why) = self.pause(now) {
                 self.has_trouble(now, why);
             }
             return;
         };
         let said = &work.inputs.said;
         let at = Instant::now();
-        // (None before it, or a pause: it takes 0 for not known.)
-        let milliseconds = now.told.replace(at).filter(|_| now.on).map_or(0.0, |last| at.saturating_duration_since(last).as_secs_f32() * 1000.0);
         let told = (|| {
             if flags(said) != self.flags {
                 return Err(format!("its depth or movements are of another kind ({:#x}, not {:#x})", flags(said), self.flags));
             }
+            now.streak = now.streak.saturating_add(1);
+            if !resumes(now.on, now.streak) {
+                return Ok(());
+            }
+            let was_on = now.on;
+            let gap_ms = now.told.replace(at).filter(|_| was_on).map_or(0.0, |last| at.saturating_duration_since(last).as_secs_f32() * 1000.0);
+            let reset = said.reset || !was_on || gap_ms >= generate::HITCH_RESET_MS;
+            if reset {
+                now.frame_ms = 0.0;
+                now.rhythm = pace::Rhythm::default();
+            }
             if now.count != work.each {
-                // Pause before changing the interpolated frame count so the next tagged frame resets history cleanly.
-                self.switch(now, false)?;
+                if now.on {
+                    self.switch(now, false)?;
+                }
                 // SAFETY: a context of ours.
                 well("so many pictures", unsafe { (self.api.set_count)(self.fg.0, work.each) })?;
                 now.count = work.each;
             }
+            self.switch(now, true)?;
             let copies = &work.inputs.copies;
             let Canvas { at, picture, .. } = work.canvas;
             for (what, kind, resource, at, size) in [
@@ -544,19 +583,20 @@ impl Proxy {
                 // SAFETY: the caller's.
                 well(what, unsafe { (self.api.tell)(self.fg.0, list.as_raw(), now.id, &told) })?;
             }
+            let milliseconds = frame_render_time_ms(self.paces, work.each, now.frame_ms, reset);
             let constants = Constants {
                 view: single(&view.from_world),
                 projection: single(&view.to_clip),
                 jitter: said.jitter,
                 vectors_scale: said.vectors_scale.map(|v| if v == 0.0 { 1.0 } else { v }),
-                // (What it had before a pause is of another time.)
-                reset: (said.reset || !now.on).into(),
+                // Reset history after a pause, discontinuity, or long frame stall.
+                reset: reset.into(),
                 milliseconds,
             };
             // SAFETY: a context of ours, a description that is there for the call.
             well("its camera", unsafe { (self.api.tell_constants)(self.fg.0, now.id, &constants) })?;
             now.figures[1] += 1;
-            self.switch(now, true)
+            Ok(())
         })();
         if let Err(why) = told {
             self.has_trouble(now, why);
@@ -568,7 +608,7 @@ impl Proxy {
         let now = &mut *self.now.borrow_mut();
         // (Where the limit is lifted, one picture to a frame too: the library no longer sees to its time.)
         let each = if now.on { now.count + 1 } else { 1 };
-        pace::presents(&mut now.rhythm, each, self.paces && each > 1);
+        now.frame_ms = pace::presents(&mut now.rhythm, each, self.paces && each > 1);
         // SAFETY: a context of ours.
         unsafe { (self.api.present_is)(self.fg.0, now.id) };
     }
@@ -598,7 +638,8 @@ impl Proxy {
 
     /// The window's buffers are about to change.
     pub(super) fn off(&self) {
-        let _ = self.switch(&mut self.now.borrow_mut(), false);
+        let mut now = self.now.borrow_mut();
+        let _ = self.pause(&mut now);
     }
 
     /// For the log's figures.

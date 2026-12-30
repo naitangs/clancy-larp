@@ -34,3 +34,26 @@ fn whoever_fetches_the_files_is_heard() {
     fetched_by(&does("asked.cmd", "@if \"%1\"==\"get-xess\" exit /b 0\r\n@exit /b 2\r\n"), "get-xess", long).unwrap();
     let _ = std::fs::remove_dir_all(&at);
 }
+
+#[test]
+fn frame_render_time_is_zero_unless_externally_paced_and_steady() {
+    for ms in [0.0, 16.0, 116.5, 305.0] {
+        assert_eq!(frame_render_time_ms(false, 1, ms, false), 0.0);
+    }
+    assert_eq!(frame_render_time_ms(true, 0, 16.0, false), 0.0);
+    assert_eq!(frame_render_time_ms(true, 1, 16.0, true), 0.0);
+    for bad in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        assert_eq!(frame_render_time_ms(true, 1, bad, false), 0.0);
+    }
+    assert_eq!(frame_render_time_ms(true, 2, 16.5, false), 16.5);
+    assert_eq!(frame_render_time_ms(true, 2, 400.0, false), generate::HITCH_RESET_MS);
+}
+
+#[test]
+fn resumes_only_after_two_steady_frames_with_inputs() {
+    assert!(!resumes(false, 0));
+    assert!(!resumes(false, 1));
+    assert!(resumes(false, 2));
+    assert!(resumes(false, 3));
+    assert!(resumes(true, 1));
+}

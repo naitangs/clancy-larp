@@ -216,6 +216,17 @@ pub(super) fn traces() -> bool {
     get().is_none_or(|c| *TRACES.get_or_init(|| rays_of(&c.device) >= D3D12_RAYTRACING_TIER_1_1.0))
 }
 
+pub(super) fn vrs_tier_of(device: &ID3D12Device) -> i32 {
+    // SAFETY: a plain query with the structure it is for.
+    unsafe { asked::<D3D12_FEATURE_DATA_D3D12_OPTIONS6>(device, D3D12_FEATURE_D3D12_OPTIONS6) }.VariableShadingRateTier.0
+}
+
+/// Hardware Variable Rate Shading tier (`0` none, `1` per-draw, `2` image/combiner).
+pub(super) fn vrs_tier() -> i32 {
+    static TIER: OnceLock<i32> = OnceLock::new();
+    get().map_or(0, |c| *TIER.get_or_init(|| vrs_tier_of(&c.device)))
+}
+
 /// The card has no memory but the PC's: it is one inside a processor. (`false` while there is none.)
 pub(super) fn shares_memory() -> bool {
     get().is_some_and(|c| c.shares)
@@ -359,6 +370,13 @@ pub(super) fn stays(device: &ID3D12Device, heap: &ID3D12Heap, above: bool) {
 pub(super) fn stays_whole(device: &ID3D12Device, buffer: &ID3D12Resource) {
     // SAFETY: a live buffer with memory of its own; both lists live for the call. (If it fails the buffer counts as others do.)
     let _ = unsafe { device.cast::<ID3D12Device1>().and_then(|d| d.SetResidencyPriority(1, &buffer.cast().ok(), &D3D12_RESIDENCY_PRIORITY_MAXIMUM)) };
+}
+
+/// Lowers a heap's residency priority so Windows evicts streamed textures before active render targets, UAVs, or ray structures.
+pub(super) fn yields(device: &ID3D12Device, heap: &ID3D12Heap) {
+    let how = D3D12_RESIDENCY_PRIORITY_LOW;
+    // SAFETY: a live heap; both lists live for the call.
+    let _ = unsafe { device.cast::<ID3D12Device1>().and_then(|d| d.SetResidencyPriority(1, &heap.cast().ok(), &how)) };
 }
 
 /// The bytes in the card's memory, how many there is room for, and how many lie beside it: ordinary memory the card reads, slowly. Some are there on

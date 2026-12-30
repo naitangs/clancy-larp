@@ -44,6 +44,21 @@ const DEPTH_FORMATS: [(u32, u32); 4] = [(20, 19), (40, 39), (45, 44), (55, 53)];
 const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 /// Formats the title writes as whole numbers and reads as another family (written, read).
 const CASTS: [(u32, u32); 1] = [(42, 67)];
+
+/// Clamps out-of-range SRV mip selections to the texture's smallest valid level instead of failing view creation.
+fn clamp_srv_mips(w: &mut [u32; 10], mips: u32) {
+    if mips == 0 || !matches!(w[1], 2 | 3 | 4 | 5 | 8 | 9 | 10) {
+        return;
+    }
+    if w[4] >= mips {
+        w[4] = mips - 1;
+        if w[5] != u32::MAX {
+            w[5] = 1;
+        }
+    } else if w[5] != u32::MAX && w[5] > mips - w[4] {
+        w[5] = (mips - w[4]).max(1);
+    }
+}
 /// Formats some cards do not both render to and let shaders write, and what stands in.
 const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
 
@@ -92,6 +107,7 @@ impl Shape {
 /// or more later.)
 pub(crate) struct InPlace {
     pub(crate) rows: Rows,
+    pub(super) object: usize,
     /// [`InPlace::NOT_YET`], [`InPlace::SHOWN`] or [`InPlace::GIVEN_UP`].
     stage: AtomicU8,
     /// Frames' ends at which the card still had memory of its own there.
@@ -313,6 +329,9 @@ impl Tex {
             return None;
         }
         let depth = if self.title.volume() { self.title.depth } else { self.title.slices() };
+        if !unordered {
+            clamp_srv_mips(&mut w, self.title.mips);
+        }
         let mut part = decode::part(&w, unordered, self.title.mips, depth, self.title.volume())?;
         if part.plane >= self.planes {
             return None;
@@ -845,7 +864,8 @@ impl Textures {
         // SAFETY: plain questions about a live texture.
         unsafe { self.cards.device.GetCopyableFootprints(&t.resource.GetDesc(), 0, 1, 0, Some(&mut at), Some(&mut rows), None, None) };
         let bytes = u64::from(at.Footprint.RowPitch) * u64::from(rows);
-        Some(InPlace { rows: Rows { address, bytes, footprint: at.Footprint }, stage: AtomicU8::new(InPlace::NOT_YET), waited: AtomicU8::new(0) })
+        let rows = Rows { address, bytes, footprint: at.Footprint };
+        Some(InPlace { rows, object, stage: AtomicU8::new(InPlace::NOT_YET), waited: AtomicU8::new(0) })
     }
 
     /// The texture of the title's object at `object`, if something was done with it already. (One of another object that had the address
@@ -970,6 +990,14 @@ impl Textures {
                 all.retain(|o| o.id != t.id);
                 all.push(t);
             }
+        }
+    }
+
+    /// One written in a frame before is to be read after all: before the others, which were written since.
+    pub(super) fn wrote_before(&self, t: Arc<Tex>) {
+        let mut all = self.wrote.lock().unwrap_or_else(|e| e.into_inner());
+        if all.iter().all(|o| o.id != t.id) {
+            all.insert(0, t);
         }
     }
 
@@ -1414,5 +1442,29 @@ mod tests {
 
     fn cases_first() -> [u32; 14] {
         words(3, 256, 256, 1, 1, 10, 1, TARGET | UNORDERED)
+    }
+
+    #[test]
+    fn clamp_srv_mips_clamps_out_of_range_levels_and_counts() {
+        let mut w = [28, 4, 0, 0, 5, 2, 0, 0, 0, 0];
+        clamp_srv_mips(&mut w, 3);
+        assert_eq!((w[4], w[5]), (2, 1));
+
+        let mut w = [28, 4, 0, 0, 6, u32::MAX, 0, 0, 0, 0];
+        clamp_srv_mips(&mut w, 4);
+        assert_eq!((w[4], w[5]), (3, u32::MAX));
+
+        let mut w = [28, 4, 0, 0, 2, 5, 0, 0, 0, 0];
+        clamp_srv_mips(&mut w, 4);
+        assert_eq!((w[4], w[5]), (2, 2));
+
+        let mut w = [28, 4, 0, 0, 1, 2, 0, 0, 0, 0];
+        clamp_srv_mips(&mut w, 4);
+        assert_eq!((w[4], w[5]), (1, 2));
+
+        // Non-texture view (dimension 1 = buffer) is untouched.
+        let mut buf = [0, 1, 0, 0, 10, 4, 0, 0, 0, 0];
+        clamp_srv_mips(&mut buf, 2);
+        assert_eq!((buf[4], buf[5]), (10, 4));
     }
 }

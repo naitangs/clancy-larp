@@ -78,6 +78,25 @@ fn late_pictures_are_left_out_but_never_the_engine_s_own() {
 }
 
 #[test]
+fn late_real_frame_does_not_cause_zero_gap_before_next_generated_frame() {
+    let start = Instant::now();
+    let mut pace = Pace::default();
+    for n in 1..=6 {
+        pace.plan(n, 0, n);
+        assert_eq!(pace.next(n, start + ms(24 * n)), Next::Show(n, One::Real));
+    }
+    // Frame 7 has one generated frame (step ≈ 13.5 ms) and finishes Real late at +195 ms.
+    let late_now = start + ms(180);
+    pace.plan(7, 1, 7);
+    assert_eq!(pace.next(7, late_now), Next::Show(7, One::Generated(0)));
+    assert_eq!(pace.next(7, late_now + ms(15)), Next::Show(7, One::Real));
+    // Frame 8 arrives right after the late Real frame: it is held back rather than presenting immediately.
+    pace.plan(8, 1, 8);
+    let next = pace.next(8, late_now + ms(16));
+    assert!(matches!(next, Next::At(at) if at >= late_now + ms(21)), "expected spacing after late real frame, got {next:?}");
+}
+
+#[test]
 fn too_many_frames_that_wait_leave_the_oldest_out_and_the_last_is_shown_when_it_is_over() {
     let mut pace = Pace::default();
     (1..=5).for_each(|n| pace.plan(n, 1, n));

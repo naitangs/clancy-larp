@@ -1032,6 +1032,9 @@ impl Card {
             None => {
                 let of_the_card = || make(D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() });
                 let heap = super::card::again(of_the_card, || drop(without_empty(&mut *heaps))).map_err(err("a heap for textures"))?;
+                if let Some(h) = &heap {
+                    super::card::yields(&self.device, h);
+                }
                 self.left.fetch_sub(size as i64, Relaxed);
                 if let Some(heap) = &heap {
                     super::probe::heap(&self.device, "of textures", heap);

@@ -13,7 +13,7 @@
 //! NVIDIA's nothing happens but one line in the log. From Clancy's `reflex.rs` (GPL-3.0-or-later).
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
@@ -110,6 +110,32 @@ static INTELS: Mutex<Option<Arc<Latency>>> = Mutex::new(None);
 /// There is one.
 static RESTS: AtomicBool = AtomicBool::new(false);
 
+const XELL_SLEEP_GUARD_US: u64 = 250_000;
+const XELL_SLEEP_GUARD_STREAK: u32 = 3;
+const XELL_SLEEP_SKIP_PRESENTS: u64 = 300;
+static XELL_PRESENTED: AtomicU64 = AtomicU64::new(0);
+static XELL_AT_TICK: AtomicU64 = AtomicU64::new(0);
+static XELL_LONG_STREAK: AtomicU32 = AtomicU32::new(0);
+static XELL_SKIP_UNTIL: AtomicU64 = AtomicU64::new(0);
+static XELL_SKIP_TRIPS: AtomicU32 = AtomicU32::new(0);
+
+fn xell_sleep_guard_step(presented_since_tick: bool, slept_us: u64, streak: &mut u32) -> bool {
+    if slept_us < XELL_SLEEP_GUARD_US {
+        *streak = 0;
+        return false;
+    }
+    if !presented_since_tick {
+        return false;
+    }
+    *streak = streak.saturating_add(1);
+    if *streak >= XELL_SLEEP_GUARD_STREAK {
+        *streak = 0;
+        true
+    } else {
+        false
+    }
+}
+
 /// Intel's low latency, as long as XeSS has the window's buffers.
 pub(super) fn by_intel(latency: Option<&Arc<Latency>>) {
     let mut held = INTELS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -124,6 +150,10 @@ pub(super) fn by_intel(latency: Option<&Arc<Latency>>) {
     *held = latency.cloned();
     let on = latency.is_some();
     drop(held);
+    XELL_LONG_STREAK.store(0, Relaxed);
+    XELL_SKIP_UNTIL.store(0, Relaxed);
+    XELL_SKIP_TRIPS.store(0, Relaxed);
+    XELL_AT_TICK.store(XELL_PRESENTED.load(Relaxed), Relaxed);
     forget();
     if RESTS.swap(on, Relaxed) != on {
         tracing::info!("Reflex: {}", if on { "rests while XeSS makes pictures, whose own low latency holds the frames back" } else { "goes on as the setting says" });
@@ -409,7 +439,9 @@ fn tick_begins() {
     let (answer, frame) = match &way {
         Way::Intel(latency) => {
             let frame = number();
-            (latency.sleep(frame), frame)
+            let skip = XELL_SKIP_UNTIL.load(Relaxed) > XELL_PRESENTED.load(Relaxed);
+            let answer = if skip { 0 } else { latency.sleep(frame) };
+            (answer, frame)
         }
         // (Its sleep is told which frame it is for.)
         Way::Streamline => {
@@ -425,6 +457,24 @@ fn tick_begins() {
         Way::Driver(api) => (unsafe { (api.sleep)(api.device as *mut c_void) }, number()),
     };
     let slept = began.elapsed().as_micros() as u64;
+    if matches!(way, Way::Intel(_)) {
+        let now_p = XELL_PRESENTED.load(Relaxed);
+        let had_present = XELL_AT_TICK.swap(now_p, Relaxed) != now_p;
+        let mut streak = XELL_LONG_STREAK.load(Relaxed);
+        let tripped = xell_sleep_guard_step(had_present, slept, &mut streak);
+        XELL_LONG_STREAK.store(streak, Relaxed);
+        if tripped {
+            let trips = XELL_SKIP_TRIPS.fetch_add(1, Relaxed).min(4);
+            let after = XELL_SLEEP_SKIP_PRESENTS << trips;
+            XELL_SKIP_UNTIL.store(now_p + after, Relaxed);
+            tracing::warn!(
+                "XeLL: slept {:.1} ms before a tick {} times in a row; skipping XeLL sleep for {} presents",
+                slept as f64 / 1000.0,
+                XELL_SLEEP_GUARD_STREAK,
+                after
+            );
+        }
+    }
     COUNTS[0].fetch_add(1, Relaxed);
     COUNTS[1].fetch_add(slept, Relaxed);
     COUNTS[2].fetch_max(slept, Relaxed);
@@ -499,6 +549,13 @@ pub(super) fn present_begin() -> u64 {
 pub(super) fn present_end(frame: u64) {
     if let Some(api) = api().filter(|_| frame != 0) {
         mark(&api, frame, Kind::PresentEnd);
+        if matches!(api, Way::Intel(_)) {
+            let now_p = XELL_PRESENTED.fetch_add(1, Relaxed) + 1;
+            let until = XELL_SKIP_UNTIL.load(Relaxed);
+            if until != 0 && now_p >= until && XELL_SKIP_UNTIL.compare_exchange(until, 0, Relaxed, Relaxed).is_ok() {
+                tracing::info!("XeLL: back to waiting before the game tick");
+            }
+        }
     }
 }
 
@@ -651,5 +708,23 @@ mod tests {
         assert_eq!(BUILT.load(Relaxed), 0, "its second turn");
         TICK.store(0, Relaxed);
         assert_eq!(frame(), 0, "the mode is off");
+    }
+
+    #[test]
+    fn xell_sleep_guard_ignores_alt_tab_and_trips_after_three_long_presented_ticks() {
+        let mut streak = 0;
+        for _ in 0..10 {
+            assert!(!xell_sleep_guard_step(false, 900_000, &mut streak));
+        }
+        assert_eq!(streak, 0);
+        assert!(!xell_sleep_guard_step(true, 300_000, &mut streak));
+        assert!(!xell_sleep_guard_step(true, 300_000, &mut streak));
+        assert!(!xell_sleep_guard_step(false, 900_000, &mut streak));
+        assert_eq!(streak, 2);
+        assert!(xell_sleep_guard_step(true, 300_000, &mut streak));
+        assert_eq!(streak, 0);
+        assert!(!xell_sleep_guard_step(true, 300_000, &mut streak));
+        assert!(!xell_sleep_guard_step(true, 15_000, &mut streak));
+        assert_eq!(streak, 0);
     }
 }
