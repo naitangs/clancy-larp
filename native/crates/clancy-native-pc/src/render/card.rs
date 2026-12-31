@@ -386,11 +386,6 @@ pub(super) fn memory() -> Option<[u64; 3]> {
     Some([used, room, beside])
 }
 
-/// The bytes in the card's memory, and how many Windows gives this process, whatever limit of ours is below that.
-pub(super) fn memory_by_windows() -> Option<[u64; 2]> {
-    memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)
-}
-
 /// [`memory`] in a few words, for the log.
 pub(super) fn memory_line([used, room, beside]: [u64; 3]) -> String {
     let strayed = super::strayed::bytes();
@@ -601,6 +596,9 @@ pub(super) fn make() -> Result<(), String> {
             );
         }
         hear(&device);
+        if said.VendorId == 0x1002 {
+            super::drivers_own::stays();
+        }
         // (What the game's heaps are made of is opened from here on, before the game has it.)
         crate::system::pieces::open_with(&device)?;
         // (Before anything else is made with the device.)

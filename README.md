@@ -1,6 +1,6 @@
 # Clancy N.
 
-**Clancy N.** is a UX, stability, and performance fork built on **Clancy `v3.1.14`** (GPL-3.0-or-later). It is a compatibility layer that runs an Xbox Series title natively on Windows from files you supply. Where the original code came from is in [NOTICE](NOTICE).
+**Clancy N.** is a UX, stability, and performance fork built on **Clancy `v3.1.15`** (GPL-3.0-or-later). It is a compatibility layer that runs an Xbox Series title natively on Windows from files you supply. Where the original code came from is in [NOTICE](NOTICE).
 
 > 🇧🇷 **[Guia em português (instalar e jogar)](README.pt-BR.md)**
 
@@ -15,17 +15,14 @@
   <img src="docs/images/launcher-en-2.png" width="49%" alt="Clancy N. Launcher: Graphics">
 </p>
 
-## Clancy N. Exclusive Improvements (vs upstream Clancy 3.1.14)
+## Clancy N. Exclusive Improvements (vs upstream Clancy 3.1.15)
 
 - **Redesigned Clancy N. Launcher:** new slate-and-crimson visual shell with vector skyline backdrop, compact top header bar (`Search (Ctrl+K)`, `Changed (N)` with **Copy list**, live playtime chip, version/update status, and language selector), bottom 8-tab navigation bar with full-height **PLAY** button, 2-column content layout, and Home checks modal.
 - **Live Playtime Counter & Session History:** shares `data\<title_id>\playtime.txt` and `playtime-sessions.txt` (up to 200 sessions) safely via `LockFileEx` and atomic writes without double-counting.
 - **Multi-Controller Visual Styles:** visual card grid in Launcher Controls for **Auto**, **Xbox Series X|S**, **Xbox 360**, **PS5**, **PS4**, **Nintendo Switch**, **Steam Deck**, and **Keyboard/Mouse**, live `platform.ttpf` controller diagram replacement in-game, and `ps5` alias in Native.
 - **Automatic Pre-Update Backup & Offline Rollback:** snapshots binaries, `launcher.ini`, and `data\<title>\*.ini` into `backups\previous-version\` before updating (preserving saves and shader caches) with one-click restore in **Settings**.
 - **Pre-Game Native GPU Shader Warm-Up:** optional Launcher toggle (`CLANCY_NATIVE_PRELOAD_WAIT`) to pre-warm known GPU pipelines before play and raised preload limit for 32 GB RAM systems.
-- **DX12 Queue-Renewal Stability Fixes (`v3.1.14`):**
-  - Full queue renewal support with **Frame Generation active** (`screen.rs` tears down and recreates `self.front` and the swapchain).
-  - Minimum `HEADROOM = 256 MiB` free VRAM check in `renew.rs` before churning queues.
-  - Drain and drop the old queue before allocating the new one in `submit.rs` to prevent doubling driver scratch memory.
+- **Updated to upstream `v3.1.15`:** includes `drivers_own.rs` (WDDM residency priority for AMD driver scratch memory so Radeon cards keep FPS when VRAM is full), shader loop register optimizations (`loops.rs` / `leave.rs`), and RX 7000 `in_turn` draw serialization.
 - **Native VRAM, PCIe & Upload Optimizations:** scaled VRAM reserve below 12 GiB (`MIN_RESERVE = 384 MiB`), split `HostCache` TTL (`90 s` non-resident / `30 s` resident duplicate), single-read `sync_copy_wc_nofence` with batched `_mm_mfence()`, `64 MiB` upload heap watermarks with out-of-lock `ensure_free_tiles`, 8 GB residency priority guard, and SRV mip clamp.
 - **Rendering, CPU & Visual Quality:** Hardware VRS, `rows_asked`, negative radiance clamp and reflection sparkles for FSR/XeSS, XeSS/XeLL pacing, buddy constant pool, lock-free upscaler retirement, async compute lending, LOD governor, lean AMD volumes, foreground texture-book priority, filtered audio events, title fault guards, and aircraft rudder/roll split.
 - **Fork Updates:** `Clancy Launcher.exe` checks and downloads `Clancy-N-<version>.zip` releases from `naitangs/clancy-larp`.

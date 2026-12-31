@@ -1,6 +1,6 @@
 # Clancy N. — guia em português
 
-**Clancy N.** é um fork focado em UX, estabilidade e desempenho baseado no **Clancy `v3.1.14`** (licença GPL-3.0-or-later). Ele roda o jogo de Xbox Series nativamente no Windows, usando a **sua própria cópia** do jogo.
+**Clancy N.** é um fork focado em UX, estabilidade e desempenho baseado no **Clancy `v3.1.15`** (licença GPL-3.0-or-later). Ele roda o jogo de Xbox Series nativamente no Windows, usando a **sua própria cópia** do jogo.
 
 > 🇺🇸 [Read in English](README.md)
 
@@ -15,17 +15,14 @@
   <img src="docs/images/launcher-pt-4.png" width="49%" alt="Clancy N. Launcher: Desempenho">
 </p>
 
-## Melhorias exclusivas do Clancy N. (vs Clancy 3.1.14 original)
+## Melhorias exclusivas do Clancy N. (vs Clancy 3.1.15 original)
 
 - **Novo Launcher Clancy N.:** visual totalmente redesenhado com skyline vetorial em degradê e sol carmesim, barra superior compacta (Busca `Ctrl+K`, `Alteradas (N)` com botão **Copiar lista**, contador de tempo jogado, status de versão/atualização e seletor de idioma), barra inferior com **8 abas** + botão **JOGAR** em destaque, layout em 2 colunas e modal de verificações na tela inicial.
 - **Tempo jogado ao vivo e histórico por sessão:** compartilha `data\<title_id>\playtime.txt` e `playtime-sessions.txt` (até 200 sessões) com `LockFileEx` exclusivo e gravação atômica sem contagem duplicada.
 - **Estilos visuais de controle multiplataforma:** grade visual no Launcher para **Automático**, **Xbox Series X|S**, **Xbox 360**, **PS5**, **PS4**, **Nintendo Switch**, **Steam Deck** e **Teclado/Mouse**, com troca ao vivo do diagrama `platform.ttpf` no jogo e alias `ps5` no motor Native.
 - **Backup automático pré-atualização e restauração offline (rollback):** salva binários, `launcher.ini` e `data\<title>\*.ini` em `backups\previous-version\` antes de atualizar (preservando saves e cache de shaders) e permite restaurar com um clique em **Configurações**.
 - **Pré-aquecimento de shaders na GPU antes do jogo (Native):** opção no Launcher (`CLANCY_NATIVE_PRELOAD_WAIT`) para compilar pipelines conhecidos antes de entrar na partida e ampliação do limite de pré-carga em PCs com 32 GB RAM.
-- **Correções de estabilidade na renovação de filas DX12 (`v3.1.14`):**
-  - Suporte completo à renovação de filas com **Frame Generation ativo** (`screen.rs` recria `self.front` e o swapchain corretamente).
-  - Margem mínima de segurança (`HEADROOM = 256 MiB`) em `renew.rs` para evitar troca de filas sem folga de scratch memory.
-  - Drenagem e liberação da fila antiga antes de criar a nova em `submit.rs`, evitando dobrar o uso de memória de scratch do driver.
+- **Base atualizada para `v3.1.15`:** incorpora `drivers_own.rs` (prioridade WDDM para scratch memory AMD manter FPS quando a VRAM enche), otimizações de registradores em loops de shader (`loops.rs` / `leave.rs`) e serialização `in_turn` para RX 7000.
 - **Otimizações de VRAM, PCIe e upload (Native):** reserva de VRAM escalonada abaixo de 12 GiB (`MIN_RESERVE = 384 MiB`), TTL dividido no `HostCache` (`90 s` não-residente / `30 s` duplicata residente), `sync_copy_wc_nofence` com `_mm_mfence()` em lote no lasting pool, watermarks de upload heap em `64 MiB` com alocação fora do lock `self.backing`, guarda de residência em 8 GB e clamp de mips SRV.
 - **Renderização, CPU e qualidade visual:** Hardware VRS, `rows_asked`, clamp de radiância negativa e sparkles de reflexo no FSR/XeSS, ritmo XeSS/XeLL, pool buddy de constantes, descarte lock-free de upscalers, async compute lending, governador de LOD, volumes enxutos em AMD, prioridade em primeiro plano para texturas, filtro de eventos de áudio, proteções contra falhas do título e divisão de leme/rolagem em aeronaves.
 - **Atualizações pelo fork:** `Clancy Launcher.exe` verifica e baixa releases `Clancy-N-<versão>.zip` diretamente em `naitangs/clancy-larp`.

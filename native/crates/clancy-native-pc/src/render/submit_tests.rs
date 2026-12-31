@@ -128,49 +128,6 @@ fn how_far_the_card_has_come_can_be_said() {
     b.quiet();
 }
 
-/// New queues take the place of those there are while lists are on their way, and while one waits for a word that nobody has written.
-#[test]
-fn order_stays_as_it_was_when_queues_are_made_anew() {
-    let Some(b) = Bench::new() else { return };
-    let word = AtomicU64::new(0);
-    let at = word.as_ptr() as u64;
-    let done: [Arc<Word>; 2] = Default::default();
-    b.put(&[7, 0, 0, 0, 0]);
-    // The old queue for graphics stands still; what the new one gets has to wait behind it.
-    b.s.go(0, vec![Order::Wait { address: at, value: 1 }, b.copy(false, 0, 1)]);
-    b.s.signal(0, &done[0], 1);
-    // (And a list that was not sent yet: it goes to the old one.)
-    b.s.go(0, vec![b.copy(false, 1, 2)]);
-    let old = b.s.queue(0);
-    b.s.renew(true).unwrap();
-    assert!(b.s.queue(0) != old);
-    b.s.go(0, vec![b.copy(false, 2, 3)]);
-    b.s.signal(0, &done[0], 2);
-    std::thread::sleep(Duration::from_millis(20));
-    b.s.land();
-    b.s.let_go();
-    assert_eq!((done[0].now(), lock(&b.s.before).len()), (0, 1), "the four others had nothing to do, this one stays");
-    b.s.told(at, 1);
-    b.until("both batches", || done[0].now() == 2);
-    assert_eq!(b.has(4), [7; 4]);
-    b.s.let_go();
-    assert!(lock(&b.s.before).is_empty());
-    // Again and again, between all of them; and without the one for graphics.
-    let kept = b.s.queue(0);
-    for n in 0..20u64 {
-        b.s.renew(false).unwrap();
-        b.s.go(1, vec![b.copy(true, 3, 4), Order::Write { address: at, value: n + 2 }]);
-        b.s.signal(1, &done[1], n + 1);
-        b.s.go(0, vec![Order::Wait { address: at, value: n + 2 }, b.copy(false, 4, 0)]);
-        b.s.signal(0, &done[0], n + 3);
-    }
-    b.until("all of them", || done[0].now() == 22 && done[1].now() == 20);
-    assert!(b.s.queue(0) == kept);
-    b.s.let_go();
-    assert!(lock(&b.s.before).is_empty());
-    b.quiet();
-}
-
 #[test]
 fn queues_wait_for_each_others_words_whichever_comes_first() {
     let Some(b) = Bench::new() else { return };

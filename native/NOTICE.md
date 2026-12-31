@@ -833,3 +833,19 @@ switches are those of today).
 
 `pack/crates/clancy-native-shader/src/emit/bitcode/opt/more.rs` (`views_of_the_first_lane`: a place of 16 bits cut to them behind the first lane's read, with its test) and `SHORT_PLACES` of `pack/crates/clancy-native-pack/src/lib.rs`:
 - From Mandy by OreoFR (GPL-3.0-or-later; `14e0547b8`).
+
+
+`pack/crates/clancy-native-shader/src/emit/by_hash/code.rs` ("Light probes": eight cells asked in a loop) and `tests/light_probes.rs`:
+- From TrustNo1/Darner (GPL-3.0-or-later; `336f2a70`, PR #1346 by Avngr001).
+
+
+`pack/crates/clancy-native-shader/src/emit/leave.rs`, `lower.rs` (loops at their limit leave by their own end) and `pack/crates/clancy-native-pack/src/loops.rs`:
+- From TrustNo1/Darner (GPL-3.0-or-later; `1ac29631`, PR #1354); the idea and the shape of such loops from cool_fox's larp (`6becc5fc2`), by way of `ggwp`'s pull request 713.
+
+
+`crates/clancy-native-pc/src/render/recorder.rs` (`waits_for_blocks`) and `transfer.rs` (copies out of a texture shaders wrote):
+- From TrustNo1/Darner (GPL-3.0-or-later; `f474a841`; cause and places found by thelunt, after FrameHarbor's fix for tattoos).
+
+
+`crates/clancy-native-pc/src/render/programs.rs` (`InTurn`: plants thrown up in a field and the lamps' shadows of power cables drawn in turn on RX 7000 cards):
+- From Mandy by OreoFR (GPL-3.0-or-later; `74ead144d`, `6fb4b75af`), after Coroq (`020ea0c9`) and larp (`85004632c`, gamingwithhomie, after BoogieWoogie23, Sauce and RYUKI; which draws wait is Hustler AMD's count).

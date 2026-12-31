@@ -54,7 +54,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "clancy-native"
-version = "3.1.14"
+version = "3.1.15"
 dependencies = [
  "blake3",
  "clancy-native-loader",
@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-native-archive"
-version = "3.1.14"
+version = "3.1.15"
 dependencies = [
  "blake3",
  "clancy-native-shader",
@@ -77,7 +77,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-native-core"
-version = "3.1.14"
+version = "3.1.15"
 dependencies = [
  "anyhow",
  "thiserror",
@@ -87,21 +87,21 @@ dependencies = [
 
 [[package]]
 name = "clancy-native-deflate"
-version = "3.1.14"
+version = "3.1.15"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "clancy-native-formats"
-version = "3.1.14"
+version = "3.1.15"
 dependencies = [
  "fast-bcpack",
 ]
 
 [[package]]
 name = "clancy-native-game"
-version = "3.1.14"
+version = "3.1.15"
 dependencies = [
  "clancy-native-core",
  "clancy-native-formats",
@@ -115,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-native-grips"
-version = "3.1.14"
+version = "3.1.15"
 dependencies = [
  "tracing",
  "windows-sys",
@@ -123,7 +123,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-native-input"
-version = "3.1.14"
+version = "3.1.15"
 dependencies = [
  "clancy-native-core",
  "clancy-native-game",
@@ -138,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-native-loader"
-version = "3.1.14"
+version = "3.1.15"
 dependencies = [
  "anyhow",
  "blake3",
@@ -153,14 +153,14 @@ dependencies = [
 
 [[package]]
 name = "clancy-native-opus"
-version = "3.1.14"
+version = "3.1.15"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "clancy-native-pack"
-version = "3.1.14"
+version = "3.1.15"
 dependencies = [
  "blake3",
  "clancy-native-archive",
@@ -170,7 +170,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-native-pc"
-version = "3.1.14"
+version = "3.1.15"
 dependencies = [
  "blake3",
  "clancy-native-core",
@@ -192,7 +192,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-native-pe"
-version = "3.1.14"
+version = "3.1.15"
 dependencies = [
  "object",
  "thiserror",
@@ -200,7 +200,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-native-shader"
-version = "3.1.14"
+version = "3.1.15"
 dependencies = [
  "blake3",
  "clancy-native-tracy",
@@ -212,7 +212,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-native-sound"
-version = "3.1.14"
+version = "3.1.15"
 dependencies = [
  "clancy-native-formats",
  "clancy-native-loader",
@@ -225,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "clancy-native-tracy"
-version = "3.1.14"
+version = "3.1.15"
 dependencies = [
  "tracy-client",
  "tracy-client-sys",

@@ -44,6 +44,31 @@ Caches, saves, logs and the Proton prefix live outside the package folder
    bar); later starts load them from the cache. The log is `~/.local/share/clancy/play.log`,
    also shown in the terminal (`--no-tail` hides it).
 
+### The native engine (experimental)
+
+The engine the Windows version uses by default is in the package too. On Linux you ask for it:
+
+```bash
+./linux/run.sh --engine native /path/to/game/game_scarlett_master.exe
+```
+
+or put `CLANCY_ENGINE="native"` in `linux.env`. It was **not tried on Linux by us**: please say how
+it went. Without it, or with `--engine classic`, the usual engine starts as before; both use
+the same saves and settings.
+
+- The first start makes the engine's shaders and the game's program from your own copy, then compiles
+  the pipelines for your driver. Both take minutes and are kept; an update, another card, another
+  Proton or another driver does what is needed again. `CLANCY_NATIVE_COMPILE=0` skips the second
+  part, and the game then stutters until it has met everything.
+- It needs 3 GB free in the package's folder, which must be writable (`bin/native`).
+- The card and driver must offer mesh shaders, shader model 6.6 and enhanced barriers through
+  `vkd3d-proton`. If something is missing, the script says what.
+- `--console series-s` after `--` picks the lighter console, as with the usual engine.
+- Logs, in `~/.local/share/clancy/logs`: `native.log` (the game), `native-setup.log` and
+  `native-compile.log`. Send all three with a report.
+
+### Settings
+
 The Windows launcher is not used on Linux: settings are in F10 in game (saved to
 `settings.ini`) and in `~/.config/clancy/linux.env` (below).
 
@@ -130,5 +155,5 @@ Set `CLANCY_LINUX_INHIBIT_IDLE=0` (environment or `linux.env`) to turn this off.
 
 Open an issue at https://github.com/ka1qux/clancy-larp/issues titled
 `[Linux] <card>, <distro>, <Proton version>, <what happened>`, with `play.log` from
-`~/.local/share/clancy` and the output of `./linux/setup.sh --check`. Say what worked too:
+`~/.local/share/clancy` (native engine: the three `native*.log` files of its `logs` folder) and the output of `./linux/setup.sh --check`. Say what worked too:
 the picture, the sound, the controls, frame generation, how long the first start took.

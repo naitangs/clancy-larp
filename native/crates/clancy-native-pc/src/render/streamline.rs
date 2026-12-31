@@ -589,13 +589,6 @@ pub(super) fn before_device(card: &DXGI_ADAPTER_DESC1, name: &str) {
     }
 }
 
-/// Whether the queue for graphics is the one behind Streamline's own. (Then it stays that for good, whatever becomes of Streamline.)
-pub(super) fn has_queue() -> bool {
-    HAS_QUEUE.load(Relaxed)
-}
-
-static HAS_QUEUE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// The device is there: the queue for graphics behind Streamline's own; none: it is made as ever.
 pub(super) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     if phase() != LOADED {
@@ -605,7 +598,6 @@ pub(super) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     match hands_over(sl, device) {
         Ok(queue) => {
             PHASE.store(READY, Release);
-            HAS_QUEUE.store(true, Relaxed);
             Some(queue)
         }
         Err(why) => {

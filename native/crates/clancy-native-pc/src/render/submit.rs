@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Acquire, Ord
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentThread, INFINITE, SetEvent, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, WaitForSingleObject, WaitOnAddress,
@@ -160,7 +160,7 @@ struct Going {
     ran: Vec<(usize, Vec<u64>)>,
     notes: Vec<(u64, u32)>,
     signalled: u64,
-    /// The queue it goes to. Another takes its place now and then ([`Submission::renew`]).
+    /// The queue it goes to.
     queue: Option<ID3D12CommandQueue>,
 }
 
@@ -215,8 +215,6 @@ pub(crate) struct Submission {
     more: (Mutex<bool>, Condvar),
     cards: [Card; QUEUES],
     signals: Signals,
-    /// Queues that others took the place of, each with a fence that says 1 when it is through.
-    before: Mutex<Vec<(ID3D12CommandQueue, ID3D12Fence)>>,
     pub(crate) counts: Counts,
 }
 
@@ -242,7 +240,6 @@ impl Submission {
             ready: Default::default(),
             more: Default::default(),
             signals: Signals::new(device)?,
-            before: Mutex::default(),
             counts: Counts::default(),
         })
     }
@@ -250,62 +247,6 @@ impl Submission {
     /// The card's queue for one of the engine's, as it is now.
     pub(crate) fn queue(&self, which: usize) -> ID3D12CommandQueue {
         lock(&self.cards[which].going).queue.clone().expect("every card has its queue")
-    }
-
-    /// New queues of the card's take the place of those there are ([`super::renew`]). What they get runs behind all the old ones were given: order stays as
-    /// it was. `graphics`: that one too. (By the thread that shows the frames, before it gives the card anything for one.)
-    pub(crate) fn renew(&self, graphics: bool) -> Result<(), String> {
-        for card in self.cards.iter().skip(usize::from(!graphics)) {
-            let kind = if card.kind == 0 { D3D12_COMMAND_LIST_TYPE_DIRECT } else { D3D12_COMMAND_LIST_TYPE_COMPUTE };
-            // SAFETY: a plain creation.
-            let turn: ID3D12Fence =
-                unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(err("a fence between two queues"))?;
-            let mut g = lock(&card.going);
-            let which = self.cards.iter().position(|c| std::ptr::eq(c, card)).unwrap_or(0);
-            self.flush(which, &mut g);
-            let Some(old) = g.queue.as_ref() else { continue };
-            // SAFETY: live queue and a fence of ours.
-            unsafe { old.Signal(&turn, 1).map_err(err("the old queue's signal"))? };
-            // SAFETY: fence and event are local and valid for the wait; WaitForSingleObject is bounded to 2 s.
-            let drained = unsafe {
-                if turn.GetCompletedValue() >= 1 {
-                    true
-                } else if let Ok(ev) = CreateEventW(None, false, false, None) {
-                    let ok = turn.SetEventOnCompletion(1, ev).is_ok() && WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0;
-                    let _ = CloseHandle(ev);
-                    ok
-                } else {
-                    false
-                }
-            };
-            if drained {
-                // Drop the old queue before creating the new one so driver scratch memory is released first.
-                // `g` stays locked while `g.queue` is temporarily `None`, so concurrent callers never observe it empty.
-                drop(g.queue.take());
-                // SAFETY: a plain creation.
-                let new: ID3D12CommandQueue = unsafe {
-                    self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() }).map_err(err("a queue anew"))?
-                };
-                g.queue = Some(new);
-            } else {
-                // Fallback if the old queue did not drain within 2 s: chain behind `turn` and defer release.
-                // SAFETY: plain creation and live queues/fence.
-                let new: ID3D12CommandQueue = unsafe {
-                    self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() }).map_err(err("a queue anew"))?
-                };
-                unsafe { new.Wait(&turn, 1).map_err(err("the new queue's wait"))? };
-                if let Some(old) = g.queue.replace(new) {
-                    lock(&self.before).push((old, turn));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// The queues of before go, as far as the card is through with them.
-    pub(crate) fn let_go(&self) {
-        // SAFETY: a plain query.
-        lock(&self.before).retain(|(_, turn)| unsafe { turn.GetCompletedValue() } == 0);
     }
 
     /// The engine's queue `which` is given a list with this in it. (It may stay here until [`Self::sent`].)
@@ -426,7 +367,6 @@ impl Submission {
         }
         // (Behind that: a batch that is through finds the words it wrote in memory before its own is.)
         self.signals.look(&self.mapper);
-        let mut returned = Vec::new();
         for (card, &done) in self.cards.iter().zip(&done) {
             loop {
                 let l = {
@@ -436,13 +376,11 @@ impl Submission {
                     }
                     landing.pop_front().expect("just seen")
                 };
-                returned.clear();
                 for (pair, marks) in &l.ran {
                     clock::landed(card.kind, *pair, marks);
                     super::work::landed(card.kind, *pair);
-                    returned.push(*pair);
+                    self.give_back(*pair);
                 }
-                self.give_back_batch(card.kind, &returned);
                 for &(address, value) in &l.notes {
                     if word(address & !7).is_some() {
                         // SAFETY: memory of the title's, which its card's queue was told to write.
@@ -510,26 +448,6 @@ impl Submission {
             pair.kind
         };
         lock(&self.free[kind]).push(pair);
-        *lock(&self.more.0) = true;
-        self.more.1.notify_one();
-    }
-
-    fn give_back_batch(&self, kind: usize, pairs: &[usize]) {
-        if pairs.is_empty() {
-            return;
-        }
-        let mut longest = 0u64;
-        {
-            let mut all = lock(&self.pairs);
-            for &pair in pairs {
-                let p = &mut all[pair];
-                debug_assert_eq!(p.kind, kind);
-                (p.begun, p.sent) = (false, false);
-                longest = longest.max(p.since.elapsed().as_micros() as u64);
-            }
-        }
-        self.counts.longest.fetch_max(longest, Relaxed);
-        lock(&self.free[kind]).extend_from_slice(pairs);
         *lock(&self.more.0) = true;
         self.more.1.notify_one();
     }

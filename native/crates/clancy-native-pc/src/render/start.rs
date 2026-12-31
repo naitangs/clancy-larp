@@ -162,16 +162,8 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         let (space, views, all) = (space.clone(), views.clone(), space.clone());
         super::crash::ask(Box::new(move |va| space.what_is(va).or_else(|| views.beside(va))), Box::new(move || all.whereabouts()));
     }
-    // (One of its own, which nobody else holds: what the driver keeps for a queue goes with it, when another takes its place. Streamline's stays.)
-    let own = if super::streamline::has_queue() {
-        graphics.clone()
-    } else {
-        // SAFETY: a plain creation.
-        unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }) }.map_err(crate::d3d::err("the queue for graphics"))?
-    };
-    super::probe::crowds(&device);
-    let lists = Arc::new(Submission::new(&device, own, space.mapper().clone())?);
-    let screen = Arc::new(Screen::new(&device, lists.queue(0), textures.clone(), Box::new(Asked), |_| window::handle(), crate::panels::over)?.of(lists.clone()));
+    let lists = Arc::new(Submission::new(&device, graphics.clone(), space.mapper().clone())?);
+    let screen = Arc::new(Screen::new(&device, lists.queue(0), textures.clone(), Box::new(Asked), |_| window::handle(), crate::panels::over)?);
     // SAFETY: the caller's.
     let engine = unsafe { Engine::at(base) };
     let met = Arc::new(Met::new(pack.clone()));

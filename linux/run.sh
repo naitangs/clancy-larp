@@ -5,6 +5,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 SCRIPT_PATH="$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")"
 # shellcheck source=/dev/null
 source "$SCRIPT_DIR/common.sh"
+# shellcheck source=/dev/null
+source "$SCRIPT_DIR/native.sh"
 
 REPO_ROOT="$(clancy_repo_root)"
 clancy_load_config "$REPO_ROOT"
@@ -14,6 +16,7 @@ RUN_SETUP=0
 NO_TAIL=0
 PRINT_ENV=0
 PROFILE="release"
+ENGINE=""
 GAME_ARG=""
 PASS_ARGS=()
 
@@ -27,6 +30,8 @@ Options:
   --dry-run                Prepare without passing --execute to clancy.exe
   --setup                  Run linux/setup.sh before launching
   --profile <name>         Binary profile: release (default), diag, or tracy
+  --engine <name>          classic (default) or native: the engine the Windows version uses
+                           (experimental on Linux; or CLANCY_ENGINE in linux.env)
   --gpu <auto|nvidia|amd>  Override GPU vendor detection
   --no-tail                Do not stream play.log to stdout while running
   --print-env              Print resolved environment and command, then exit
@@ -51,6 +56,14 @@ while [[ $# -gt 0 ]]; do
         exit 1
       fi
       PROFILE="$2"
+      shift 2
+      ;;
+    --engine)
+      if [[ $# -lt 2 ]]; then
+        printf 'error: --engine requires classic or native.\n' >&2
+        exit 1
+      fi
+      ENGINE="$2"
       shift 2
       ;;
     --gpu)
@@ -97,6 +110,15 @@ case "$PROFILE" in
   release|diag|tracy) ;;
   *)
     printf 'error: invalid profile "%s" (expected release, diag, or tracy).\n' "$PROFILE" >&2
+    exit 1
+    ;;
+esac
+
+ENGINE="${ENGINE:-${CLANCY_ENGINE:-classic}}"
+case "$ENGINE" in
+  classic|native) ;;
+  *)
+    printf 'error: invalid engine "%s" (expected classic or native).\n' "$ENGINE" >&2
     exit 1
     ;;
 esac
@@ -293,6 +315,7 @@ RUN_ARGS+=("${PASS_ARGS[@]}")
 
 if [[ "$PRINT_ENV" -eq 1 ]]; then
   cat <<EOF
+Engine:                       $ENGINE
 GPU vendor:                   $GPU_VENDOR
 PROTONPATH:                   $PROTONPATH
 WINEPREFIX:                   $WINEPREFIX
@@ -353,7 +376,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [[ "$NO_TAIL" -eq 0 ]]; then
+if [[ "$NO_TAIL" -eq 0 && "$ENGINE" == classic ]]; then
   tail -n +1 -f "$CLANCY_LINUX_LOG" &
   TAIL_PID=$!
 fi
@@ -373,6 +396,24 @@ if [[ "$DRY_RUN" -eq 0 && "$GPU_VENDOR" == "amd" && -n "${CLANCY_FSR_PATH:-}" &&
     printf 'warning: could not set Windows 11 for clancy.exe: FSR frame generation may not start.
 ' >&2
   fi
+fi
+
+if [[ "$ENGINE" == native ]]; then
+  # The same per-program setting for the native engine's game.
+  if [[ "$DRY_RUN" -eq 0 && "$GPU_VENDOR" == "amd" && -n "${CLANCY_FSR_PATH:-}" && "${CLANCY_WIN11:-1}" != "0" ]] &&
+    ! clancy_has_win11_appdefault "$WINEPREFIX/pfx/user.reg" clancy-game; then
+    umu-run reg add 'HKCU\Software\Wine\AppDefaults\clancy-game.exe' /v Version /t REG_SZ /d win11 /f >/dev/null 2>&1 ||
+      printf 'warning: could not set Windows 11 for clancy-game.exe: FSR frame generation may not start.\n' >&2
+  fi
+  CONSOLE="${CLANCY_CONSOLE:-series-x}"
+  for ((i = 0; i < ${#PASS_ARGS[@]}; i++)); do
+    if [[ "${PASS_ARGS[i]}" == --console ]]; then
+      CONSOLE="${PASS_ARGS[i + 1]:-$CONSOLE}"
+    fi
+  done
+  RC=0
+  clancy_native_play "$(dirname "$CLANCY_EXE")/native" "$GAME_EXE" "$PROTON_DIR" "$CONSOLE" "$((1 - DRY_RUN))" || RC=$?
+  exit "$RC"
 fi
 
 set +e

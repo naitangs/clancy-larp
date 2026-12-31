@@ -36,7 +36,7 @@ use super::listing;
 use super::many;
 use super::pipelines::{Made, Rectangles};
 use super::plan::{Plan, Run, Source, StagePlan, WordsAt};
-use super::programs::{Program, Programs};
+use super::programs::{InTurn, Program, Programs};
 use super::rays::Rays;
 use super::rest::{self, Rest};
 use super::rr;
@@ -525,6 +525,19 @@ fn padded(size: u32, end: u32) -> u32 {
     if size != 0 && end > size && end <= 0x1_0000 { end.next_multiple_of(256) } else { 0 }
 }
 
+/// The programs that make a picture on the card and pack it into blocks: the one that paints a tile of the ground, the one that puts a skin together, and
+/// the packers (BC1 fast and slow, BC3, BC5, BC7).
+const PAINTS_A_TILE: u64 = 0x7684_dd77_8f02_c82f;
+const MAKES_BLOCKS: [u64; 6] =
+    [0x829c_b781_768e_05c0, 0x542c_f11d_9113_c8ad, 0x4e29_6b18_85c3_7b29, 0x9598_8cc1_e16f_1d89, 0xa2fb_d6dd_5d79_1513, 0xba2e_a928_faff_d2b0];
+
+/// Whether a draw or dispatch waits for all in front of it because it makes blocks. Tile after tile and map after map go through the same few textures:
+/// painted, packed, copied to where they stay. The engine's own barriers do not hold these steps apart, and single blocks of one map stood in another
+/// (coloured squares on the ground, blocks in tattoos). [`Recorder::texels`] waits for what was packed.
+fn waits_for_blocks([compute, _, pixel]: [Option<u64>; 3], dispatch: bool) -> bool {
+    if dispatch { compute.is_some_and(|hash| MAKES_BLOCKS.contains(&hash)) } else { pixel == Some(PAINTS_A_TILE) }
+}
+
 /// Where a table's entry leads.
 #[derive(Clone, Copy, Debug)]
 struct Cell {
@@ -700,6 +713,8 @@ pub(crate) struct Recorder {
     /// Our list's number and the calls written down of it ([`listing`]).
     number: u64,
     calls: u32,
+    /// How many draws of it are of a program some of whose draws wait ([`InTurn::Some`]).
+    in_turn: u32,
     inbox: Arc<Inbox>,
     /// Room for what [`Self::barriers`] reads: empty between its calls.
     said: Vec<Said>,
@@ -791,6 +806,7 @@ impl Recorder {
             token: 0,
             number: 0,
             calls: 0,
+            in_turn: 0,
             inbox,
             said: Vec::new(),
             worked: false,
@@ -954,6 +970,7 @@ impl Recorder {
         }
         self.worked = false;
         self.calls = 0;
+        self.in_turn = 0;
         self.sets = Default::default();
         self.fixed = Fixed::default();
         self.vertices.clear();
@@ -1223,7 +1240,8 @@ impl Recorder {
                 self.write_down(Pipe::Graphics, "LEFT OUT (arguments)", None, None, None);
                 return;
             }
-            if waits_for_windows(self.hashes()[2], work) {
+            let in_turn = self.program.as_ref().map_or(InTurn::No, |(_, program)| program.in_turn).waits(&mut self.in_turn);
+            if in_turn || waits_for_windows(self.hashes()[2], work) || waits_for_blocks(self.hashes(), false) {
                 self.tracker.memory();
             }
             if self.tracker.waits() || crash::on() && matches!(work, Work::Indirect { .. }) {
@@ -1383,7 +1401,7 @@ impl Recorder {
                 self.write_down(pipe, "LEFT OUT (arguments)", None, None, None);
                 return;
             }
-            if sums_exposure(self.hashes()[0]) {
+            if sums_exposure(self.hashes()[0]) || waits_for_blocks(self.hashes(), true) {
                 self.tracker.memory();
             }
             self.tracker.emit(&list);

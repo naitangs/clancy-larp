@@ -434,16 +434,17 @@ such counter. That new heaps bring it back is not yet measured in the game.
 
 A program with more values than the card has registers keeps the rest in scratch memory, which the driver makes for each queue (2.4 KB for each lane of
 `39f0e9aeb156a61c`, the light from other surfaces: 288 MiB on an RX 7800 XT). On a full card Windows moves that out too. Measured without the game: such a
-program took 11 ms, and 466 with its scratch memory outside; it came back only when 2.5 to 4.5 GB more were free. The driver takes no priority for it, `Evict` and
-`MakeResident` do nothing, and a program that wants more only adds to it. A new queue had new scratch memory on the card and took 11 ms at the same moment.
-That is what players of 8 GB cards saw: 20 frames a second, then 4, with 400 MiB free, until the next start.
+program took 11 ms, and 466 with its scratch memory outside; it came back only when gigabytes more were
+free. `Evict` and `MakeResident` do nothing to it, new queues mostly got new scratch memory outside the card, and Direct3D has no call that says what it counts: to
+Windows it counts least of all. That is what players of 8 GB cards saw: 20 frames a second, then 4, with 400 MiB free, until the next start.
 
-So the engine's queues are made anew (`renew.rs`, `Submission::renew`) when 64 MiB or more have been outside for two looks (6 s), a frame takes 1.8 times
-as long as it did before (and 25 ms or more), and the game has no more of the card than Windows gives it, what is outside
-counted as had: over that Windows puts all that is new outside at once, new scratch memory too (measured). It is tried again after 9, 15, 30, 60 and 120 s if that did
-not help, then no more until all is on the card again. The new queues wait for the old ones, which go at the next look. The window's buffers belong to the
-queue for graphics if the window has none of its own, and are made anew with it. With Streamline that queue stays, and only the four for dispatches change.
-`CLANCY_NATIVE_RENDER_RENEW=0` leaves them alone; `=<n>` makes them anew at each n-th look, for tests.
+So it is told Windows for the driver (`drivers_own.rs`, on AMD's cards, not under Wine). The driver asks the runtime for memory, and the runtime asks Windows
+(`NtGdiDdDDICreateAllocation`), in this process. That call leads through here: what was not asked for as a resource (`CreateResource` is not set) is the
+driver's own, and gets the highest rank (`D3DKMTSetAllocationPriority`). On an RX 7800 XT the scratch memory of a queue is one such call for 128, 128 and 26 MiB.
+Measured without the game, 550 MiB over what Windows gives: 11 ms in 4 runs of 4, and 255 ms in 4 of 4 without it. In the game, on a card filled to the brim: 46 to 51
+frames a second in 4 runs of 4, where it fell to 11 and stayed there. `CLANCY_NATIVE_DRIVERS_OWN=0` turns it off.
+
+And `39f0e9aeb156a61c` needs none any more, others less ([MAKING_THE_PACK.md](MAKING_THE_PACK.md), "Eight cells in a loop", "Loops that leave by their own end").
 
 Three more switches are for tests alone (`probe.rs`): `CLANCY_NATIVE_PROBE=1` has a queue of its own read a stretch of every heap every five seconds and says which
 kinds lie outside, and `CLANCY_NATIVE_AWAY=<kind>[/n],...` makes memory of a kind (each n-th piece) beside the card (`whole`, `dealt`, `field`, `mapped`, `builds`,

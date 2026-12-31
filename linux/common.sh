@@ -592,10 +592,11 @@ clancy_has_native_d3dcompiler() {
 }
 # Whether the prefix's user.reg (arg 1) reports Windows 11 to clancy.exe (Wine's per-program
 # AppDefaults "Version"), as linux/run.sh sets it on AMD for FSR frame generation.
+# ($2: the program, `clancy` if not given.)
 clancy_has_win11_appdefault() {
   [[ -f "$1" ]] || return 1
-  awk '
-    /^\[/ { inside = (tolower($0) ~ /^\[software\\+wine\\+appdefaults\\+clancy\.exe\]/) ; next }
+  awk -v program="${2:-clancy}" '
+    /^\[/ { inside = (tolower($0) ~ "^\\[software[\\\\]+wine[\\\\]+appdefaults[\\\\]+" program "[.]exe\\]") ; next }
     inside && tolower($0) ~ /^"version"="win11"/ { found = 1 }
     END { exit found ? 0 : 1 }
   ' "$1"

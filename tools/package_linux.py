@@ -2,8 +2,7 @@
 
     python -I tools/package_linux.py <Clancy-X.Y.Z.zip> <repo> <rev> <Clancy-X.Y.Z-linux.zip>
 
-Takes every file of the Windows zip but the launcher, its native engine and the Windows-only
-helpers, and adds
+Takes every file of the Windows zip but the launcher and the Windows-only helpers, and adds
 `linux/` and `docs/linux.md` (as `README-LINUX.md`) as git has them at `rev` (LF line ends, the
 scripts executable). Entries sorted, deflate level 9, one fixed date, so the same inputs make the
 same zip. Writes `<out>.sha256` beside it.
@@ -23,7 +22,7 @@ WINDOWS_ONLY = {
     "VERSION",
     "nvidia-shader-heap.cmd",
 }
-# The native engine: the launcher prepares and starts it, and that is for Windows alone.
+# The native engine, which `linux/native.sh` prepares and starts; the version goes beside it.
 NATIVE = "bin/native/"
 DATE = (2026, 1, 1, 0, 0, 0)
 
@@ -45,15 +44,17 @@ def main():
     files = {}
     with zipfile.ZipFile(win) as z:
         for i in z.infolist():
-            if i.is_dir() or i.filename in WINDOWS_ONLY or i.filename.startswith(NATIVE):
+            if i.is_dir() or i.filename in WINDOWS_ONLY:
                 continue
             files[i.filename] = (z.read(i), 0o100644)
+        files[NATIVE + "version.txt"] = (z.read("VERSION"), 0o100644)
     for line in git(repo, "ls-tree", "-r", rev, "--", "linux").decode().splitlines():
         meta, path = line.split("\t", 1)
         mode, _, blob = meta.split()
         files[path] = (git(repo, "cat-file", "blob", blob), int(mode, 8))
     files["README-LINUX.md"] = (git(repo, "show", f"{rev}:docs/linux.md"), 0o100644)
-    for must in ("bin/clancy.exe", "bin/clancy-crash-dump.exe", "linux/run.sh", "linux/setup.sh", "LICENSE", "NOTICE"):
+    engine = (NATIVE + name for name in ("clancy-native.exe", "clancy_native.dll", "render.pipelines", "NOTICE.md"))
+    for must in ("bin/clancy.exe", "bin/clancy-crash-dump.exe", *engine, "linux/run.sh", "linux/native.sh", "linux/setup.sh", "LICENSE", "NOTICE"):
         if must not in files:
             sys.exit(f"missing from the package: {must}")
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:

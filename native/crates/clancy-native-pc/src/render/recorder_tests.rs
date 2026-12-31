@@ -421,6 +421,34 @@ fn only_the_far_windows_wait_unasked() {
     assert!(!waits_for_windows(Some(0xa09d_cf11_2c93_45a6), indirect) && !waits_for_windows(None, indirect));
 }
 
+#[test]
+fn whatever_makes_blocks_waits_unasked() {
+    let of = |compute, pixel| [compute, None, pixel];
+    assert!(waits_for_blocks(of(None, Some(0x7684_dd77_8f02_c82f)), false) && !waits_for_blocks(of(None, Some(0x52)), false));
+    assert!(waits_for_blocks(of(Some(0x542c_f11d_9113_c8ad), None), true) && !waits_for_blocks(of(Some(0x54), None), true));
+    // (A context keeps the names of the last program of the other kind.)
+    assert!(!waits_for_blocks(of(Some(0x542c_f11d_9113_c8ad), Some(0x52)), false) && !waits_for_blocks(of(None, None), true));
+}
+
+/// A copy out of a texture shaders write waits for them, also where the engine has no barrier in between; one out of any other does not.
+#[test]
+fn a_copy_waits_for_the_shaders_that_wrote_its_source() {
+    let Some(mut d) = Desk::new("copy_waits", &[], &[]) else { return };
+    let (to, ..) = d.texture(28, 0, 1, false, 0x9_0000_0000);
+    let (written, ..) = d.texture(28, UNORDERED, 1, false, 0);
+    let (plain, ..) = d.texture(28, 0, 1, false, 0x9_0010_0000);
+    for (from, waits) in [(written, 1), (plain, 0), (written, 1)] {
+        let (to, from) = (d.end(0, to, [0; 2], [0; 6], 0), d.end(0, from, [0; 2], [0; 6], 0));
+        // Once so that all three are known, and then with nothing left to wait for.
+        d.copy(to, from);
+        let list = d.rec.list();
+        d.rec.tracker.emit(&list);
+        let before = d.rec.tracker.counts.emitted;
+        d.copy(to, from);
+        assert_eq!(d.rec.tracker.counts.emitted - before, waits);
+    }
+}
+
 /// The screen's particles get no more groups than a card may be given, and the engine's own number where that is one.
 #[test]
 fn a_runaway_count_of_particles_is_held() {

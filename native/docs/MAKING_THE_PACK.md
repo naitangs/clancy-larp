@@ -188,6 +188,17 @@ lights reach glass and other see-through things. The outline of a light was plac
 tiles, so the two were apart by up to a tile toward the right and lower edge: at 1704 by 960 (2560 by 1440 with DLSS Quality) by three quarters of one
 in width. A light missing from a tile it reaches is a dark triangle there. The edges go by the true size now (`by_hash/code.rs`, "Light grid").
 
+**Eight cells in a loop (version 8).** The program that places the light probes (`39f0e9aeb156a61c`) asks in two places whether one of the eight cells
+about a point is free. The title's compiler wrote that out for every way it can go: 320 of the program's 326 KiB. AMD's compiler runs out of registers
+over it, and the whole program works out of scratch memory. The converter puts a loop of 77 instructions in either place (`by_hash/code.rs`, "Light
+probes"), with the same answer; a test walks through it for every way the eight can lie and be used.
+
+**Loops that leave by their own end (version 8).** The converter holds each loop to a number of rounds. A lane that got there returned from the program, out
+of the middle of the loop, and AMD's compiler kept the values of the whole program for that way out: the lights in the air (`6697dff15287e544`) had 256 registers
+and 3,168 bytes a lane in scratch memory. Now it takes the loop's own way out, and the loops around end with it (`emit/leave.rs`). 1,310 compute programs come
+out changed (`loops.rs` names them); below the limit they do what they did. In logs of players whose frames had become slow on a full card, the programs that
+took the time were `39f0e9aeb156a61c` each time, and with it `6697dff15287e544`, `0a5ecfee6b79e13b`, `13f18b271bfdaca6` and `9c15f00bc28065f6`, all of them among these.
+
 **What a new version costs.** `make` takes the pack of the version before (`--before`), and only what has changed is converted. Version 4 of the last
 release was for NVIDIA's cards alone; the next one (5 there, 4 elsewhere) changes some sixty programs for everybody.
 

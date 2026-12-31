@@ -18,7 +18,7 @@ const LIBRARY: &str = "clancy_native.dll";
 const PACK: &str = "render.pack";
 const PACK_TAG: &[u8; 8] = b"CLNPACK2";
 /// Another number, and every player's pack is made again; what comes out the same is taken from the one before.
-const PACK_VERSION: u32 = 7;
+const PACK_VERSION: u32 = 8;
 /// The oldest version anything is taken from. (With the fourth most programs for NVIDIA's cards came out otherwise, and two thousand for AMD's:
 /// packs from before it are of no use, whatever `clancy_native_pack` has in its lists.)
 const TAKEN_SINCE: u32 = 4;
@@ -62,9 +62,11 @@ pub fn run(game: &Path, told: &Path, stamp: &str, name: &str) -> i32 {
     }
 }
 
-/// `clancy-native compile <the folder for how far it is> [behind]`, in the environment of a game: the game's program compiles every pipeline the engine
+/// `clancy-native compile <the folder for how far it is> [behind | alone]`, in the environment of a game: the game's program compiles every pipeline the engine
 /// may draw with, so that no game compiles one. Asked to stop, or when whoever started it is gone (its standard input ends), it keeps what is made.
-pub fn compile(told: &Path, behind: bool) -> i32 {
+/// `behind`: with what the PC has to spare. `alone`: its standard input says nothing (a script's on Linux, which has none).
+pub fn compile(told: &Path, how: &str) -> i32 {
+    let (behind, heard) = (how == "behind", how != "alone");
     let far = Far { file: told.join("prepare-progress.txt"), stop: told.join("prepare-stop"), said: Cell::new(None) };
     far.write("listing", 0, 0, "");
     let Some(program) = std::env::current_exe().ok().and_then(|own| Some(own.parent()?.join(PROGRAM))).filter(|p| p.is_file()) else {
@@ -75,6 +77,9 @@ pub fn compile(told: &Path, behind: bool) -> i32 {
     let alone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let gone = alone.clone();
     std::thread::spawn(move || {
+        if !heard {
+            return;
+        }
         let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
         gone.store(true, std::sync::atomic::Ordering::Relaxed);
     });
@@ -184,6 +189,7 @@ impl Far {
 }
 
 /// Microsoft's Direct3D runtime for the game's program, in `D3D12` beside it: the one the launcher fetched for Clancy, a folder above.
+/// Under Wine Direct3D is somebody else's, and that file is not looked for.
 fn direct3d(folder: &Path) -> Result<(), Refusal> {
     let to = folder.join("D3D12");
     let have = std::fs::read(to.join("D3D12Core.dll")).ok();
@@ -192,8 +198,18 @@ fn direct3d(folder: &Path) -> Result<(), Refusal> {
             std::fs::create_dir_all(&to).map_err(of(&to))?;
             put(&to.join("D3D12Core.dll"), &core)
         }
-        None if have.is_none() => Err(Refusal { kind: "files", why: "Microsoft's D3D12Core.dll is not there".into() }),
+        None if have.is_none() && !on_wine() => Err(Refusal { kind: "files", why: "Microsoft's D3D12Core.dll is not there".into() }),
         _ => Ok(()),
+    }
+}
+
+/// Whether this is Wine, whose `ntdll` says so.
+fn on_wine() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    // SAFETY: plain lookups in a library that is always there.
+    unsafe {
+        let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+        !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
     }
 }
 

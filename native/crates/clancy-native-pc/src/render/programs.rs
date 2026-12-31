@@ -39,6 +39,55 @@ pub(crate) struct Program {
     pub(crate) bounded: bool,
     /// Each of its dispatches stands between two full barriers on Radeon ([`super::rays::far`]).
     pub(crate) alone: bool,
+    /// Whether its draws wait for the ones before them ([`in_turn`]).
+    pub(crate) in_turn: InTurn,
+}
+
+/// The mesh programs of the plants a car throws up in a field, and of the shadows lamps give to power cables.
+const PLANTS_THROWN_UP: u64 = 0xb092_3317_5cb8_6373;
+const CABLES_SHADOWS: u64 = 0x32c5_e0e6_2380_b489;
+
+/// Which draws of a program wait for the ones before them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InTurn {
+    No,
+    Every,
+    /// Of those on a list of ours the first [`SOME`], then one in as many: a wait at each costs frames.
+    Some,
+}
+
+/// See [`InTurn::Some`].
+const SOME: u32 = 8;
+
+impl InTurn {
+    /// Whether the draw at hand waits. `drawn`: how many of the third kind the list has so far.
+    pub(crate) fn waits(self, drawn: &mut u32) -> bool {
+        match self {
+            Self::No => false,
+            Self::Every => true,
+            Self::Some => {
+                let n = std::mem::replace(drawn, drawn.wrapping_add(1));
+                n < SOME || n.is_multiple_of(SOME)
+            }
+        }
+    }
+}
+
+/// Whether the draws of a mesh program go one after the other: these two on an RX 7000 under Windows, where such draws are reported to stop the card. The
+/// picture is the same. `CLANCY_NATIVE_PLANTS_IN_TURN`: `0` never, `1` on any card.
+fn in_turn(mesh: Option<u64>) -> InTurn {
+    let turn = match mesh {
+        Some(PLANTS_THROWN_UP) => InTurn::Every,
+        Some(CABLES_SHADOWS) => InTurn::Some,
+        _ => return InTurn::No,
+    };
+    static SWITCH: OnceLock<Option<bool>> = OnceLock::new();
+    let asked = *SWITCH.get_or_init(|| match std::env::var("CLANCY_NATIVE_PLANTS_IN_TURN").ok()?.trim() {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    });
+    if asked.unwrap_or_else(|| super::card::radeon() == Some(super::card::Radeon::Rdna3) && !crate::panels::on_wine()) { turn } else { InTurn::No }
 }
 
 /// The words the engine described an object with.
@@ -254,7 +303,7 @@ impl Programs {
                 let (samples, sample_mask) = of.graphics.as_ref().map_or((1, 1), |g| (g.samples.Count.max(1), g.sample_mask));
                 self.counts.objects.fetch_add(1, Relaxed);
                 let light = light::part_of(&of);
-                Some(Arc::new(Program { light, role: super::recorder::estimate::role_of(&of), bounded: super::runaway::bounds(of.compute), alone: super::rays::far::gathers(of.compute), of, words: words.clone(), whole, quad: OnceLock::new(), raw, samples, sample_mask }))
+                Some(Arc::new(Program { light, role: super::recorder::estimate::role_of(&of), bounded: super::runaway::bounds(of.compute), alone: super::rays::far::gathers(of.compute), in_turn: in_turn(of.mesh), of, words: words.clone(), whole, quad: OnceLock::new(), raw, samples, sample_mask }))
             }
             Err(why) => {
                 self.counts.unknown.fetch_add(1, Relaxed);
@@ -424,5 +473,35 @@ mod keep_tests {
             seen[idx] = true;
         }
         assert!(seen.iter().all(|&hit| hit));
+    }
+}
+
+#[cfg(test)]
+mod turn_tests {
+    use super::super::card::{self, Radeon};
+    use super::*;
+
+    /// The draws of two mesh programs wait on an RX 7000 alone: all of the plants', and of the cables' shadows the first eight of a list, then one in eight.
+    #[test]
+    fn plants_and_cables_shadows_are_drawn_in_turn_on_an_rx_7000() {
+        if std::env::var_os("CLANCY_NATIVE_PLANTS_IN_TURN").is_some() || crate::panels::on_wine() {
+            return;
+        }
+        let said = |card| {
+            card::TEST_RADEON.set(card);
+            let said = [Some(PLANTS_THROWN_UP), Some(CABLES_SHADOWS), Some(1), None].map(in_turn);
+            card::TEST_RADEON.set(None);
+            said
+        };
+        for card in [Some(Radeon::Rdna2), Some(Radeon::Later)] {
+            assert_eq!(said(card), [InTurn::No; 4], "{card:?}");
+        }
+        assert_eq!(said(Some(Radeon::Rdna3)), [InTurn::Every, InTurn::Some, InTurn::No, InTurn::No]);
+        let mut drawn = 0;
+        for n in 0..40 {
+            // (Others in between do not count.)
+            assert!(InTurn::Every.waits(&mut drawn) && !InTurn::No.waits(&mut drawn));
+            assert_eq!(InTurn::Some.waits(&mut drawn), n < 8 || n % 8 == 0, "draw {n}");
+        }
     }
 }
