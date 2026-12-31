@@ -504,16 +504,22 @@ impl State {
         }
         // (Streamline's belongs to the window for good.)
         let graphics = !streamline::has_queue();
-        if graphics && self.front.is_none() {
-            // The window's buffers belong to the queue that goes.
+        let had_front = self.front.is_some();
+        if graphics {
+            // The window's buffers (and optional frame-generation front queue) belong to the queues that go.
             self.catch_up()?;
             self.settle()?;
             self.let_go();
+            self.sheets.iter_mut().for_each(|s| s.until = 0);
             self.generated.anew();
+            self.front = None;
         }
         let done = lists.renew(graphics);
         // (Also if it stopped half way: what counts is where the engine's lists go now.)
         self.queue = lists.queue(0);
+        if graphics && had_front {
+            self.front = Some(Front::new(&self.device)?);
+        }
         done
     }
 

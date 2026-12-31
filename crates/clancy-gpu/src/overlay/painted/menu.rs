@@ -343,8 +343,8 @@ pub(super) fn paint(m: &Menu, output: (u32, u32)) -> (Canvas, Shown) {
     // The build in Clancy's red, and the cross that closes the menu.
     let mut y = PAD_TOP;
     let baseline = y + 10.0;
-    let name = pen.wide(BRAND, "CLANCY");
-    pen.write(left, baseline, BRAND, ACCENT, Align::Left, "CLANCY");
+    let name = pen.wide(BRAND, "CLANCY N.");
+    pen.write(left, baseline, BRAND, ACCENT, Align::Left, "CLANCY N.");
     pen.write(left + name + 5.0, baseline, SMALL, LABEL, Align::Left, env!("CARGO_PKG_VERSION"));
     let close = (right - 16.0, y - 2.0, 18.0, 18.0);
     let (cx, cy) = (close.0 + 9.0, close.1 + 9.0);

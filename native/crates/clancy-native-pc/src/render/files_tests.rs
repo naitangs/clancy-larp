@@ -729,10 +729,15 @@ fn blocks_of_memory_are_used_again() {
 #[test]
 fn a_large_card_keeps_more_of_itself_free() {
     const MIB: u64 = 1 << 20;
-    // Cards of 8, 12 and 16 GB: a gigabyte, as ever.
-    for room in [0, 7100, 11_000, 15_200] {
-        assert_eq!(reserve(room * MIB), RESERVE, "{room}");
-    }
+    // Below 12 GiB the reserve scales proportionally down to MIN_RESERVE so 8 GB cards keep textures in VRAM.
+    assert_eq!(reserve(0), MIN_RESERVE);
+    assert_eq!(reserve(4096 * MIB), MIN_RESERVE);
+    assert_eq!(reserve(6848 * MIB) / MIB, 570);
+    assert_eq!(reserve(7100 * MIB) / MIB, 591);
+    assert_eq!(reserve(11_000 * MIB) / MIB, 916);
+    // Cards of 12 and 16 GB stay at a gigabyte; larger ones grow by a third above 12 GiB.
+    assert_eq!(reserve(12_288 * MIB), RESERVE);
+    assert_eq!(reserve(15_200 * MIB), RESERVE);
     assert_eq!(reserve(22_300 * MIB) / MIB, 3337);
     assert_eq!(reserve(30_700 * MIB) / MIB, 6137);
 }
@@ -806,22 +811,26 @@ fn a_kept_texture_comes_back_from_gpu_visible_memory_without_a_read() {
     b.quiet();
 }
 
-/// Cache admission uses actual pressure: the reserve alone does not make 11 GiB evictions cache-worthy, while 8 GiB churn does.
+/// Cache admission stays conservative (`< reserve * 3 / 4`) to avoid saturating PCIe with steady-state eviction captures.
 #[test]
 fn cache_pressure_threshold_separates_8_and_11_gib_runs() {
     const MIB: u64 = 1 << 20;
-    // 8 GiB: free 568 MiB is under 3/4 of the 1 GiB reserve; free 988 MiB is not.
-    assert!(under_pressure(8192 * MIB, 7624 * MIB));
+    // 8 GiB DXGI budget (6848 MiB): reserve is 570 MiB, threshold is 3/4 of it (~427 MiB).
+    assert!(under_pressure(6848 * MIB, (6848 - 427) * MIB));
+    assert!(!under_pressure(6848 * MIB, (6848 - 428) * MIB));
+    // 8 GiB raw: reserve is 682 MiB, threshold is 3/4 of it (~511 MiB).
+    assert!(under_pressure(8192 * MIB, (8192 - 500) * MIB));
     assert!(!under_pressure(8192 * MIB, 7204 * MIB));
-    // 11 GiB budget (12 GB card): observed free 872..1086 MiB was never real pressure.
+    // 11 GiB budget: reserve is 917 MiB, threshold is 3/4 of it (~687 MiB).
     assert!(!under_pressure(11006 * MIB, 10085 * MIB));
     assert!(!under_pressure(11006 * MIB, 10134 * MIB));
+    assert!(under_pressure(11006 * MIB, (11006 - 680) * MIB));
     // 16 GiB: reserve grows (1365 MiB), threshold is 3/4 of it (~1024 MiB).
     assert!(!under_pressure(16384 * MIB, (16384 - 1500) * MIB));
     assert!(under_pressure(16384 * MIB, (16384 - 900) * MIB));
 }
 
-/// The TTL is idle time from eviction; refresh renews it only when the texture leaves VRAM again.
+/// The TTL is idle time from eviction; duplicate resident snapshots expire at 30s while non-resident ones survive until 90s.
 #[test]
 fn host_cache_expires_without_a_new_eviction_and_refreshes_on_one() {
     let mut c = HostCache::default();
@@ -831,7 +840,7 @@ fn host_cache_expires_without_a_new_eviction_and_refreshes_on_one() {
     let snap = |bytes| HostSnapshot { pieces: Vec::new(), bytes };
     let mut released = Vec::new();
     c.insert(name, key, snap(100), 10, &mut released);
-    // A restore does not renew the TTL, and marks the duplicate resident.
+    // A restore does not renew the TTL, and marks the duplicate resident (30s TTL).
     assert!(c.find(name, &key).is_some());
     c.found(name, &key, 100);
     assert_eq!((c.resident_bytes, c.resident_peak), (100, 100));
@@ -845,26 +854,28 @@ fn host_cache_expires_without_a_new_eviction_and_refreshes_on_one() {
     assert_eq!(c.expired_asked, 1);
     c.missed(name, &key);
     assert_eq!(c.expired_asked, 1, "counted once");
-    // Evicted again within the TTL: the same snapshot stays and its time is renewed.
+    // Non-resident evicted snapshot survives past 30s and expires at 90s unless refreshed.
     released.clear();
     c.insert(name, key, snap(100), 100, &mut released);
-    assert!(c.refresh(name, &key, 120, &mut released));
-    assert_eq!((c.refresh, c.entries.len(), c.captures), (1, 1, 2));
-    c.expire(149, &mut released);
-    assert_eq!(c.entries.len(), 1);
     c.expire(150, &mut released);
+    assert_eq!(c.entries.len(), 1, "non-resident survives past 30s");
+    assert!(c.refresh(name, &key, 160, &mut released));
+    assert_eq!((c.refresh, c.entries.len(), c.captures), (1, 1, 2));
+    c.expire(249, &mut released);
+    assert_eq!(c.entries.len(), 1);
+    c.expire(250, &mut released);
     assert!(c.entries.is_empty());
     // Evicted again after the TTL: the old snapshot is dropped and a new one is captured.
     released.clear();
-    c.insert(name, key, snap(100), 200, &mut released);
-    assert!(!c.refresh(name, &key, 230, &mut released));
+    c.insert(name, key, snap(100), 300, &mut released);
+    assert!(!c.refresh(name, &key, 390, &mut released));
     assert!(c.entries.is_empty());
     assert_eq!((c.expired, released.len()), (3, 1));
     // Over budget: the least recently evicted snapshot goes first.
     released.clear();
     let other = Name { path: 3, index: 4, first: 0 };
-    c.insert(name, key, snap(100), 300, &mut released);
-    c.insert(other, key, snap(100), 301, &mut released);
+    c.insert(name, key, snap(100), 500, &mut released);
+    c.insert(other, key, snap(100), 501, &mut released);
     c.allowed = 100;
     c.trim(&mut released);
     assert_eq!((c.entries.len(), c.capacity_evicted, released.len()), (1, 1, 1));
@@ -884,9 +895,9 @@ fn host_cache_delayed_capture_does_not_rewind_ttl() {
     assert!(c.refresh(name, &key, 20, &mut released));
     // A capture from the eviction at tick 10 finishes late.
     c.insert(name, key, HostSnapshot { pieces: Vec::new(), bytes: 100 }, 10, &mut released);
-    c.expire(49, &mut released);
+    c.expire(109, &mut released);
     assert_eq!(c.entries.len(), 1, "the refreshed TTL stays at tick 20");
-    c.expire(50, &mut released);
+    c.expire(110, &mut released);
     assert!(c.entries.is_empty());
 }
 
@@ -902,9 +913,9 @@ fn host_cache_newer_capture_replaces_older() {
     c.insert(name, key, HostSnapshot { pieces: Vec::new(), bytes: 100 }, 20, &mut released);
     assert_eq!(released.len(), 1);
     assert_eq!(c.expired, 0);
-    c.expire(49, &mut released);
+    c.expire(109, &mut released);
     assert_eq!(c.entries.len(), 1, "replaced snapshot has the newer tick");
-    c.expire(50, &mut released);
+    c.expire(110, &mut released);
     assert!(c.entries.is_empty());
     assert_eq!(c.expired, 1);
 }
@@ -945,8 +956,13 @@ fn host_cache_expiry_follows_eviction_tick_not_completion_order() {
     assert_eq!((c.resident_bytes, c.resident_peak), (100, 100));
     c.expire(115, &mut released);
     assert!(c.entries.contains_key(&(first, key)));
-    assert!(!c.entries.contains_key(&(second, key)));
-    assert_eq!(c.expired, 1);
+    assert!(c.entries.contains_key(&(second, key)), "non-resident survives 65s");
+    c.expire(130, &mut released);
+    assert!(!c.entries.contains_key(&(first, key)), "resident duplicate expires at 30s");
+    assert!(c.entries.contains_key(&(second, key)), "non-resident survives 80s");
+    c.expire(140, &mut released);
+    assert!(!c.entries.contains_key(&(second, key)), "non-resident expires at 90s");
+    assert_eq!(c.expired, 2);
     c.clear_resident(first, &key);
     assert_eq!(c.resident_bytes, 0);
 }

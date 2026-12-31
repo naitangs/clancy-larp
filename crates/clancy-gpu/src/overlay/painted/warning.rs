@@ -79,7 +79,7 @@ fn wrap(t: Type, k: f32, text: &str, room: f32, most: usize) -> Vec<String> {
 pub(super) fn paint(words: &Words, height: u32) -> Canvas {
     let k = super::small::scale(height).max(LEAST_SCALE);
     let wide = |t: Type, text: &str| measure(t.at(k), text) / k;
-    let brand_w = wide(BRAND, "CLANCY");
+    let brand_w = wide(BRAND, "CLANCY N.");
     let head_w = DOT + 7.0 + brand_w + 8.0 + wide(TITLE, &words.title) + CROSS_ROOM;
     let body_w = wide(BODY, &words.what).max(wide(BODY, &words.action));
     let inner = head_w.max(body_w.min(MOST)).max(wide(HINT, &words.close)).clamp(LEAST, MOST).ceil();
@@ -98,7 +98,7 @@ pub(super) fn paint(words: &Words, height: u32) -> Canvas {
     let dot_y = baseline - 5.0 - DOT / 2.0;
     c.round_rect((left * k, dot_y * k, DOT * k, DOT * k), DOT * k / 2.0, AMBER, 1.0);
     let mut x = left + DOT + 7.0;
-    write(&mut c, x, baseline, BRAND, ACCENT, "CLANCY");
+    write(&mut c, x, baseline, BRAND, ACCENT, "CLANCY N.");
     x += brand_w + 8.0;
     let title_room = right - CROSS_ROOM - x;
     let title = fit(TITLE, k, &words.title, title_room);

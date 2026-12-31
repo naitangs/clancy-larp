@@ -38,7 +38,7 @@ pub(super) fn paint(made: u64, of: u64, loading_cache: bool, height: u32) -> Can
     let share = if of == 0 { 1.0 } else { (made as f64 / of as f64).clamp(0.0, 1.0) as f32 };
     let percent = format!("{:.0}%", share * 100.0);
 
-    let brand_w = wide(BRAND, "CLANCY");
+    let brand_w = wide(BRAND, "CLANCY N.");
     let left_w = brand_w + 8.0 + wide(TITLE, title);
     let right_w = wide(COUNT, &count) + 6.0 + wide(PERCENT, "100%");
     let inner = (left_w + GAP + right_w).max(wide(HINT, hint)).max(LEAST).ceil();
@@ -50,7 +50,7 @@ pub(super) fn paint(made: u64, of: u64, loading_cache: bool, height: u32) -> Can
     };
     let (left, right) = (PAD, PAD + inner);
     let baseline = PAD_TOP + 15.0;
-    write(&mut c, left, baseline, BRAND, ACCENT, Align::Left, "CLANCY");
+    write(&mut c, left, baseline, BRAND, ACCENT, Align::Left, "CLANCY N.");
     write(&mut c, left + brand_w + 8.0, baseline, TITLE, WHITE, Align::Left, title);
     let percent_w = wide(PERCENT, &percent);
     write(&mut c, right, baseline, PERCENT, LABEL, Align::Right, &percent);

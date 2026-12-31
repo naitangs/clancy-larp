@@ -74,15 +74,18 @@ impl LastingShadow {
     }
 }
 
-/// `CLANCY_CACHED_LASTING_DIFF`: `0` off (default: to compare took longer than to send, by its contributor's own measurement), `1` skip clean lines,
-/// `2` count dirty bytes while still writing all lines.
-fn lasting_diff_mode() -> u8 {
-    static MODE: OnceLock<u8> = OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("CLANCY_CACHED_LASTING_DIFF").ok().as_deref().map(str::trim) {
+/// `CLANCY_CACHED_LASTING_DIFF`: `0` off (default), `1` skip clean lines, `2` count dirty bytes while still writing all lines.
+fn parse_lasting_diff_mode(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
         Some("1") => 1,
         Some("2") => 2,
         _ => 0,
-    })
+    }
+}
+
+fn lasting_diff_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| parse_lasting_diff_mode(std::env::var("CLANCY_CACHED_LASTING_DIFF").ok().as_deref()))
 }
 
 fn sent_shard() -> usize {
@@ -326,6 +329,8 @@ impl Cached {
         let mut dirty_total = 0usize;
         let mut written_total = 0usize;
         let mut full_blocks = 0u64;
+        let mut any_wc = false;
+        let mut pending: Vec<(usize, usize, usize, usize, u64, bool, usize)> = Vec::with_capacity(sh.synced.len());
         while from < off + n {
             let b = from / BLOCK;
             let rel = b - sh.first_block;
@@ -335,33 +340,73 @@ impl Cached {
             let own_p = (self.own + from) as *const u8;
             let card_p = (self.card + from) as *mut u8;
             let shadow_p = unsafe { sh.bytes.as_mut_ptr().add(sh_off) };
-            let block = &self.pieces[b].0;
-            for _ in 0..1000 {
-                let before = block.load(Acquire);
-                let idle = (before & ACTIVE_MASK) == 0;
-                let ver = before >> 24;
-                let can_skip = skip_clean && idle && sh.synced[rel] == ver;
+            let before = self.pieces[b].0.load(Acquire);
+            let idle = (before & ACTIVE_MASK) == 0;
+            let ver = before >> 24;
+            let can_skip = skip_clean && idle && sh.synced[rel] == ver;
+            let changed = if can_skip {
                 // SAFETY: disjoint valid slices within `self.own`, `self.card`, and `sh.bytes`.
-                let changed = unsafe { diff_copy_wc(own_p, card_p, shadow_p, len, can_skip, false) };
-                if !can_skip || changed != 0 {
-                    // Flush WC stores before re-checking `pieces[b]`.
-                    // SAFETY: every x86-64 processor has `_mm_mfence`.
-                    unsafe { std::arch::x86_64::_mm_mfence() };
+                unsafe { diff_copy_wc(own_p, card_p, shadow_p, len, true, false) }
+            } else if !skip_clean {
+                // Probe mode: count dirty bytes while still writing all lines.
+                // SAFETY: disjoint valid slices within `self.own`, `self.card`, and `sh.bytes`.
+                unsafe { diff_copy_wc(own_p, card_p, shadow_p, len, false, false) }
+            } else {
+                // Full sync of an unsynced or worker-touched block: read `own` once for both `shadow` and WC `card`.
+                // SAFETY: disjoint valid slices within `self.own`, `self.card`, and `sh.bytes`.
+                unsafe { sync_copy_wc_nofence(own_p, card_p, shadow_p, len) };
+                len
+            };
+            any_wc |= !can_skip || changed != 0;
+            pending.push((b, rel, from, len, before, can_skip, changed));
+            from = to;
+        }
+        if any_wc {
+            // Single fence flushes all WC stores from this pass before re-checking `pieces[b]`.
+            // SAFETY: every x86-64 processor has `_mm_mfence`.
+            unsafe { std::arch::x86_64::_mm_mfence() };
+        }
+        for (b, rel, blk_from, len, before, can_skip, changed) in pending {
+            let block = &self.pieces[b].0;
+            if block.load(Acquire) == before {
+                dirty_total += changed;
+                written_total += if can_skip { changed } else { len };
+                if !can_skip {
+                    full_blocks += 1;
+                    sh.synced[rel] = if (before & ACTIVE_MASK) == 0 { before >> 24 } else { UNSYNCED };
                 }
-                let after = block.load(Acquire);
-                if after == before {
-                    dirty_total += changed;
-                    written_total += if can_skip { changed } else { len };
-                    if !can_skip {
-                        full_blocks += 1;
-                        sh.synced[rel] = if idle { ver } else { UNSYNCED };
-                    }
+                continue;
+            }
+            // A worker touched this block mid-pass: mark unsynced and retry it alone until settled.
+            sh.synced[rel] = UNSYNCED;
+            self.again.fetch_add(1, Relaxed);
+            let own_p = (self.own + blk_from) as *const u8;
+            let card_p = (self.card + blk_from) as *mut u8;
+            let shadow_p = unsafe { sh.bytes.as_mut_ptr().add(blk_from - off) };
+            for _ in 0..1000 {
+                let retry_before = block.load(Acquire);
+                let retry_idle = (retry_before & ACTIVE_MASK) == 0;
+                let retry_ver = retry_before >> 24;
+                let retry_changed = if skip_clean {
+                    // SAFETY: disjoint valid slices within `self.own`, `self.card`, and `sh.bytes`.
+                    unsafe { sync_copy_wc_nofence(own_p, card_p, shadow_p, len) };
+                    len
+                } else {
+                    // SAFETY: disjoint valid slices within `self.own`, `self.card`, and `sh.bytes`.
+                    unsafe { diff_copy_wc(own_p, card_p, shadow_p, len, false, false) }
+                };
+                // SAFETY: every x86-64 processor has `_mm_mfence`.
+                unsafe { std::arch::x86_64::_mm_mfence() };
+                if block.load(Acquire) == retry_before {
+                    dirty_total += retry_changed;
+                    written_total += len;
+                    full_blocks += 1;
+                    sh.synced[rel] = if retry_idle { retry_ver } else { UNSYNCED };
                     break;
                 }
                 sh.synced[rel] = UNSYNCED;
                 self.again.fetch_add(1, Relaxed);
             }
-            from = to;
         }
         drop(guard);
         self.lasting_checked.fetch_add(n as u64, Relaxed);
@@ -600,6 +645,48 @@ unsafe fn lines_of(from: *const u8, to: *mut u8, bytes: usize) {
         // SAFETY: the caller's.
         unsafe {
             let (a, b) = (_mm256_loadu_si256(from.add(at).cast()), _mm256_loadu_si256(from.add(at + 32).cast()));
+            _mm256_stream_si256(to.add(at).cast(), a);
+            _mm256_stream_si256(to.add(at + 32).cast(), b);
+        }
+    }
+}
+
+/// Copies `from` into both CPU `shadow` and write-combined `to` in a single read pass without trailing fence.
+///
+/// # Safety
+/// `from`, `to`, and `shadow` are valid for `bytes`, do not overlap, and `from` is readable while `shadow`/`to` are writable.
+unsafe fn sync_copy_wc_nofence(from: *const u8, to: *mut u8, shadow: *mut u8, bytes: usize) {
+    let head = ((to as usize).wrapping_neg() % LINE).min(bytes);
+    let lines = (bytes - head) / LINE * LINE;
+    let tail = bytes - head - lines;
+    // SAFETY: caller guarantees disjoint valid slices.
+    unsafe {
+        if head != 0 {
+            std::ptr::copy_nonoverlapping(from, shadow, head);
+            std::ptr::copy_nonoverlapping(from, to, head);
+        }
+        if lines != 0 {
+            sync_lines_of(from.add(head), to.add(head), shadow.add(head), lines);
+        }
+        if tail != 0 {
+            let off = head + lines;
+            std::ptr::copy_nonoverlapping(from.add(off), shadow.add(off), tail);
+            std::ptr::copy_nonoverlapping(from.add(off), to.add(off), tail);
+        }
+    }
+}
+
+/// # Safety
+/// As [`sync_copy_wc_nofence`], with `to` aligned to [`LINE`] and `bytes` a multiple of [`LINE`].
+#[target_feature(enable = "avx")]
+unsafe fn sync_lines_of(from: *const u8, to: *mut u8, shadow: *mut u8, bytes: usize) {
+    use std::arch::x86_64::{_mm256_loadu_si256, _mm256_storeu_si256, _mm256_stream_si256};
+    for at in (0..bytes).step_by(LINE) {
+        // SAFETY: the caller's.
+        unsafe {
+            let (a, b) = (_mm256_loadu_si256(from.add(at).cast()), _mm256_loadu_si256(from.add(at + 32).cast()));
+            _mm256_storeu_si256(shadow.add(at).cast(), a);
+            _mm256_storeu_si256(shadow.add(at + 32).cast(), b);
             _mm256_stream_si256(to.add(at).cast(), a);
             _mm256_stream_si256(to.add(at + 32).cast(), b);
         }
@@ -1063,5 +1150,31 @@ mod tests {
         assert_eq!(unsafe { *((to + 3 * PAGE + 17) as *const u8) }, 0xAA);
         assert_eq!(c.lasting_dirty.load(Relaxed), PAGE as u64);
         unsafe { VirtualFree(own as *mut std::ffi::c_void, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn sync_copy_wc_handles_unaligned_head_lines_and_tail() {
+        let src: Vec<u8> = (0..1088).map(|i| (i * 19 + 7) as u8).collect();
+        let mut dst = vec![0xaa; 1088];
+        let mut shadow = vec![0xbb; 1088];
+        // SAFETY: disjoint buffers; unaligned offsets exercise head, aligned lines, and tail.
+        unsafe {
+            sync_copy_wc_nofence(src.as_ptr().add(3), dst.as_mut_ptr().add(13), shadow.as_mut_ptr().add(7), 1024);
+            wc_fence();
+        }
+        assert_eq!(&dst[13..13 + 1024], &src[3..3 + 1024]);
+        assert_eq!(&shadow[7..7 + 1024], &src[3..3 + 1024]);
+        assert_eq!(dst[12], 0xaa);
+        assert_eq!(dst[13 + 1024], 0xaa);
+    }
+
+    #[test]
+    fn lasting_diff_mode_defaults_to_off() {
+        assert_eq!(parse_lasting_diff_mode(None), 0);
+        assert_eq!(parse_lasting_diff_mode(Some("")), 0);
+        assert_eq!(parse_lasting_diff_mode(Some("0")), 0);
+        assert_eq!(parse_lasting_diff_mode(Some("1")), 1);
+        assert_eq!(parse_lasting_diff_mode(Some(" 2 ")), 2);
+        assert_eq!(parse_lasting_diff_mode(Some("invalid")), 0);
     }
 }

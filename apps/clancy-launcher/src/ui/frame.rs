@@ -148,10 +148,10 @@ impl App {
         const MARK_GAP: f32 = 12.0;
         let axis = rect.center().x.round() + 1.0;
         let size = |ui: &egui::Ui, text: &str, font: FontId| ui.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font, c::TEXT).size());
-        let name_w = size(ui, "CLANCY", cond(21.0)).x;
+        let name_w = size(ui, "CLANCY N.", cond(21.0)).x;
         let mark = Rect::from_min_size(pos2((axis - (MARK.x + MARK_GAP + name_w) / 2.0).round(), rect.top() + 26.0), MARK);
         super::brand::paint_mark(ui.painter(), mark);
-        paint_text(ui, pos2(mark.right() + MARK_GAP, mark.center().y), Align2::LEFT_CENTER, "CLANCY", cond(21.0), c::TEXT);
+        paint_text(ui, pos2(mark.right() + MARK_GAP, mark.center().y), Align2::LEFT_CENTER, "CLANCY N.", cond(21.0), c::TEXT);
         // Portuguese to its own, English to everyone else.
         let tiny = FontId::new(pt(8.0), small().family);
         let made = if self.lang == Lang::Pt { "Feito no Brasil" } else { "Made in Brazil" };

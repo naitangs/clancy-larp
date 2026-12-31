@@ -82,7 +82,7 @@ fn card(s: &Snapshot, k: f32, detail: bool, widest: &mut f32) -> Canvas {
     let low_label = clancy_core::i18n::text("perf.1pct_low");
 
     // What each part needs of width: the play time at the right of the build.
-    let name_w = wide(BRAND, "CLANCY");
+    let name_w = wide(BRAND, "CLANCY N.");
     let playtime_w = s.playtime.as_deref().map_or(0.0, |t| GAP + wide(BUILD, t));
     let brand_w = name_w + 5.0 + wide(BUILD, VERSION) + playtime_w;
     let rate_w = wide(RATE, &rate);
@@ -107,7 +107,7 @@ fn card(s: &Snapshot, k: f32, detail: bool, widest: &mut f32) -> Canvas {
 
     // The build, so a screenshot of the panel says which version a player runs.
     let baseline = PAD_TOP + BRAND_BASE;
-    write(&mut c, left, baseline, BRAND, ACCENT, Align::Left, "CLANCY");
+    write(&mut c, left, baseline, BRAND, ACCENT, Align::Left, "CLANCY N.");
     write(&mut c, left + name_w + 5.0, baseline, BUILD, LABEL, Align::Left, VERSION);
     if let Some(time) = &s.playtime {
         write(&mut c, right, baseline, BUILD, LABEL, Align::Right, time);

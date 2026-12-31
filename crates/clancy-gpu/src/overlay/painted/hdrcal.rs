@@ -943,8 +943,8 @@ fn paint(s: &Screen, output: (u32, u32)) -> (Canvas, Shown) {
     let words = &s.words;
 
     // The build in Clancy's red, the title, and the cross that cancels.
-    let brand = pen.wide(BRAND, "CLANCY");
-    pen.write(left, 28.0, BRAND, ACCENT, Align::Left, "CLANCY");
+    let brand = pen.wide(BRAND, "CLANCY N.");
+    pen.write(left, 28.0, BRAND, ACCENT, Align::Left, "CLANCY N.");
     let title = pen.fit(TITLE, &words.title, inner - brand - 40.0);
     pen.write(left + brand + 8.0, 29.0, TITLE, WHITE, Align::Left, &title);
     let close = (right - 16.0, 12.0, 18.0, 18.0);

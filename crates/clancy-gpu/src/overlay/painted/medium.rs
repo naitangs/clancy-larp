@@ -445,12 +445,12 @@ impl Card<'_> {
     /// where the line has not the room, as with the play time there).
     fn brand(&mut self, machine: &str, playtime: Option<&str>) {
         let (left, right) = (self.left, self.right);
-        let name = self.wide(BRAND, "CLANCY");
+        let name = self.wide(BRAND, "CLANCY N.");
         let version = self.wide(SMALL, env!("CARGO_PKG_VERSION"));
         let own = name + 5.0 + version;
         let hw = self.wide(SMALL, machine);
         let baseline = self.y + 10.0;
-        self.write(left, baseline, BRAND, ACCENT, 1.0, Align::Left, "CLANCY");
+        self.write(left, baseline, BRAND, ACCENT, 1.0, Align::Left, "CLANCY N.");
         self.write(left + name + 5.0, baseline, SMALL, LABEL, 1.0, Align::Left, env!("CARGO_PKG_VERSION"));
         if let Some(time) = playtime {
             // The play time at the right of the build; the machine on the line under.

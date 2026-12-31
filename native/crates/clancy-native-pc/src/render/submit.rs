@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Acquire, Ord
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentThread, INFINITE, SetEvent, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST, WaitForSingleObject, WaitOnAddress,
@@ -257,23 +257,46 @@ impl Submission {
     pub(crate) fn renew(&self, graphics: bool) -> Result<(), String> {
         for card in self.cards.iter().skip(usize::from(!graphics)) {
             let kind = if card.kind == 0 { D3D12_COMMAND_LIST_TYPE_DIRECT } else { D3D12_COMMAND_LIST_TYPE_COMPUTE };
-            // SAFETY: plain creations.
-            let (new, turn) = unsafe {
-                let new: ID3D12CommandQueue =
-                    self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() }).map_err(err("a queue anew"))?;
-                (new, self.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).map_err(err("a fence between two queues"))?)
-            };
+            // SAFETY: a plain creation.
+            let turn: ID3D12Fence =
+                unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(err("a fence between two queues"))?;
             let mut g = lock(&card.going);
             let which = self.cards.iter().position(|c| std::ptr::eq(c, card)).unwrap_or(0);
             self.flush(which, &mut g);
-            let Some(old) = &g.queue else { continue };
-            // SAFETY: live queues and a fence of ours. (The old one stays until it is through: `before`.)
-            unsafe {
-                new.Wait(&turn, 1).map_err(err("the new queue's wait"))?;
-                old.Signal(&turn, 1).map_err(err("the old queue's signal"))?;
-            }
-            if let Some(old) = g.queue.replace(new) {
-                lock(&self.before).push((old, turn));
+            let Some(old) = g.queue.as_ref() else { continue };
+            // SAFETY: live queue and a fence of ours.
+            unsafe { old.Signal(&turn, 1).map_err(err("the old queue's signal"))? };
+            // SAFETY: fence and event are local and valid for the wait; WaitForSingleObject is bounded to 2 s.
+            let drained = unsafe {
+                if turn.GetCompletedValue() >= 1 {
+                    true
+                } else if let Ok(ev) = CreateEventW(None, false, false, None) {
+                    let ok = turn.SetEventOnCompletion(1, ev).is_ok() && WaitForSingleObject(ev, 2000) == WAIT_OBJECT_0;
+                    let _ = CloseHandle(ev);
+                    ok
+                } else {
+                    false
+                }
+            };
+            if drained {
+                // Drop the old queue before creating the new one so driver scratch memory is released first.
+                // `g` stays locked while `g.queue` is temporarily `None`, so concurrent callers never observe it empty.
+                drop(g.queue.take());
+                // SAFETY: a plain creation.
+                let new: ID3D12CommandQueue = unsafe {
+                    self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() }).map_err(err("a queue anew"))?
+                };
+                g.queue = Some(new);
+            } else {
+                // Fallback if the old queue did not drain within 2 s: chain behind `turn` and defer release.
+                // SAFETY: plain creation and live queues/fence.
+                let new: ID3D12CommandQueue = unsafe {
+                    self.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() }).map_err(err("a queue anew"))?
+                };
+                unsafe { new.Wait(&turn, 1).map_err(err("the new queue's wait"))? };
+                if let Some(old) = g.queue.replace(new) {
+                    lock(&self.before).push((old, turn));
+                }
             }
         }
         Ok(())

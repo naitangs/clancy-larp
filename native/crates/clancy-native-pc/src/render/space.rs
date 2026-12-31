@@ -75,9 +75,9 @@ const KEPT: u64 = 300;
 /// there are a hundred at once.
 const BETWEEN: std::time::Duration = std::time::Duration::from_millis(4);
 /// With fewer free granules than this, heaps are made ahead of need ...
-const LOW: usize = (32 << 20) / GRANULE as usize;
-/// ... and up to 48 MiB of empty heaps stay for reuse.
-const SPARE: usize = (48 << 20) / HEAP as usize;
+const LOW: usize = (64 << 20) / GRANULE as usize;
+/// ... and up to 64 MiB of empty heaps stay for reuse.
+const SPARE: usize = (64 << 20) / HEAP as usize;
 /// The most blocks of the title's memory that the card is shown.
 const SHOWS: usize = 4096;
 /// How much is taken at the most until two kinds of memory lie in a row.
@@ -1319,7 +1319,8 @@ impl Space {
         if self.backed(address, len) {
             return Ok(());
         }
-        self.back_locked(&mut self.lock(), address, len, false)
+        let mut b = self.ensure_free_tiles(self.lock(), address, len, false)?;
+        self.back_locked(&mut b, address, len, false)
     }
 
     /// A buffer lies in the bytes from now on that only the card uses, and the processor where the engine says so: memory stands behind them until it
@@ -1368,6 +1369,7 @@ impl Space {
                 b.meant.remove(&g);
             }
         }
+        let mut b = self.ensure_free_tiles(b, address, len, shown && !needed)?;
         self.back_locked(&mut b, address, len, shown && !needed)?;
         if needed && !self.backed(address, len) {
             /// How many are told of.
@@ -1528,9 +1530,15 @@ impl Space {
             std::thread::sleep(BETWEEN);
         }
         if more {
-            let heap = self.heap_to_deal()?;
-            self.counts.ahead.fetch_add(1, Relaxed);
-            Self::deal(&mut self.lock(), heap);
+            loop {
+                let heap = self.heap_to_deal()?;
+                self.counts.ahead.fetch_add(1, Relaxed);
+                let mut b = self.lock();
+                Self::deal(&mut b, heap);
+                if b.free.len() >= LOW || card::short() {
+                    break;
+                }
+            }
         }
         Ok(true)
     }
@@ -1609,6 +1617,40 @@ impl Space {
             self.mapper.map(&window.resource, None, &rows);
         }
         Some(heap)
+    }
+
+    /// Allocates any missing heaps outside `self.backing` so D3D12 `CreateHeap` + `Map` do not block other threads.
+    fn ensure_free_tiles<'a>(&'a self, mut b: MutexGuard<'a, Backing>, address: u64, len: u64, instead: bool) -> Result<MutexGuard<'a, Backing>, String> {
+        if !Self::holds(address, len) || len > STEP {
+            return Ok(b);
+        }
+        loop {
+            let needed = Self::touched(address, len)
+                .filter(|&(g, _)| (instead || self.shown_at(g) == 0) && self.granule(g) == 0 && !b.places.contains_key(&g))
+                .count();
+            let free = b.free.len();
+            if free < LOW && self.worker.load(Acquire) {
+                self.called.notify_one();
+            }
+            if free >= needed {
+                return Ok(b);
+            }
+            let tiles_per_heap = (HEAP / GRANULE) as usize;
+            let heaps_needed = (needed - free).div_ceil(tiles_per_heap);
+            // Unlock before the kernel heap creation and map calls so recording threads keep running.
+            drop(b);
+            let hurry = Instant::now();
+            let mut made = Vec::with_capacity(heaps_needed);
+            for _ in 0..heaps_needed {
+                made.push(self.heap_to_deal()?);
+            }
+            self.counts.at_once.fetch_add(heaps_needed as u64, Relaxed);
+            slow::spent(On::Heaps, hurry.elapsed());
+            b = self.lock();
+            for heap in made {
+                Self::deal(&mut b, heap);
+            }
+        }
     }
 
     /// (Under the backing's lock. `instead`: also behind what is shown in place, which it is no longer then.)
@@ -2772,12 +2814,12 @@ mod tests {
             }
         }
         assert_eq!(unused, 32 * (HEAP - GRANULE));
-        assert_eq!(LOW as u64 * GRANULE, 32 << 20);
+        assert_eq!(LOW as u64 * GRANULE, 64 << 20);
         let returned = excess_heaps(empty);
         assert_eq!(excess_heaps(empty - returned), 0);
         assert_eq!(excess_heaps(empty - returned + 1), 1);
-        assert_eq!(returned as u64 * HEAP, 80 << 20);
-        assert_eq!((empty - returned) as u64 * HEAP, 48 << 20);
+        assert_eq!(returned as u64 * HEAP, 64 << 20);
+        assert_eq!((empty - returned) as u64 * HEAP, 64 << 20);
     }
 
     #[test]
@@ -2897,7 +2939,7 @@ mod tests {
         assert_eq!(now(), [2 * low, 1, 0]);
         work();
         assert_eq!(now(), [2 * low, 1, 2 * low + 1 - SPARE as u64]);
-        assert_eq!(c.heaps.load(Relaxed), 48 << 20);
+        assert_eq!(c.heaps.load(Relaxed), 64 << 20);
         println!("{}", space.line());
         let said = gpu.complaints();
         assert!(said.is_empty(), "{said:?}");

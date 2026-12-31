@@ -17,6 +17,8 @@ const LOOKS: u32 = 2;
 const RESTS: [u32; 6] = [3, 5, 10, 20, 40, 100];
 /// A frame is slow when it takes so many times as long as frames did before.
 const SLOWER: f64 = 1.8;
+/// Minimum free card budget required before replacing queues, so driver scratch memory has room to land on the card.
+const HEADROOM: u64 = 256 << 20;
 /// One that takes less is never slow, and one that takes so long is, if nothing is known of those before (milliseconds).
 const QUICK: f64 = 25.0;
 const SLOW: f64 = 80.0;
@@ -120,8 +122,8 @@ impl Watch {
             self.ready = 0;
             return idle;
         }
-        // (While a process has more than Windows gives it, all it makes is put outside at once. What lies outside counts as had.)
-        if used > room {
+        // (While a process has more than Windows gives it, or less than the scratch headroom free, all it makes is put outside at once.)
+        if used.saturating_add(HEADROOM) > room {
             if !std::mem::replace(&mut self.full, true) {
                 tracing::info!(
                     "PC renderer: {} MiB lie outside the card and a frame takes {takes:.0} ms; new queues would find no room there ({} of {} MiB are had)",
@@ -186,5 +188,17 @@ mod tests {
         w.then(0, ROOM, 25.0);
         let at: Vec<usize> = (0..400).filter(|_| w.then(300 * MIB, ROOM, 90.0) == Do::Renew).collect();
         assert_eq!(at, [1, 4, 9, 19, 39, 79]);
+    }
+
+    #[test]
+    fn renewal_waits_until_scratch_headroom_is_available() {
+        let mut w = Watch::default();
+        w.then(0, ROOM, 25.0);
+        // Only 130 MiB free (below 256 MiB HEADROOM): do not churn queues.
+        assert_eq!(w.then(200 * MIB, [6900 * MIB, 7030 * MIB], 110.0), Do::Nothing);
+        assert_eq!(w.then(200 * MIB, [6900 * MIB, 7030 * MIB], 110.0), Do::Nothing);
+        // 330 MiB free (above 256 MiB HEADROOM): wait LOOKS (2) observations, then renew.
+        assert_eq!(w.then(200 * MIB, [6700 * MIB, 7030 * MIB], 110.0), Do::Nothing);
+        assert_eq!(w.then(200 * MIB, [6700 * MIB, 7030 * MIB], 110.0), Do::Renew);
     }
 }

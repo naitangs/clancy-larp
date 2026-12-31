@@ -40,8 +40,10 @@ pub(crate) use super::handles::is_handle;
 
 /// Frames after which no list reads a slot any more that belonged to a handle the engine gave up.
 const FRAMES: u64 = 6;
-/// Of the card's memory, what textures nobody shows leave to everybody else at the least.
+/// Of the card's memory, what textures nobody shows leave to everybody else at the least on cards with [`PLENTY`] or more.
 const RESERVE: u64 = 1 << 30;
+/// Lower bound when [`reserve`] scales down for cards smaller than [`PLENTY`].
+const MIN_RESERVE: u64 = 384 << 20;
 /// A card that has more than this leaves a third of what is beyond it, too.
 const PLENTY: u64 = 12 << 30;
 /// The same if Windows does not say how much there is: bytes of such textures.
@@ -244,8 +246,10 @@ struct Stored {
     bytes: u64,
 }
 
-/// How long a snapshot stays when the texture is not evicted from the card again.
-const HOST_TTL: Duration = Duration::from_secs(30);
+/// How long a non-resident snapshot stays in system memory before expiring (capacity trim runs first on RAM pressure).
+const HOST_TTL: Duration = Duration::from_secs(90);
+/// How long a duplicate snapshot whose texture is already back in VRAM stays before expiring.
+const HOST_RESIDENT_TTL: Duration = Duration::from_secs(30);
 /// At most so many expired names are remembered for [`HostCache::expired_asked`].
 const EXPIRED_KEYS: usize = 4096;
 
@@ -254,6 +258,8 @@ struct HostCache {
     entries: HashMap<(Name, Key), HostEntry>,
     /// Ordered by the time of eviction (or last refresh) and then insertion order: the order in which entries expire.
     lru: BTreeMap<(u64, u64), (Name, Key)>,
+    /// Subset of `lru` whose textures are back in VRAM and therefore expire sooner ([`HOST_RESIDENT_TTL`]).
+    resident_lru: BTreeMap<(u64, u64), (Name, Key)>,
     since: u64,
     bytes: u64,
     allowed: u64,
@@ -305,6 +311,7 @@ impl Default for HostCache {
         HostCache {
             entries: HashMap::new(),
             lru: BTreeMap::new(),
+            resident_lru: BTreeMap::new(),
             since: 0,
             bytes: 0,
             allowed: 0,
@@ -377,10 +384,11 @@ impl HostCache {
     fn mark_resident(&mut self, name: Name, key: &Key) {
         let id = (name, *key);
         if self.entries.get(&id).is_some_and(|e| !e.resident) {
-            let bytes = self.entries.get(&id).map_or(0, |e| e.bytes);
+            let (bytes, order) = self.entries.get(&id).map_or((0, (0, 0)), |e| (e.bytes, e.order));
             if let Some(e) = self.entries.get_mut(&id) {
                 e.resident = true;
             }
+            self.resident_lru.insert(order, id);
             self.resident_bytes += bytes;
             self.resident_peak = self.resident_peak.max(self.resident_bytes);
             self.publish();
@@ -390,10 +398,11 @@ impl HostCache {
     fn clear_resident(&mut self, name: Name, key: &Key) {
         let id = (name, *key);
         if self.entries.get(&id).is_some_and(|e| e.resident) {
-            let bytes = self.entries.get(&id).map_or(0, |e| e.bytes);
+            let (bytes, order) = self.entries.get(&id).map_or((0, (0, 0)), |e| (e.bytes, e.order));
             if let Some(e) = self.entries.get_mut(&id) {
                 e.resident = false;
             }
+            self.resident_lru.remove(&order);
             self.resident_bytes = self.resident_bytes.saturating_sub(bytes);
             self.publish();
         }
@@ -413,6 +422,7 @@ impl HostCache {
         self.lru.remove(&e.order);
         self.bytes = self.bytes.saturating_sub(e.bytes);
         if e.resident {
+            self.resident_lru.remove(&e.order);
             self.resident_bytes = self.resident_bytes.saturating_sub(e.bytes);
         }
         Some(e)
@@ -447,7 +457,8 @@ impl HostCache {
         let Some((old_order, last_tick, resident)) = self.entries.get(&id).map(|e| (e.order, e.last_tick, e.resident)) else {
             return false;
         };
-        if tick.saturating_sub(last_tick) >= HOST_TTL.as_secs() {
+        let ttl = if resident { HOST_RESIDENT_TTL } else { HOST_TTL };
+        if tick.saturating_sub(last_tick) >= ttl.as_secs() {
             if let Some(e) = self.unlink(id) {
                 self.expired += 1;
                 self.expired_bytes += e.bytes;
@@ -468,6 +479,7 @@ impl HostCache {
             e.resident = false;
         }
         if resident {
+            self.resident_lru.remove(&old_order);
             self.resident_bytes = self.resident_bytes.saturating_sub(bytes);
         }
         self.refresh += 1;
@@ -475,9 +487,22 @@ impl HostCache {
         true
     }
 
-    /// Drops entries that were not evicted from the card again within the TTL.
+    /// Drops entries that were not evicted from the card again within their TTL:
+    /// duplicate resident snapshots expire after [`HOST_RESIDENT_TTL`], non-resident ones after [`HOST_TTL`].
     fn expire(&mut self, tick: u64, released: &mut Vec<Arc<HostSnapshot>>) {
         let mut changed = false;
+        while let Some((&(last, _), &id)) = self.resident_lru.first_key_value() {
+            if tick.saturating_sub(last) < HOST_RESIDENT_TTL.as_secs() {
+                break;
+            }
+            if let Some(e) = self.unlink(id) {
+                self.expired += 1;
+                self.expired_bytes += e.bytes;
+                self.note_expired(id);
+                released.push(e.snap);
+                changed = true;
+            }
+        }
         while let Some((&(last, _), &id)) = self.lru.first_key_value() {
             if tick.saturating_sub(last) < HOST_TTL.as_secs() {
                 break;
@@ -677,7 +702,11 @@ impl Store {
 /// What textures nobody shows leave free of the `room` the game has on the card. (One card of 24 GB stood still for half a second every few seconds
 /// once it was filled up to its last gigabyte, and hardly ever while it had more room. Smaller ones did not, and have less to spare.)
 fn reserve(room: u64) -> u64 {
-    RESERVE.max(room.saturating_sub(PLENTY) / 3)
+    if room < PLENTY {
+        (room / 12).clamp(MIN_RESERVE, RESERVE)
+    } else {
+        RESERVE.max(room.saturating_sub(PLENTY) / 3)
+    }
 }
 
 /// Whether free memory is low enough that textures leaving the card are real pressure, not just the reserve being kept empty.
