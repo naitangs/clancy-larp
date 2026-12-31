@@ -234,6 +234,7 @@ const ROWS: &[Row] = &[
     row(SAVES, "grp_weather", "weather", "weather_note").sets("weather_fix"),
     row(GRAPHICS, "grp_rt", "rt_omm", "rt_omm_note").sets("rt_omm"),
     row(PERFORMANCE, "grp_pipelines", "all_pipes", "all_pipes_note").sets("pipelines_all"),
+    row_if(PERFORMANCE, "grp_pipelines", "native_prewarm", "native_prewarm_note", Need::Native).sets("native_prewarm"),
     row(PERFORMANCE, "grp_pipelines", "wait", "wait_note").sets("pipeline_wait"),
     row_if(PERFORMANCE, "grp_pipelines", "shader_threads", "shader_threads_note", Need::ShaderThreads).sets("shader_threads"),
     row(PERFORMANCE, "grp_cpu", "prio", "prio_note").sets("priority"),

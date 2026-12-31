@@ -76,6 +76,7 @@ pub const LAUNCHER_KEYS: &[&str] = &[
     "weather_fix",
     "rt_omm",
     "pipelines_all",
+    "native_prewarm",
     "pipeline_wait",
     "priority",
     "mmcss",

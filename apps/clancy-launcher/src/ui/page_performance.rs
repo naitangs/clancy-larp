@@ -17,7 +17,8 @@ impl App {
             self.s.set("pipelines_all", "off");
         }
         // Not for this card: one line saying why.
-        if self.not_in_native(ui, "all_pipes") {
+        if self.native_wanted() {
+            self.toggle_card(ui, "native_prewarm", "native_prewarm", "native_prewarm_note", true);
         } else if small {
             let card = self.hw.as_ref().is_some_and(system::under_10_gb);
             na_row(ui, self.t("all_pipes"), self.t(if card { "all_pipes_small" } else { "all_pipes_ram" }));

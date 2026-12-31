@@ -145,6 +145,16 @@ fn some_of(made: impl Iterator<Item = bool>, most: usize) -> usize {
     made.filter(|made| *made).take(most).count()
 }
 
+/// How many previously drawn pipelines to preload onto the GPU.
+/// Leaves 256 slots of headroom for newly met pipelines unless eviction is disabled.
+pub(super) fn ahead_limit(most: usize, all_stay: bool, total: usize) -> usize {
+    if all_stay {
+        total
+    } else {
+        total.min(most.saturating_sub(256).max(most * 3 / 4))
+    }
+}
+
 impl Programs {
     pub(crate) fn new(pipelines: Pipelines, describe: Describe, wait: Duration) -> Programs {
         Programs {
@@ -171,13 +181,14 @@ impl Programs {
 
     /// Makes what was drawn with in earlier runs, the first of `before` first, and leaves room for what is new. (Behind what a draw waits for.)
     pub(crate) fn ahead(&self, before: &[Wanted]) {
-        before.iter().take(self.pipelines.most() * 3 / 4).for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
+        let count = ahead_limit(self.pipelines.most(), super::pipelines::all_stay_on(), before.len());
+        before.iter().take(count).for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
     }
 
     /// Makes what runs usually draw with ([`super::usual`]), as far as the room of [`Self::ahead`] goes, behind the `before` of this PC's own runs.
     /// Those.
     pub(crate) fn usual(&self, lists: &[std::path::PathBuf], before: &[Wanted]) -> Vec<Wanted> {
-        let room = (self.pipelines.most() * 3 / 4).saturating_sub(before.len());
+        let room = ahead_limit(self.pipelines.most(), super::pipelines::all_stay_on(), usize::MAX).saturating_sub(before.len());
         let mut all = super::usual::wanted(lists, before);
         // (One that is not on disk would be compiled beside the game. That is for the step before play.)
         all.retain(|(of, quad)| self.pipelines.missing(of, *quad).is_ok_and(|(what, _)| what == super::pipelines::Missing::Nothing));
@@ -378,6 +389,15 @@ mod keep_tests {
         });
         assert_eq!((some_of(list, A_START), asked.get()), (A_START, 2 * A_START - 1));
         assert_eq!(some_of([true, false, true].into_iter(), A_START), 2);
+    }
+
+    #[test]
+    fn ahead_limit_covers_drawn_pipelines_with_headroom() {
+        assert_eq!(ahead_limit(4096, false, 10_000), 3840);
+        assert_eq!(ahead_limit(8192, false, 6476), 6476);
+        assert_eq!(ahead_limit(8192, false, 10_000), 7936);
+        assert_eq!(ahead_limit(512, false, 10_000), 384);
+        assert_eq!(ahead_limit(8192, true, 12_345), 12_345);
     }
 
     #[test]

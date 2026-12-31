@@ -256,9 +256,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         thread("pc-alive".into(), Box::new(turns))?;
     }
     {
+        let warmed = prewarm_before_play(&r.programs, &before);
         let (r, own, lists, places) = (r.clone(), prepare::own_list(places), known(places), places.clone());
         let ahead = move || {
-            r.programs.ahead(&before);
+            r.programs.ahead(&before[warmed..]);
             let began = Instant::now();
             let others = r.programs.usual(&lists, &before);
             let usual = others.len();
@@ -286,6 +287,52 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether pre-game GPU pipeline warm-up is enabled via `CLANCY_NATIVE_PRELOAD_WAIT`.
+fn prewarm_enabled(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// Loads previously drawn pipelines onto the GPU before the game window opens,
+/// reusing the progress window with a skip button. Returns how many entries were submitted.
+fn prewarm_before_play(programs: &Programs, before: &[Wanted]) -> usize {
+    if before.is_empty() || !prewarm_enabled(std::env::var("CLANCY_NATIVE_PRELOAD_WAIT").ok().as_deref()) {
+        return 0;
+    }
+    let limit = super::programs::ahead_limit(programs.pipelines.most(), super::pipelines::all_stay_on(), before.len());
+    let began = Instant::now();
+    let mut shown = false;
+    let warmed = programs.pipelines.prewarm(&before[..limit], &mut |done, total| {
+        let elapsed = began.elapsed();
+        if !shown && elapsed >= Duration::from_secs(1) && done < total {
+            shown = crate::panels::waiting::open_or_reuse();
+        }
+        if shown {
+            let part = done as f32 / total.max(1) as f32;
+            let left = (done >= 16 && elapsed >= Duration::from_secs(2))
+                .then(|| Duration::from_secs_f64(elapsed.as_secs_f64() * (total - done) as f64 / done as f64));
+            crate::panels::waiting::at(part, left);
+            match crate::panels::waiting::wish() {
+                crate::panels::waiting::Wish::Wait => return true,
+                crate::panels::waiting::Wish::GoOn => {
+                    crate::panels::waiting::begins();
+                    return false;
+                }
+                crate::panels::waiting::Wish::End => {
+                    crate::panels::waiting::over();
+                    tracing::info!("the player closed the window before the game had begun");
+                    crate::system::gone(0);
+                }
+            }
+        }
+        true
+    });
+    if shown {
+        crate::panels::waiting::begins();
+    }
+    tracing::info!("PC renderer: pre-warmed {warmed} of {limit} pipelines onto the GPU in {:.1} s before play (CLANCY_NATIVE_PRELOAD_WAIT)", began.elapsed().as_secs_f64());
+    warmed
+}
+
 /// The engine ends itself when none of its frames got anywhere for 30 seconds. A draw waits for its pipeline, and where a world is entered for the
 /// first time on a PC that has none of them yet, one frame waits for hundreds, half a minute and more. So the engine is told that it gets on for as long
 /// as pipelines are being made; when none is, a frame that stands still ends it as before. Returns since when they are made without a pause.
@@ -303,6 +350,16 @@ fn alive(beats: &AtomicU64, waiting: u64, since: Option<Instant>) -> Option<Inst
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prewarm_enabled_reads_explicit_truthy_values() {
+        assert!(!prewarm_enabled(None));
+        assert!(!prewarm_enabled(Some("0")));
+        assert!(!prewarm_enabled(Some("off")));
+        assert!(prewarm_enabled(Some("1")));
+        assert!(prewarm_enabled(Some(" true ")));
+        assert!(prewarm_enabled(Some("ON")));
+    }
 
     #[test]
     fn targets_rest_near_with_amds_cards_and_never_beside_a_second_queue() {

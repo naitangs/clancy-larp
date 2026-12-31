@@ -98,6 +98,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("quality_ultra", "off"),
     ("metrics", "off"),
     ("pipelines_all", "off"),
+    ("native_prewarm", "on"),
     ("pipeline_wait", "off"),
     // The most threads that compile shaders (`CLANCY_SHADER_THREADS`): 0 is the layer's own count.
     ("shader_threads", "0"),

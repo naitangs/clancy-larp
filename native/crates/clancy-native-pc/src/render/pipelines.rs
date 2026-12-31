@@ -186,6 +186,11 @@ pub(crate) fn all_stay(on: bool) {
     ALL_STAY.store(on, Ordering::Relaxed);
 }
 
+/// Whether eviction of idle pipeline states is currently disabled.
+pub(crate) fn all_stay_on() -> bool {
+    ALL_STAY.load(Ordering::Relaxed)
+}
+
 /// Whoever waits for a pipeline this long sees it.
 const LONG: Duration = Duration::from_millis(20);
 /// How many of those are told of.
@@ -575,6 +580,39 @@ impl Pipelines {
     /// The same for one a draw wants in a moment: before all others that are made ahead.
     pub(super) fn prepare_next(&self, of: &Pipeline, quad: bool) -> Arc<Made> {
         self.shared.ask(of, quad, AHEAD, true)
+    }
+
+    /// Loads `wanted` onto the GPU in bounded `NOW`-priority waves before play begins.
+    /// Stops enqueueing new waves when `progress(done, total)` returns `false`, and
+    /// returns how many entries were already submitted.
+    pub(crate) fn prewarm(&self, wanted: &[super::ahead::Wanted], progress: &mut dyn FnMut(usize, usize) -> bool) -> usize {
+        if wanted.is_empty() {
+            return 0;
+        }
+        let wave = (self.threads.len().max(1) * 2).min(wanted.len());
+        let mut in_flight: Vec<Arc<Made>> = Vec::with_capacity(wave);
+        let mut next = 0usize;
+        let mut done = 0usize;
+        let total = wanted.len();
+        while done < total {
+            while in_flight.len() < wave && next < total {
+                let (of, quad) = &wanted[next];
+                next += 1;
+                in_flight.push(self.get(of, *quad));
+            }
+            if let Some(first) = in_flight.first() {
+                let _ = first.wait(Duration::from_millis(50));
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let before = in_flight.len();
+            in_flight.retain(|m| m.there().is_none() && m.failed().is_none() && m.stuck().is_none());
+            done += before - in_flight.len();
+            if !progress(done, total) {
+                break;
+            }
+        }
+        next
     }
 
     pub fn stats(&self) -> Stats {

@@ -96,6 +96,17 @@ pub(crate) fn open() -> bool {
     std::thread::Builder::new().name("pc-waiting".into()).spawn(lives).is_ok() && there.recv() == Ok(true)
 }
 
+/// Opens the progress window, or resets and reuses it if already visible.
+pub(crate) fn open_or_reuse() -> bool {
+    if WINDOW.load(Acquire) != 0 {
+        *now() = Default::default();
+        WISH.store(Wish::Wait as u8, Release);
+        anew();
+        return true;
+    }
+    open()
+}
+
 /// This part of it is done (all is one), and the rest takes so long.
 pub(crate) fn at(part: f32, left: Option<Duration>) {
     /// (Or it would jump to and fro between two numbers.)

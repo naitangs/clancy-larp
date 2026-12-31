@@ -219,6 +219,7 @@ fn last_error(log: &str) -> Option<String> {
 /// arguments is given as variables, and what is only for the translation left out.
 pub fn command(s: &Settings, layer: &Layer, mut env: Vec<(String, String)>, budget: Option<u32>) -> (PathBuf, Vec<(String, String)>) {
     const TRANSLATION_ONLY: [&str; 4] = ["CLANCY_SHADER_REPLACE", "CLANCY_PIPELINES_ALL", "CLANCY_PIPELINE_WAIT_MS", "CLANCY_WEATHER_FIX"];
+    let keep_all_pipelines = s.on("pipelines_all");
     env.retain(|(name, _)| !TRANSLATION_ONLY.iter().any(|only| name.eq_ignore_ascii_case(only)));
     // (This engine sees by itself whether the keyboard mod in the game's folder has started, and leaves it the keys then. If it has not, Clancy's own count,
     // not a pad alone.)
@@ -254,6 +255,10 @@ pub fn command(s: &Settings, layer: &Layer, mut env: Vec<(String, String)>, budg
     // (The settings file's `vsync` is the translation's; there its name is this.)
     if s.on("vsync") {
         set("CLANCY_NO_TEARING", "1".to_owned());
+    }
+    set("CLANCY_NATIVE_PRELOAD_WAIT", if s.on("native_prewarm") { "1" } else { "0" }.to_owned());
+    if keep_all_pipelines {
+        set("CLANCY_PIPELINE_RELEASE", "0".to_owned());
     }
     (program_of(&layer.exe), env)
 }
@@ -306,6 +311,11 @@ mod tests {
         assert_eq!((get("CLANCY_LOG_FILE"), get("CLANCY_NO_TEARING")), (Some("mine.log"), Some("1")));
         assert_eq!(get("CLANCY_CONTROLS_INI"), Some(r"C:\Clancy\bin\controls.ini"), "the file the Controls page writes");
         assert_eq!(get("CLANCY_DISPLAY_SIZE"), Some("host"), "without it the picture is 3840x2160 on every screen");
+        assert_eq!(get("CLANCY_NATIVE_PRELOAD_WAIT"), Some("1"));
+        s.set("native_prewarm", "off");
+        let (_, env_off) = command(&s, &layer, Vec::new(), None);
+        let get_off = |name: &str| env_off.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
+        assert_eq!(get_off("CLANCY_NATIVE_PRELOAD_WAIT"), Some("0"));
     }
 
     #[test]
