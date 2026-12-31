@@ -37,9 +37,10 @@ impl App {
         self.clancy_keys(ui);
     }
 
-    /// Controls' Gamepad: the DualSense's triggers and other controllers through SDL3.
+    /// Controls' Gamepad: the controller visual style grid, the DualSense's triggers and other controllers through SDL3.
     fn controls_gamepad(&mut self, ui: &mut egui::Ui) {
-        head(ui, self.t("grp_pad"), true);
+        self.controller_style_grid(ui);
+        head(ui, self.t("grp_pad"), false);
         // Under SDL the DualSense's trigger effects and light bar are not sent: the switch is off there.
         let sdl = self.s.on("sdl_pads");
         self.toggle_card_off(ui, "ds_triggers", "triggers", if sdl { "" } else { "triggers_note" }, sdl.then_some(("triggers_sdl", None)));
@@ -53,6 +54,89 @@ impl App {
         // in a box at the page's first visit, a note after (D3). The download's progress is in
         // the footer.
         self.first_visit_note(ui, "pad", "pad_note");
+    }
+
+    /// Visual card grid selecting `prompts` (`auto`, Xbox Series, Xbox 360, PS5, PS4, Nintendo, Steam Deck, Keys).
+    fn controller_style_grid(&mut self, ui: &mut egui::Ui) {
+        use clancy_core::controller::ControllerStyle;
+        head(ui, self.t("prompts"), true);
+        self.foot(ui, "prompts_note");
+        let cur = self.s.get("prompts").to_owned();
+        let norm_cur = match cur.as_str() {
+            "ps5" => "playstation",
+            other => other,
+        };
+        let items: &[(&str, &str, Option<ControllerStyle>)] = &[
+            ("auto", self.t("v_prompts_auto_short"), None),
+            ("xbox", self.t("v_xbox_series"), Some(ControllerStyle::Xbox)),
+            ("xbox360", self.t("v_xbox360"), Some(ControllerStyle::Xbox360)),
+            ("playstation", self.t("v_ps5"), Some(ControllerStyle::Ps5)),
+            ("ps4", self.t("v_ps4"), Some(ControllerStyle::Ps4)),
+            ("nintendo", self.t("v_nintendo"), Some(ControllerStyle::Nintendo)),
+            ("steamdeck", self.t("v_steamdeck"), Some(ControllerStyle::SteamDeck)),
+            ("keys", self.t("v_keys"), Some(ControllerStyle::Keys)),
+        ];
+        let ctx = ui.ctx().clone();
+        let avail = ui.available_width();
+        let cols = if avail >= 640.0 { 4 } else { 2 };
+        let gap = SP_SM;
+        let card_w = ((avail - gap * (cols - 1) as f32) / cols as f32).floor().max(120.0);
+        let card_h = 104.0;
+        let mut picked = None;
+        for chunk in items.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for &(value, label, style) in chunk {
+                    let selected = norm_cur == value;
+                    let (rect, resp) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
+                    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
+                    let fill = if selected {
+                        Color32::from_rgba_unmultiplied(0x9E, 0x36, 0x3D, 0x3A)
+                    } else if resp.hovered() {
+                        c::FIELD_HOVER
+                    } else {
+                        c::CARD
+                    };
+                    let stroke = if selected {
+                        Stroke::new(1.5, c::ACCENT_HOVER)
+                    } else {
+                        Stroke::new(1.0, c::CARD_LINE)
+                    };
+                    ui.painter().rect(rect, CornerRadius::same(R_MD), fill, stroke, StrokeKind::Inside);
+                    if selected {
+                        ui.painter().rect_filled(Rect::from_min_size(rect.left_top(), vec2(rect.width(), 3.0)), CornerRadius { nw: R_MD, ne: R_MD, sw: 0, se: 0 }, c::ACCENT);
+                    }
+                    let img_rect = Rect::from_min_max(pos2(rect.left() + 10.0, rect.top() + 8.0), pos2(rect.right() - 10.0, rect.bottom() - 28.0));
+                    if let Some(st) = style {
+                        if let Some(tex) = self.ctrl_art.texture(&ctx, st) {
+                            let aspect = 2.0_f32;
+                            let mut h = img_rect.height();
+                            let mut w = h * aspect;
+                            if w > img_rect.width() {
+                                w = img_rect.width();
+                                h = w / aspect;
+                            }
+                            let draw = Rect::from_center_size(img_rect.center(), vec2(w, h));
+                            ui.painter().image(tex.id(), draw, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                        }
+                    } else {
+                        paint_text(ui, img_rect.center() - vec2(0.0, 6.0), Align2::CENTER_CENTER, "\u{E962}", icon(18.0), if selected { c::TEXT } else { c::SUB });
+                        paint_text(ui, img_rect.center() + vec2(0.0, 16.0), Align2::CENTER_CENTER, self.t("prompts_auto_sub"), small(), c::SUB);
+                    }
+                    paint_text(ui, pos2(rect.center().x, rect.bottom() - 14.0), Align2::CENTER_CENTER, label, strong(), if selected { c::TEXT } else { c::NAV_TEXT });
+                    if resp.has_focus() {
+                        focus_ring(ui, rect, R_MD);
+                    }
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        picked = Some(value);
+                    }
+                }
+            });
+            ui.add_space(gap);
+        }
+        if let Some(v) = picked {
+            self.s.set("prompts", v);
+        }
     }
 
     /// The native controls' keys: a key cap per function, clicked to take the next key pressed.

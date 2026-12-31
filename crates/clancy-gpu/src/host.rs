@@ -10565,6 +10565,7 @@ impl Host {
         if let Some(drained) = crate::texevents::take() {
             self.texture_drain(number, drained);
         }
+        crate::controller_art::sync(&self.device, &self.queues[crate::queues::GRAPHICS]);
         let due = crate::texevents::due();
         if !due.is_empty() {
             let began = std::time::Instant::now();

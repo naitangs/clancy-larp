@@ -2406,7 +2406,11 @@ impl HostHeap {
                 // so a mip handle's exchange or a release after the
                 // judgement finds the slot and acts on it once this making
                 // lets the lock go.
-                let event = make_event_found(self.cpu(index), found.take());
+                let addr = match &view {
+                    View::Placed(_, _, desc) => Some(u64::from(desc[10]) | (u64::from(desc[11]) << 32)),
+                    _ => None,
+                };
+                let event = make_event_found(self.cpu(index), addr, found.take());
                 match (&event, making) {
                     // No entry for it yet: the slot reads null and is not
                     // counted made, so the record's event, which writes
@@ -4368,7 +4372,11 @@ fn make_event(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
-    make_event_found(at, crate::texevents::lookup(view))
+    let addr = match view {
+        View::Placed(_, _, desc) => Some(u64::from(desc[10]) | (u64::from(desc[11]) << 32)),
+        _ => None,
+    };
+    make_event_found(at, addr, crate::texevents::lookup(view))
 }
 
 /// [`make_event`] of what the registry had for the view when it was read
@@ -4376,6 +4384,7 @@ fn make_event(
 /// `crate::texevents::hold` judged).
 fn make_event_found(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    address: Option<u64>,
     found: Result<(std::sync::Arc<crate::texevents::Hosted>, [u32; 10]), crate::texevents::Miss>,
 ) -> Option<(Kept, std::sync::Arc<crate::texevents::Hosted>)> {
     let host = host()?;
@@ -4400,6 +4409,18 @@ fn make_event_found(
         return None;
     };
     let mut desc = srv_desc(&words);
+    if let Some((custom_tex, custom_fmt)) = address.and_then(|a| crate::controller_art::override_for(a, desc.Format)) {
+        desc.Format = custom_fmt;
+        desc.Anonymous.Texture2D.MostDetailedMip = 0;
+        desc.Anonymous.Texture2D.MipLevels = 1;
+        desc.Anonymous.Texture2D.ResourceMinLODClamp = 0.0;
+        if fits(&custom_tex, Some(&mut desc.Format), false, &[]) {
+            // SAFETY: live replacement texture and descriptor slot in our heap.
+            unsafe { host.device.CreateShaderResourceView(&custom_tex, Some(&desc), at) };
+            crate::shows::wrote(at, Some(&custom_tex), "as a replacement controller diagram");
+            return Some((Some(custom_tex), hosted));
+        }
+    }
     if !fits(texture, Some(&mut desc.Format), false, &[]) || !in_texture(texture, &view_words(&desc), 4, false) {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);

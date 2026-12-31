@@ -211,6 +211,31 @@ pub fn run(
                 (vec![style], pick, style.described())
             })
         };
+        let to_ctrl = |style: Option<Style>| -> clancy_core::controller::ControllerStyle {
+            use clancy_core::controller::ControllerStyle;
+            match style {
+                None => ControllerStyle::Xbox,
+                Some(Style::KeyCaps) => ControllerStyle::Keys,
+                Some(Style::PlayStation) => ControllerStyle::Ps5,
+                Some(Style::PlayStation4) => ControllerStyle::Ps4,
+                Some(Style::Nintendo) => ControllerStyle::Nintendo,
+                Some(Style::Xbox360) => ControllerStyle::Xbox360,
+                Some(Style::SteamDeck) => ControllerStyle::SteamDeck,
+            }
+        };
+        clancy_core::controller::set_live_prompts_choice(match asked {
+            PromptsAsked::Auto => clancy_core::controller::PromptsChoice::Auto,
+            PromptsAsked::Xbox => clancy_core::controller::PromptsChoice::Fixed(clancy_core::controller::ControllerStyle::Xbox),
+            PromptsAsked::Forced(style) => clancy_core::controller::PromptsChoice::Fixed(to_ctrl(Some(style))),
+        });
+        clancy_gpu::controller_art::install(Box::new(move || match clancy_core::controller::live_prompts_choice() {
+            clancy_core::controller::PromptsChoice::Fixed(s) => s,
+            clancy_core::controller::PromptsChoice::Auto => to_ctrl(if live {
+                follow_last_input(clancy_hle::modules::gameinput::last_input(), at_start)
+            } else {
+                at_start
+            }),
+        }));
         if let Some((styles, pick, label)) = plan {
             if styles.contains(&Style::KeyCaps)
                 && clancy_hle::modules::gameinput::mouse::mnk_enabled()

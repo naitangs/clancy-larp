@@ -56,7 +56,7 @@ impl Release {
         self.order.3 != u32::MAX
     }
     pub fn name(&self) -> String {
-        format!("Clancy-{}.zip", self.version_text())
+        format!("Clancy-N-{}.zip", self.version_text())
     }
     /// The release's page on GitHub, with its notes.
     pub fn notes_url(&self) -> String {
@@ -315,6 +315,8 @@ pub fn install(root: &Root, release: &Release, progress: &Progress, control: &cr
             bail!("cancelled");
         }
         control.swapping.store(true, std::sync::atomic::Ordering::SeqCst);
+        say("backup".into());
+        backup_current(root).context("backing up current version")?;
         say("copy".into());
         // The replacement shaders as the release has them (a shader dropped there must go).
         let code = robocopy(&x.join("bin").join("shader-replace"), &root.dir.join("bin").join("shader-replace"), &["/MIR"]);
@@ -413,6 +415,167 @@ impl Recheck {
     }
 }
 
+/// Metadata for a pre-update backup saved under `backups\previous-version`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackupInfo {
+    pub version: String,
+    pub timestamp: String,
+}
+
+pub fn backup_dir(root: &Root) -> PathBuf {
+    root.dir.join("backups").join("previous-version")
+}
+
+pub fn previous_backup(root: &Root) -> Option<BackupInfo> {
+    let dir = backup_dir(root);
+    if !dir.join("backup.ini").is_file() || !dir.join("VERSION").is_file() || !dir.join("bin").join("clancy.exe").is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(dir.join("backup.ini")).ok()?;
+    let mut version = String::new();
+    let mut timestamp = String::new();
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        match k.trim() {
+            "version" => version = v.trim().to_owned(),
+            "timestamp" => timestamp = v.trim().to_owned(),
+            _ => {}
+        }
+    }
+    (!version.is_empty()).then_some(BackupInfo { version, timestamp })
+}
+
+fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_tree(&from, &to)?;
+        } else if ty.is_file() {
+            std::fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// Snapshots the currently installed Clancy binaries, config files, and per-title `.ini` files
+/// into `backups\previous-version`, excluding game saves and shader caches.
+pub fn backup_current(root: &Root) -> anyhow::Result<()> {
+    let dir = backup_dir(root);
+    let tmp = root.dir.join("backups").join("previous-version.tmp");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+    let res = (|| -> anyhow::Result<()> {
+        for entry in std::fs::read_dir(&root.dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            if name.to_string_lossy().to_ascii_lowercase().ends_with(".old") {
+                continue;
+            }
+            std::fs::copy(entry.path(), tmp.join(name))?;
+        }
+        let bin = root.dir.join("bin");
+        if bin.is_dir() {
+            copy_tree(&bin, &tmp.join("bin"))?;
+        }
+        if let Some(layer) = &root.layer
+            && layer.data.is_dir()
+        {
+            for title in std::fs::read_dir(&layer.data)?.flatten() {
+                if !title.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let title_dst = tmp.join("title-ini").join(title.file_name());
+                for item in std::fs::read_dir(title.path())?.flatten() {
+                    if !item.file_type().is_ok_and(|t| t.is_file()) {
+                        continue;
+                    }
+                    let name = item.file_name();
+                    if name.to_string_lossy().to_ascii_lowercase().ends_with(".ini") {
+                        std::fs::create_dir_all(&title_dst)?;
+                        std::fs::copy(item.path(), title_dst.join(name))?;
+                    }
+                }
+            }
+        }
+        let info = format!("version = {}\r\ntimestamp = {}\r\n", root.version, crate::paths::stamp_now());
+        std::fs::write(tmp.join("backup.ini"), info)?;
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
+        }
+        std::fs::rename(&tmp, &dir)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+    res
+}
+
+/// Restores the previously backed-up Clancy version and its settings while keeping saves and caches intact.
+pub fn restore_previous(root: &Root, progress: &Progress) -> anyhow::Result<String> {
+    use anyhow::{Context, bail};
+    if root.layer.as_ref().is_some_and(|l| !crate::paths::game_processes_of(&l.exe).is_empty()) {
+        bail!("{}", "close the game first");
+    }
+    let info = previous_backup(root).ok_or_else(|| anyhow::anyhow!("no previous version backup found"))?;
+    let backup = backup_dir(root);
+    if let Ok(mut p) = progress.lock() {
+        *p = "restore".into();
+    }
+    let me = std::env::current_exe().context("the launcher's own path")?;
+    let target = root.dir.join(LAUNCHER_EXE);
+    if backup.join(LAUNCHER_EXE).is_file() && same_file(&me, &target) {
+        let old = old_path(&target);
+        let _ = std::fs::remove_file(&old);
+        std::fs::rename(&target, &old).context("renaming the running launcher")?;
+    }
+    let bin_src = backup.join("bin");
+    let bin_dst = root.dir.join("bin");
+    if bin_src.is_dir() {
+        let code = robocopy(&bin_src, &bin_dst, &["/MIR"]);
+        if code >= 8 {
+            bail!("robocopy {code} (bin)");
+        }
+    }
+    for entry in std::fs::read_dir(&backup)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        if name.to_string_lossy().eq_ignore_ascii_case("backup.ini") {
+            continue;
+        }
+        std::fs::copy(entry.path(), root.dir.join(name))?;
+    }
+    let title_ini = backup.join("title-ini");
+    if title_ini.is_dir()
+        && let Some(layer) = &root.layer
+    {
+        for title in std::fs::read_dir(&title_ini)?.flatten() {
+            if !title.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let dst = layer.data.join(title.file_name());
+            std::fs::create_dir_all(&dst)?;
+            for item in std::fs::read_dir(title.path())?.flatten() {
+                if item.file_type().is_ok_and(|t| t.is_file()) {
+                    std::fs::copy(item.path(), dst.join(item.file_name()))?;
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&backup);
+    Ok(info.version)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,11 +640,11 @@ mod tests {
         let json = r#"[
           {"url":"https://api.github.com/x/1","author":{"login":"a","id":1},"tag_name":"v1.9.8","draft":false,"prerelease":false,
            "created_at":"2026-12-01T10:00:00Z","published_at":"2026-12-02T11:22:33Z",
-           "assets":[{"name":"Clancy-1.9.8.zip.sha256","uploader":{"login":"a"},"size":90},
-                     {"name": "Clancy-1.9.8.zip","label":"","uploader":{"login":"a"},"size": 18874368}],
+           "assets":[{"name":"Clancy-N-1.9.8.zip.sha256","uploader":{"login":"a"},"size":90},
+                     {"name": "Clancy-N-1.9.8.zip","label":"","uploader":{"login":"a"},"size": 18874368}],
            "body":"Fixes \"tag_name\": \"v9.9.9\" and a \\\"quote\\\"."},
           {"tag_name":"v1.9.9-test.1","draft":false,"prerelease":true,"published_at":"2026-12-10T08:00:00Z",
-           "assets":[{"name":"Clancy-1.9.9-test.1.zip","size":19000000}],"body":"x"},
+           "assets":[{"name":"Clancy-N-1.9.9-test.1.zip","size":19000000}],"body":"x"},
           {"tag_name":"v1.9.9","prerelease":false,"published_at":"2026-12-15T08:00:00Z","assets":[]},
           {"tag_name":"v2.0.0","draft":true,"published_at":null},
           {"tag_name":"v1.7.0-linux.1","published_at":"2026-11-01T00:00:00Z"},
@@ -544,7 +707,7 @@ mod tests {
         assert_eq!(order_of("v1.7.0-linux.1"), None);
         assert_eq!(order_of("v2026.12.06"), None);
         let r = release_of_tag("v1.7.0-test.1").unwrap();
-        assert_eq!((r.version_text().as_str(), r.name().as_str(), r.is_test()), ("1.7.0-test.1", "Clancy-1.7.0-test.1.zip", true));
+        assert_eq!((r.version_text().as_str(), r.name().as_str(), r.is_test()), ("1.7.0-test.1", "Clancy-N-1.7.0-test.1.zip", true));
         let json = r#"[{"tag_name": "v1.7.0-test.1","prerelease":true},{"tag_name":"v1.6.5"},{"tag_name":"v1.7.0-linux.1"}]"#;
         assert_eq!(tags_in_json(json), ["v1.7.0-test.1", "v1.6.5", "v1.7.0-linux.1"]);
         assert_eq!(version_of("v1.5.6"), Some((1, 5, 6)));
@@ -552,7 +715,52 @@ mod tests {
         assert_eq!(version_of("v2026.12.06.1"), None);
         assert!(version_of("v1.5.6").unwrap() > version_of("1.5.5").unwrap());
         let r = release_of_tag("v1.5.6").unwrap();
-        assert_eq!(r.zip_url(), "https://github.com/ka1qux/clancy-larp/releases/download/v1.5.6/Clancy-1.5.6.zip");
+        assert_eq!(r.zip_url(), "https://github.com/naitangs/clancy-larp/releases/download/v1.5.6/Clancy-N-1.5.6.zip");
         assert_eq!(tag_in_json(r#"{"url":"x","tag_name": "v1.5.6","name":"y"}"#).as_deref(), Some("v1.5.6"));
+    }
+
+    #[test]
+    fn backup_and_restore_preserves_saves_and_cache_and_recovers_previous_version() {
+        let dir = std::env::temp_dir().join(format!("clancy-rollback-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bin").join("shader-replace")).unwrap();
+        std::fs::create_dir_all(dir.join("data").join("7952987A").join("saves")).unwrap();
+        std::fs::create_dir_all(dir.join("cache")).unwrap();
+        std::fs::write(dir.join("VERSION"), "1.9.4\n").unwrap();
+        std::fs::write(dir.join("launcher.ini"), "upscaler = fsr quality\n").unwrap();
+        std::fs::write(dir.join("bin").join("clancy.exe"), "old-clancy").unwrap();
+        std::fs::write(dir.join("bin").join("shader-replace").join("old.dxil"), "old-shader").unwrap();
+        std::fs::write(dir.join("data").join("7952987A").join("settings.ini"), "crowd_density = 50%\n").unwrap();
+        std::fs::write(dir.join("data").join("7952987A").join("saves").join("slot0.sav"), "save-v1").unwrap();
+        std::fs::write(dir.join("cache").join("pipe.bin"), "cache-v1").unwrap();
+
+        let root = Root::at(&dir);
+        assert!(previous_backup(&root).is_none());
+        backup_current(&root).unwrap();
+        let info = previous_backup(&root).expect("backup should exist");
+        assert_eq!(info.version, "1.9.4");
+
+        std::fs::write(dir.join("VERSION"), "1.9.5\n").unwrap();
+        std::fs::write(dir.join("launcher.ini"), "upscaler = dlss quality\n").unwrap();
+        std::fs::write(dir.join("bin").join("clancy.exe"), "new-clancy").unwrap();
+        std::fs::write(dir.join("bin").join("shader-replace").join("new.dxil"), "new-shader").unwrap();
+        std::fs::write(dir.join("data").join("7952987A").join("settings.ini"), "crowd_density = 100%\n").unwrap();
+        std::fs::write(dir.join("data").join("7952987A").join("saves").join("slot1.sav"), "save-v2").unwrap();
+        std::fs::write(dir.join("cache").join("pipe2.bin"), "cache-v2").unwrap();
+
+        let progress = Progress::default();
+        let restored = restore_previous(&root, &progress).unwrap();
+        assert_eq!(restored, "1.9.4");
+        assert_eq!(std::fs::read_to_string(dir.join("VERSION")).unwrap(), "1.9.4\n");
+        assert_eq!(std::fs::read_to_string(dir.join("launcher.ini")).unwrap(), "upscaler = fsr quality\n");
+        assert_eq!(std::fs::read_to_string(dir.join("bin").join("clancy.exe")).unwrap(), "old-clancy");
+        assert!(dir.join("bin").join("shader-replace").join("old.dxil").is_file());
+        assert!(!dir.join("bin").join("shader-replace").join("new.dxil").exists());
+        assert_eq!(std::fs::read_to_string(dir.join("data").join("7952987A").join("settings.ini")).unwrap(), "crowd_density = 50%\n");
+        assert_eq!(std::fs::read_to_string(dir.join("data").join("7952987A").join("saves").join("slot0.sav")).unwrap(), "save-v1");
+        assert_eq!(std::fs::read_to_string(dir.join("data").join("7952987A").join("saves").join("slot1.sav")).unwrap(), "save-v2");
+        assert_eq!(std::fs::read_to_string(dir.join("cache").join("pipe.bin")).unwrap(), "cache-v1");
+        assert_eq!(std::fs::read_to_string(dir.join("cache").join("pipe2.bin")).unwrap(), "cache-v2");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

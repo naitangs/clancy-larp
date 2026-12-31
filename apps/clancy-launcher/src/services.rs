@@ -612,7 +612,7 @@ clancy: host GPU failure: a host command list did not close (0x8007000E)\n";
     fn the_report_address_is_escaped_and_named() {
         let c = Crash { when: 0, what: "clancy: unhandled exception 0x80000003".into(), build: Some("v1.5.6".into()) };
         let url = report_url(&c, "AMD Radeon RX 7800 XT", 15.9, 31.8, &Stack::default(), "08/12/2026 12:00", Some(Path::new("C:\\x\\clancy-logs-1.zip")));
-        assert!(url.starts_with("https://github.com/ka1qux/clancy-larp/issues/new?title=Crash%3A%20unhandled%20exception%200x80000003&body="));
+        assert!(url.starts_with("https://github.com/naitangs/clancy-larp/issues/new?title=Crash%3A%20unhandled%20exception%200x80000003&body="));
         assert!(url.contains("%2A%2AGPU%2A%2A%20AMD%20Radeon%20RX%207800%20XT%20%2816%20GB%29"));
         assert!(url.contains("clancy-logs-1.zip"));
         assert!(url.contains("%2A%2AClancy%2A%2A%20v1.5.6%0A"));

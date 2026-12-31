@@ -957,6 +957,7 @@ impl Registry {
     /// The entry at `address` leaves the registry, and those waiting
     /// behind it (a mip handle's, [`handle_shows`]).
     fn remove_entry(&mut self, address: u64) {
+        crate::controller_art::unregister_target(address);
         if let Some(e) = self.entries.remove(&address) {
             e.hosted.leave();
         }
@@ -1613,6 +1614,9 @@ pub(crate) fn placed(view: &View) {
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     let address = address(desc);
+    if crate::controller_art::matches_title_range(address) {
+        crate::controller_art::register_target(address);
+    }
     // A mip slot's texture object before its first levels: no memory
     // (`tex_mip_slot_texture_create_unplaced` 0x14501F1A0 views GPU
     // address 0, with 15 levels and 4095 slices, unclamped). The title
@@ -1925,6 +1929,9 @@ impl Found {
 fn find(r: &Registry, view: &View) -> Found {
     let View::Placed(false, resource, desc) = view else { return Found::none(Miss::Other, None) };
     let address = address(desc);
+    if crate::controller_art::matches_title_range(address) {
+        crate::controller_art::register_target(address);
+    }
     if address == 0 {
         return Found::none(Miss::NoMemory, None);
     }
@@ -2292,6 +2299,9 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
         return Hold::Keep;
     }
     let address = address(desc);
+    if crate::controller_art::matches_title_range(address) {
+        crate::controller_art::register_target(address);
+    }
     let new_key = crate::resource::placed_desc_key(resource);
     let (texture, found) = with_registry(|r| {
         // What the slot is made of if it is made: read under the lock the

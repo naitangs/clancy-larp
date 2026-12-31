@@ -4,6 +4,201 @@
 use super::*;
 
 impl App {
+    /// New Clancy N. Home stage over the full-opacity skyline:
+    /// giant condensed brand title on the left + floating translucent "Antes de jogar" / "Este PC" card on the right.
+    pub(super) fn home_stage(&mut self, ui: &mut egui::Ui, moved: bool) {
+        let stage = ui.max_rect();
+        let pad = 32.0;
+        let side_w = (stage.width() * 0.36).clamp(320.0, 410.0);
+        let side_rect = Rect::from_min_max(
+            pos2(stage.right() - pad - side_w, stage.top() + 24.0),
+            pos2(stage.right() - pad, stage.bottom() - 24.0),
+        );
+        let hero_rect = Rect::from_min_max(
+            pos2(stage.left() + pad, stage.top() + 24.0),
+            pos2(side_rect.left() - 28.0, stage.bottom() - 28.0),
+        );
+
+        // Left/Bottom: Giant bold display title + status dot + playtime chip + primary CTAs.
+        ui.scope_builder(egui::UiBuilder::new().max_rect(hero_rect), |ui| {
+            ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                ui.spacing_mut().item_spacing.y = 10.0;
+                // Primary CTAs when files need downloading or shaders need preparing.
+                let ok = self.ok();
+                let busy = self.preparing.is_some() || self.task.is_some();
+                let sets = self.missing_sets();
+                let get = !sets.is_empty() && self.root.layer.is_some();
+                let prepare = ok && self.prepare_waits();
+                if get || prepare {
+                    ui.horizontal(|ui| {
+                        if get && ui.add_enabled_ui(!busy, |ui| button(ui, self.t("hero_get"), true, 0.0, CTL_H)).inner.on_hover_text(self.t("hero_get_tip")).clicked() {
+                            self.start_task(Work::Deps(sets));
+                        }
+                        if prepare && ui.add_enabled_ui(!busy, |ui| button(ui, self.t("t_prepare"), !get, 0.0, CTL_H)).inner.clicked() {
+                            self.prepare_shaders();
+                        }
+                    });
+                }
+                // Live playtime indicator + history button.
+                let pt = self.playtime.snapshot(std::time::Instant::now());
+                let pt_text = match pt.session_secs {
+                    Some(sess) => fmt(self.t("playtime_live"), &[&crate::playtime::format_session(sess), &crate::playtime::format_total(pt.total_secs)]),
+                    None => fmt(self.t("playtime_total"), &[&crate::playtime::format_total(pt.total_secs)]),
+                };
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::Button::new(RichText::new(pt_text).font(desc()).color(c::TEXT))
+                            .fill(Color32::from_rgba_unmultiplied(0x14, 0x15, 0x18, 0xC8))
+                            .stroke(Stroke::new(1.0, c::CARD_LINE))
+                            .corner_radius(CornerRadius::same(R_SM)),
+                    );
+                    if resp.on_hover_text(self.t("playtime_tip")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        self.show_playtime_history = true;
+                    }
+                });
+                // Ready / missing status line.
+                let l = self.root.layer.as_ref();
+                let missing = first_missing(l.is_some(), self.game_state() == GameExe::Ok, !self.memory_blocks(), play::has_agility(l));
+                let (dot_col, status_words) = match missing {
+                    None if self.int8_wait => (c::WARN, self.t("int8_play_wait").to_owned()),
+                    None if self.reco_wait.is_some() => (c::WARN, self.t("reco_wait").to_owned()),
+                    None if self.prep.asking() => (c::WARN, self.t("prep_checking").to_owned()),
+                    None => (c::GOOD, self.t("ready").to_owned()),
+                    Some("st_agility") => (c::WARN, fmt(self.t("missing_item"), &[self.t("st_agility")])),
+                    Some(k) => (c::BAD, fmt(self.t("missing_item"), &[self.t(k)])),
+                };
+                ui.horizontal(|ui| {
+                    let (dot, _) = ui.allocate_exact_size(vec2(12.0, 20.0), Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 4.5, dot_col);
+                    ui.label(RichText::new(status_words).font(strong()).color(c::TEXT));
+                });
+                // Giant CLANCY\nN. condensed display headline.
+                let big_sz = (stage.height() * 0.19).clamp(64.0, 122.0);
+                let big = FontId::new(big_sz, egui::FontFamily::Name("cond".into()));
+                ui.label(RichText::new("N.").font(big.clone()).color(c::ACCENT_BAR).line_height(Some(big_sz * 0.86)));
+                ui.label(RichText::new("CLANCY").font(big.clone()).color(c::TEXT).line_height(Some(big_sz * 0.86)));
+            });
+        });
+
+        // Right: Floating translucent "Antes de jogar" + "Este PC" card (top-down layout so ScrollArea never flips).
+        ui.scope_builder(egui::UiBuilder::new().max_rect(side_rect), |ui| {
+            let mut area = egui::ScrollArea::vertical().id_salt("home_side").auto_shrink([false, true]);
+            if moved {
+                area = area.vertical_scroll_offset(0.0);
+            }
+            egui::Frame::new()
+                .fill(c::SIDE_GLASS)
+                .stroke(Stroke::new(1.0, c::CARD_LINE))
+                .corner_radius(CornerRadius::same(R_SM))
+                .inner_margin(egui::Margin::symmetric(18, 16))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    area.show(ui, |ui| {
+                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new(self.t("home_before_play")).font(head_font(13.0)).color(c::NAV_TEXT));
+                            ui.add_space(6.0);
+                            self.update_strip(ui);
+                            self.notices(ui);
+                            // Quick game folder row.
+                            let dir = self.s.get("game_dir").trim().to_owned();
+                            let dir_sub = if dir.is_empty() { self.t("game_none").to_owned() } else { dir.clone() };
+                            let mut open_dir = false;
+                            let mut browse = false;
+                            card(ui, self.t("game_folder"), &dir_sub, true, |ui| {
+                                if !dir.is_empty() && button(ui, self.t("b_open"), false, 0.0, CTL_H_SM).clicked() {
+                                    open_dir = true;
+                                }
+                                if button(ui, self.t("browse"), false, 0.0, CTL_H_SM).clicked() {
+                                    browse = true;
+                                }
+                            });
+                            if open_dir {
+                                paths::open(&dir);
+                            }
+                            if browse {
+                                self.browse_game_dir();
+                            }
+                            // Quick missing status preview (up to 3 items).
+                            if !self.ok() {
+                                ui.add_space(6.0);
+                                if let Some(f) = self.hero_missing(ui) {
+                                    self.apply_fix(f);
+                                }
+                            }
+                            if let Some(n) = self.reco_offer {
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(fmt(self.t(if n == 1 { "hero_reco_one" } else { "hero_reco" }), &[&n.to_string()])).font(desc()).color(c::TEXT));
+                                    if ui.add_enabled_ui(self.hw.is_some(), |ui| button(ui, self.t("b_reco"), false, 0.0, CTL_H_SM)).inner.clicked() {
+                                        self.open_reco();
+                                    }
+                                });
+                            }
+                            ui.add_space(12.0);
+                            ui.label(RichText::new(self.t("home_this_pc")).font(head_font(13.0)).color(c::NAV_TEXT));
+                            ui.add_space(4.0);
+                            self.facts(ui);
+                            ui.horizontal_wrapped(|ui| {
+                                if button(ui, self.t("home_checks_all"), false, 0.0, CTL_H_SM).clicked() {
+                                    self.home_checks_open = true;
+                                }
+                                if button(ui, self.t("tab_graphics"), false, 0.0, CTL_H_SM).clicked() {
+                                    self.page = GRAPHICS;
+                                }
+                            });
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 14.0;
+                                if quiet_link(ui, self.t("b_support_us")).clicked() {
+                                    self.page = SUPPORTERS;
+                                }
+                                if quiet_link(ui, "Discord").clicked() {
+                                    paths::open(paths::DISCORD_URL);
+                                }
+                            });
+                        });
+                    });
+                });
+        });
+    }
+
+    /// Modal displaying every status check (`status_rows()`) plus quick game configuration.
+    pub(super) fn show_home_checks(&mut self, ctx: &egui::Context) {
+        let mut close = false;
+        let frame = egui::Frame::new()
+            .fill(c::PAGE)
+            .stroke(Stroke::new(1.0, c::CARD_LINE))
+            .corner_radius(CornerRadius::same(R_MD))
+            .inner_margin(egui::Margin::same(22));
+        let shown = egui::Modal::new(egui::Id::unique("home_checks"))
+            .frame(frame)
+            .backdrop_color(c::BACKDROP)
+            .show(ctx, |ui| {
+                let w = (ctx.content_rect().width() - 120.0).clamp(380.0, 720.0);
+                ui.set_width(w);
+                ui.label(RichText::new(self.t("home_checks_all")).font(head_font(18.0)).color(c::TEXT));
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical()
+                    .max_height((ctx.content_rect().height() - 220.0).clamp(200.0, 460.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        self.status_open = true;
+                        self.status_group(ui);
+                        self.page_game(ui);
+                    });
+                ui.add_space(12.0);
+                ui.allocate_ui_with_layout(vec2(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, self.t("playtime_history_close"), true, 96.0, 32.0).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if close || shown.should_close() {
+            self.home_checks_open = false;
+        }
+    }
+
     pub(super) fn page_home(&mut self, ui: &mut egui::Ui) {
         self.hero(ui);
         self.update_strip(ui);

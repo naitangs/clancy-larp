@@ -1,12 +1,10 @@
-//! The window's frame: the side bar (the mark, the pages, the supporters, the gear of Settings) and the
-//! footer (the status and PLAY).
+//! The window's frame: top header bar (brand, search, changed, playtime, update, language),
+//! optional progress strip when busy, and bottom navigation bar (8 tabs + full-height PLAY button).
 
 use super::*;
 
-/// The button of the changed options beside the search on the side bar (a glyph and a count), and
-/// the space between.
-pub(super) const CHANGED_W: f32 = 40.0;
-pub(super) const CHANGED_GAP: f32 = 6.0;
+/// Bottom navigation tab order (matches `Ctrl+1..8`).
+const NAV_ORDER: [usize; 8] = [HOME, GRAPHICS, PERFORMANCE, CONTROLS, MODS, SAVES, SETTINGS, SUPPORT];
 
 impl App {
     pub(super) fn toggle_card(&mut self, ui: &mut egui::Ui, key: &str, title: &str, note: &str, enabled: bool) {
@@ -56,7 +54,6 @@ impl App {
         let (on, off_word) = (self.t("on"), self.t("off"));
         let mut v = self.s.on(key);
         let why = self.why(off);
-        // The cost of the game option it writes, where it writes one.
         let cost = self.row_cost(key);
         let fixed = card_help(ui, self.t(title), self.help_of(note, link), why, |ui| {
             with_cost(ui, cost.as_ref().map(|c| c.words()), |ui| {
@@ -78,17 +75,14 @@ impl App {
     pub(super) fn picker_card_off(&mut self, ui: &mut egui::Ui, key: &str, title: &str, note: &str, off: Off) -> bool {
         let (values, labels) = self.choices(key);
         let mut cur = self.s.get(key).to_owned();
-        // Intel's 3x or 4x with a clancy.exe that makes 2x alone: 2x, not off.
         if cur.starts_with("xess ") && !values.contains(&cur) && values.iter().any(|v| v == "xess 2x") {
             "xess 2x".clone_into(&mut cur);
             self.s.set(key, cur.as_str());
         }
         let mut changed = false;
-        // Steps of one number (sensitivity, a budget, sharpening) are a slider.
         let steps = slider_steps(&values);
         let default_word = self.t("b_default");
         let why = self.why(off);
-        // The cost of the game option it writes, at the value it has now.
         let cost = self.row_cost(key);
         let fixed = card_help(ui, self.t(title), self.help_of(note, None), why, |ui| {
             with_cost(ui, cost.as_ref().map(|c| c.words()), |ui| {
@@ -103,7 +97,6 @@ impl App {
             self.apply_fix(fix);
         }
         if changed || !values.contains(&cur) {
-            // An unknown value (an older one, a DLSS choice on another card) is the first.
             if !values.contains(&cur) && !values.is_empty() {
                 cur = values[0].clone();
             }
@@ -131,213 +124,164 @@ impl App {
         }
     }
 
-    /// The side bar's width: 224, or what the pages' names need. The search and the changed options'
-    /// button do not widen it: where the search's key (Ctrl+K) does not fit beside its word it is
-    /// left out (the tip and the button's name still have it).
-    pub(super) fn nav_width(&self, ctx: &egui::Context) -> f32 {
-        let width = |s: &str, font: FontId| ctx.fonts_mut(|f| f.layout_no_wrap(s.to_owned(), font, c::TEXT).size().x);
-        let widest = PAGES[..NAV].iter().chain([&PAGES[SETTINGS]]).map(|p| width(self.t(p.1), head_font(12.5))).fold(0.0, f32::max);
-        (12.0 + 44.0 + widest + 24.0).max(224.0)
-    }
-
-    pub(super) fn nav(&mut self, ui: &mut egui::Ui) {
+    /// Top header bar: compact brand mark + `CLANCY N.`, Search (Ctrl+K), Changed (N), Playtime,
+    /// Version / Update status button, and compact Language picker.
+    pub(super) fn header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        self.refresh_changed(ctx);
         let rect = ui.max_rect();
-        // The mark and the name, and under them the version with where it is made, then the author (their
-        // page on X): each line centred over the search and the pages.
-        const MARK: egui::Vec2 = vec2(28.0, 34.0);
-        const MARK_GAP: f32 = 12.0;
-        let axis = rect.center().x.round() + 1.0;
-        let size = |ui: &egui::Ui, text: &str, font: FontId| ui.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font, c::TEXT).size());
-        let name_w = size(ui, "CLANCY N.", cond(21.0)).x;
-        let mark = Rect::from_min_size(pos2((axis - (MARK.x + MARK_GAP + name_w) / 2.0).round(), rect.top() + 26.0), MARK);
-        super::brand::paint_mark(ui.painter(), mark);
-        paint_text(ui, pos2(mark.right() + MARK_GAP, mark.center().y), Align2::LEFT_CENTER, "CLANCY N.", cond(21.0), c::TEXT);
-        // Portuguese to its own, English to everyone else.
-        let tiny = FontId::new(pt(8.0), small().family);
-        let made = if self.lang == Lang::Pt { "Feito no Brasil" } else { "Made in Brazil" };
-        let made = paint_text(ui, pos2(axis, mark.bottom() + 8.0), Align2::CENTER_TOP, &format!("v{}  \u{b7}  {made}", self.root.version), tiny.clone(), c::SUB);
-        let [by, author, on] = ["by ", paths::AUTHOR, " on X"].map(|t| size(ui, t, tiny.clone()));
-        let left = (axis - (by.x + author.x + on.x) / 2.0).round();
-        paint_text(ui, pos2(left, made.bottom() + 2.0), Align2::LEFT_TOP, "by ", tiny.clone(), c::SUB);
-        let author = Rect::from_min_size(pos2(left + by.x, made.bottom() + 2.0), author);
-        let resp = ui.interact(author.expand(2.0), ui.scope_id().with("author"), Sense::click());
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, paths::AUTHOR));
-        paint_text(ui, author.min, Align2::LEFT_TOP, paths::AUTHOR, tiny.clone(), if resp.hovered() { c::TEXT } else { c::SUB });
-        if resp.hovered() {
-            ui.painter().hline(author.x_range(), author.bottom() - 1.0, Stroke::new(1.0, c::TEXT));
-        }
-        paint_text(ui, author.right_top(), Align2::LEFT_TOP, " on X", tiny, c::SUB);
-        if resp.has_focus() {
-            focus_ring(ui, author.expand(2.0), 4);
-        }
-        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(paths::AUTHOR_URL).clicked() {
-            paths::open(paths::AUTHOR_URL);
-        }
-        // The search, under the mark: a field's look, its word and its key (Ctrl+K opens the same box),
-        // and beside it the button of the options changed from their default.
-        let ctx = ui.ctx().clone();
-        self.refresh_changed(&ctx);
-        let line = Rect::from_min_size(pos2(rect.left() + 14.0, author.bottom() + 14.0), vec2(rect.width() - 26.0, 36.0));
-        let search = Rect::from_min_max(line.min, pos2(line.right() - CHANGED_W - CHANGED_GAP, line.bottom()));
-        let changed = Rect::from_min_max(pos2(line.right() - CHANGED_W, line.top()), line.max);
-        let resp = ui.interact(search, ui.scope_id().with("search"), Sense::click()).on_hover_text(self.t("search_tip"));
-        let word = self.t("search_open");
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{word}, Ctrl+K")));
-        let lit = resp.hovered();
-        ui.painter().rect(search, CornerRadius::same(R_MD), if lit { c::FIELD_HOVER } else { c::FIELD }, Stroke::new(1.0, c::FIELD_LINE), StrokeKind::Inside);
-        if resp.has_focus() {
-            focus_ring(ui, search, R_MD);
-        }
-        paint_text(ui, pos2(search.left() + 22.0, search.center().y), Align2::CENTER_CENTER, "\u{E721}", icon(11.0), c::SUB);
-        let label = paint_text(ui, pos2(search.left() + 44.0, search.center().y), Align2::LEFT_CENTER, word, strong(), if lit { c::TEXT } else { c::NAV_TEXT });
-        let kw = ui.fonts_mut(|f| f.layout_no_wrap("Ctrl+K".to_owned(), small(), c::SUB).size().x) + 16.0;
-        let key = Rect::from_center_size(pos2(search.right() - 12.0 - kw / 2.0, search.center().y), vec2(kw, 22.0));
-        if key.left() > label.right() + SP_SM {
-            ui.painter().rect_stroke(key, CornerRadius::same(R_SM), Stroke::new(1.0, c::FIELD_LINE), StrokeKind::Inside);
-            paint_text(ui, key.center(), Align2::CENTER_CENTER, "Ctrl+K", small(), c::SUB);
-        }
-        if resp.clicked() {
-            self.open_search(&ctx);
-        }
-        // The options changed: a filter's glyph and how many, in the field's look; a click lists them.
-        let count = self.changed_count();
-        let name = fmt(self.t("chg_title"), &[&count.to_string()]);
-        let resp = ui.interact(changed, ui.scope_id().with("changed"), Sense::click()).on_hover_text(self.t("chg_tip"));
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
-        ui.painter().rect(changed, CornerRadius::same(R_MD), if resp.hovered() { c::FIELD_HOVER } else { c::FIELD }, Stroke::new(1.0, c::FIELD_LINE), StrokeKind::Inside);
-        if resp.has_focus() {
-            focus_ring(ui, changed, R_MD);
-        }
-        if count > 0 {
-            // The glyph and the count side by side, centred in the button. Past 99 only that is said
-            // (the button is narrow); the button's name has the number.
-            let shown = if count > 99 { "99+".to_owned() } else { count.to_string() };
-            let (glyph, gap) = (11.0, 4.0);
-            let number = ui.fonts_mut(|f| f.layout_no_wrap(shown.clone(), small(), c::TEXT).size().x);
-            let left = changed.center().x - (glyph + gap + number) / 2.0;
-            paint_text(ui, pos2(left + glyph / 2.0, changed.center().y), Align2::CENTER_CENTER, "\u{E71C}", icon(11.0), c::TEXT);
-            paint_text(ui, pos2(left + glyph + gap, changed.center().y), Align2::LEFT_CENTER, &shown, small(), c::TEXT);
+        ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, c::CARD_LINE));
+        ui.horizontal_centered(|ui| {
+            ui.add_space(14.0);
+            let (mark_r, _) = ui.allocate_exact_size(vec2(16.0, 20.0), Sense::hover());
+            super::brand::paint_mark(ui.painter(), mark_r);
+            ui.add_space(4.0);
+            ui.label(RichText::new("CLANCY N.").font(cond(12.5)).color(c::TEXT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(12.0);
+                // Compact language dropdown.
+                let mut lang_value = self.lang.code().to_owned();
+                let langs: Vec<String> = Lang::ALL.iter().map(|l| l.code().to_owned()).collect();
+                let names: Vec<String> = Lang::ALL.iter().map(|l| l.name().to_owned()).collect();
+                let prev = lang_value.clone();
+                egui::ComboBox::from_id_salt("hdr_lang")
+                    .selected_text(self.lang.name())
+                    .width(96.0)
+                    .show_ui(ui, |ui| {
+                        for (val, label) in langs.iter().zip(names.iter()) {
+                            ui.selectable_value(&mut lang_value, val.clone(), label);
+                        }
+                    });
+                if lang_value != prev {
+                    self.s.set("ui_language", lang_value.as_str());
+                    self.lang = App::lang_of(&lang_value);
+                    if matches!(self.lang, Lang::ZhCn | Lang::ZhTw) {
+                        fonts(ctx, true);
+                    }
+                    self.lang_arg = None;
+                }
+                ui.add_space(6.0);
+                // Version / Update button.
+                let has_new = self.check.release().is_some();
+                let ver_text = match self.check.release() {
+                    Some(r) => format!("\u{25CF} v{} \u{2192} v{}", self.root.version, r.version_text()),
+                    None => format!("v{} \u{b7} {}", self.root.version, self.t("b_check")),
+                };
+                let ver_btn = ui.add(
+                    egui::Button::new(RichText::new(ver_text).font(small()).color(if has_new { c::ACCENT_TEXT } else { c::NAV_TEXT }))
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(R_SM)),
+                );
+                if ver_btn.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    if has_new {
+                        self.page = SETTINGS;
+                    } else if self.task.is_none() && !matches!(self.check, Check::Dev | Check::Checking { .. }) {
+                        self.start_check(true);
+                        self.page = SETTINGS;
+                    }
+                }
+                ui.add_space(4.0);
+                // Live Playtime button -> opens session history modal.
+                let pt = self.playtime.snapshot(std::time::Instant::now());
+                let pt_short = crate::playtime::format_total(pt.total_secs);
+                let pt_btn = ui.add(
+                    egui::Button::new(RichText::new(pt_short).font(small()).color(if pt.session_secs.is_some() { c::GOOD } else { c::NAV_TEXT }))
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(R_SM)),
+                );
+                if pt_btn.on_hover_text(self.t("playtime_tip")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    self.show_playtime_history = true;
+                }
+                ui.add_space(4.0);
+                // Changed (N) button.
+                let count = self.changed_count();
+                let chg_label = fmt(self.t("chg_title"), &[&count.to_string()]);
+                let chg_btn = ui.add(
+                    egui::Button::new(RichText::new(chg_label).font(small()).color(if count > 0 { c::TEXT } else { c::NAV_TEXT }))
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(R_SM)),
+                );
+                if chg_btn.on_hover_text(self.t("chg_tip")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    self.open_changed_panel(ctx);
+                }
+                ui.add_space(4.0);
+                // Search (Ctrl+K) button.
+                let search_label = format!("{} (Ctrl+K)", self.t("search_open"));
+                let search_btn = ui.add(
+                    egui::Button::new(RichText::new(search_label).font(small()).color(c::NAV_TEXT))
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(R_SM)),
+                );
+                if search_btn.on_hover_text(self.t("search_tip")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    self.open_search(ctx);
+                }
+            });
+        });
+    }
+
+    /// Slim progress strip shown directly above the bottom navigation bar while a task or shader
+    /// preparation is running.
+    pub(super) fn progress_strip(&mut self, ui: &mut egui::Ui) {
+        let rect = ui.max_rect();
+        ui.painter().hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, c::CARD_LINE));
+        let mut skip = false;
+        let left = rect.left() + 18.0;
+        let mut bar_frac = None;
+        let text = if let Some(task) = &self.task {
+            let words = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
+            bar_frac = progress_fraction(&words);
+            format!("\u{2026} {words}")
+        } else if let Some(p) = &self.preparing {
+            let (words, done) = self.prepare_words(p);
+            bar_frac = done;
+            format!("\u{2026} {words}")
         } else {
-            paint_text(ui, changed.center(), Align2::CENTER_CENTER, "\u{E71C}", icon(11.0), c::SUB);
-        }
-        if resp.clicked() {
-            self.open_changed_panel(&ctx);
-        }
-        let top = search.bottom() + 16.0;
-        // At the bottom, the whole width: Discord, and above it the way to support Clancy (its page
-        // has PIX and Ko-fi); side by side where the window is too short for both; the top supporters
-        // over them where there is room.
-        const BUTTON_H: f32 = 40.0;
-        const ROW_GAP: f32 = 4.0;
-        // Between the pages and Settings: a hairline with room around it.
-        const SEP: f32 = 13.0;
-        let inner = |y: f32, h: f32| Rect::from_min_size(pos2(rect.left() + 14.0, y), vec2(rect.width() - 26.0, h));
-        let last = inner(rect.bottom() - 18.0 - BUTTON_H, BUTTON_H);
-        let rows_for = |bottom: f32| ((bottom - 12.0 - top - SEP) / (NAV + 1) as f32 - ROW_GAP).floor();
-        let stacked = rows_for(last.top() - 8.0 - BUTTON_H) >= 32.0;
-        let (support, discord) = if stacked {
-            (last.translate(vec2(0.0, -(BUTTON_H + 8.0))), last)
-        } else {
-            let half = ((last.width() - 6.0) / 2.0).floor();
-            (Rect::from_min_size(last.min, vec2(half, BUTTON_H)), Rect::from_min_max(pos2(last.right() - half, last.top()), last.max))
+            String::new()
         };
-        // Above them the top supporters (the first three, still, and a way to all of them), where the
-        // rows fit over them at their lowest.
-        let shown = self.donors.0.len().min(3);
-        const ROW_H: f32 = 24.0;
-        let podium = Rect::from_min_max(pos2(support.left(), support.top() - 12.0 - 30.0 - ROW_H * shown as f32), pos2(last.right(), support.top() - 12.0));
-        let podium_fits = shown > 0 && rows_for(podium.top()) >= 32.0;
-        // The pages' rows, then Settings: lower in a short window, so that every one fits over the rest.
-        let row = rows_for(if podium_fits { podium.top() } else { support.top() }).clamp(32.0, 42.0);
-        for n in 0..=NAV {
-            let page = if n < NAV { n } else { SETTINGS };
-            let y = top + (row + ROW_GAP) * n as f32 + if n == NAV { SEP } else { 0.0 };
-            if n == NAV {
-                ui.painter().hline(rect.left() + 26.0..=rect.right() - 24.0, (y - SEP / 2.0 - ROW_GAP / 2.0).round() + 0.5, Stroke::new(1.0, c::LINE));
+        ui.horizontal_centered(|ui| {
+            ui.add_space(left - rect.left());
+            ui.label(RichText::new(text).font(small()).color(c::TEXT));
+            if let Some(p) = &self.preparing {
+                let stop_none = p.stop.is_none();
+                let tip = self.t(if p.native { "eng_skip_tip" } else { "prep_skip_tip" });
+                let label = self.t("b_skip");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(16.0);
+                    ui.add_enabled_ui(stop_none, |ui| {
+                        skip = button(ui, label, false, 0.0, 24.0).on_hover_text(tip).clicked();
+                    });
+                });
             }
-            self.nav_row(ui, page, inner(y, row));
+        });
+        if let Some(frac) = bar_frac {
+            let bar = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 3.0), pos2(rect.left() + rect.width() * frac.clamp(0.0, 1.0), rect.bottom()));
+            ui.painter().rect_filled(bar, CornerRadius::ZERO, c::ACCENT);
         }
-        let below = top + (row + ROW_GAP) * (NAV + 1) as f32 + SEP + 8.0;
-        if support.top() >= below {
-            let words = self.t("b_support_us");
-            if outlined(ui, support, "support", '\u{EB51}', c::ACCENT, words, None, c::ACCENT).on_hover_text(self.t("support_us_tip")).clicked() {
-                self.page = SUPPORTERS;
-            }
-            if outlined(ui, discord, "discord", '\u{E8F2}', c::DISCORD, "Discord", Some('\u{E8A7}'), c::DISCORD).on_hover_text(self.t("discord_tip")).clicked() {
-                paths::open(paths::DISCORD_URL);
-            }
-        }
-        if podium_fits && podium.top() >= below {
-            let resp = ui.interact(podium, ui.scope_id().with("donors"), Sense::click());
-            let p = ui.painter();
-            p.rect(podium, CornerRadius::same(R_MD), if resp.hovered() { c::NAV_HOVER } else { c::NAV_SEL }, Stroke::new(1.0, c::CARD_LINE), StrokeKind::Inside);
-            let head = FontId::new(pt(8.5), eframe::egui::FontFamily::Name("cond".into()));
-            paint_text(ui, pos2(podium.left() + 12.0, podium.top() + 16.0), Align2::LEFT_CENTER, &self.t("donors_top").to_uppercase(), head, c::SUB);
-            paint_text(ui, pos2(podium.right() - 12.0, podium.top() + 16.0), Align2::RIGHT_CENTER, &format!("{} \u{203A}", self.t("donors_all")), small(), if resp.hovered() { c::TEXT } else { c::SUB });
-            let rows = Rect::from_min_max(pos2(podium.left(), podium.top() + 30.0), pos2(podium.right() - 12.0, podium.bottom() - 2.0));
-            let clip = ui.painter().with_clip_rect(rows);
-            for (n, d) in self.donors.0.iter().take(shown).enumerate() {
-                let y = rows.top() + ROW_H * n as f32 + ROW_H / 2.0;
-                let medal = pos2(podium.left() + 21.0, y);
-                clip.circle_filled(medal, 8.0, medal_colour(n));
-                let number = FontId::new(pt(7.5), eframe::egui::FontFamily::Name("cond".into()));
-                clip.text(medal, Align2::CENTER_CENTER, (n + 1).to_string(), number, c::MEDAL_INK);
-                let name = ui.fonts_mut(|f| f.layout(d.name.clone(), strong(), c::TEXT, f32::INFINITY));
-                clip.galley(pos2(medal.x + 14.0, y - name.size().y / 2.0), name, c::TEXT);
-            }
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, self.t("donors_top")));
-            if resp.has_focus() {
-                focus_ring(ui, podium, R_MD);
-            }
-            if resp.on_hover_text(self.t("donors_tip")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                self.page = SUPPORTERS;
-            }
+        if skip {
+            self.skip_prepare();
         }
     }
 
-    /// A row of the side bar in `r`: `page`'s glyph and name, lit while it is open. Settings' row says
-    /// a new version (a red dot; its updates are on that page).
-    fn nav_row(&mut self, ui: &mut egui::Ui, page: usize, r: Rect) {
-        let (_, key, glyph) = PAGES[page];
-        let sel = self.page == page;
-        let new = (page == SETTINGS).then(|| self.check.release().map(|r| fmt(self.t("home_upd"), &[&r.version_text()]))).flatten();
-        let name = match &new {
-            Some(new) => format!("{}. {new}", self.t(key)),
-            None => self.t(key).to_owned(),
-        };
-        let tip = if page < NAV { fmt(self.t("nav_tip"), &[&format!("Ctrl+{}", page + 1)]) } else { self.t("sub_settings").to_owned() };
-        let resp = ui.interact(r, ui.scope_id().with(("nav", page)), Sense::click()).on_hover_text(tip);
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, sel, &name));
-        if resp.clicked() {
-            if page == MODS && self.page != MODS {
-                self.first_mods_tab();
-            }
-            self.page = page;
-        }
-        let p = ui.painter();
-        if sel {
-            p.rect_filled(r, CornerRadius::same(R_MD), c::NAV_SEL);
-            p.rect_filled(Rect::from_min_size(pos2(r.left(), r.top() + 11.0), vec2(3.0, r.height() - 22.0)), CornerRadius::same(1), c::ACCENT);
-        } else if resp.hovered() {
-            p.rect_filled(r, CornerRadius::same(R_MD), c::NAV_HOVER);
-        }
-        if resp.has_focus() {
-            focus_ring(ui, r, R_MD);
-        }
-        if new.is_some() {
-            ui.painter().circle_filled(pos2(r.right() - 16.0, r.center().y), 4.0, c::ACCENT);
-        }
-        paint_text(ui, pos2(r.left() + 22.0, r.center().y), Align2::CENTER_CENTER, &glyph.to_string(), icon(12.0), if sel { c::ACCENT } else { c::SUB });
-        let font = FontId::new(pt(11.0), eframe::egui::FontFamily::Name(if sel { "semibold" } else { "medium" }.into()));
-        paint_text(ui, pos2(r.left() + 44.0, r.center().y), Align2::LEFT_CENTER, self.t(key), font, if sel || resp.hovered() { c::TEXT } else { c::NAV_TEXT });
-    }
-
+    /// Bottom navigation bar: 8 horizontal icon-above-label tabs on the left, full-height crimson
+    /// PLAY button on the right with subtitle and white bottom progress bar.
     pub(super) fn footer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let rect = ui.max_rect();
-        ui.painter().hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, c::LINE));
-        // While this folder's game runs, PLAY ends it instead (after a question); while a
-        // download or an install works, it waits (its progress at the left).
-        // The shaders being prepared run the game's process: PLAY waits, it is no End game.
+        ui.painter().hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, c::CARD_LINE));
+        let play_w = (rect.width() * 0.22).clamp(190.0, 260.0);
+        let play_rect = Rect::from_min_max(pos2(rect.right() - play_w, rect.top() + 1.0), rect.max);
+        let nav_rect = Rect::from_min_max(rect.min, pos2(play_rect.left(), rect.bottom()));
+
+        // 8 horizontal tabs evenly dividing `nav_rect`.
+        let tab_w = nav_rect.width() / NAV_ORDER.len() as f32;
+        for (i, &page) in NAV_ORDER.iter().enumerate() {
+            let r = Rect::from_min_size(pos2(nav_rect.left() + tab_w * i as f32, nav_rect.top() + 1.0), vec2(tab_w, nav_rect.height() - 1.0));
+            self.nav_tab(ui, page, i, r);
+        }
+
+        // Full-height crimson PLAY button.
         let preparing = self.preparing.as_ref().is_some_and(|p| !p.behind);
         let ending = !self.running.1.is_empty() && self.preparing.is_none();
         let play_label = if ending {
@@ -347,206 +291,106 @@ impl App {
         } else {
             self.t("play")
         };
-        let play_font = cond(17.0);
-        let tw = ui.fonts_mut(|f| f.layout_no_wrap(play_label.to_owned(), play_font.clone(), c::TEXT).size().x);
-        let play_w = (tw + 90.0).max(180.0);
-        // Its right edge where the pages' content ends, the status's words where it starts.
-        let play_rect = Rect::from_min_size(pos2(rect.right() - 48.0 - play_w, rect.center().y - 23.0), vec2(play_w, 46.0));
         let enabled = self.root.layer.is_some() && self.task.is_none() && !preparing && !self.prep.asking();
-        let mut clicked = false;
-        ui.scope_builder(egui::UiBuilder::new().max_rect(play_rect), |ui| {
-            ui.add_enabled_ui(enabled, |ui| {
-                let (r, resp) = ui.allocate_exact_size(vec2(play_w, 46.0), Sense::click());
-                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, play_label));
-                let on = ui.is_enabled();
-                let fill = if !on {
-                    c::OFF
-                } else if ending {
-                    if resp.is_pointer_button_down_on() {
-                        c::FIELD_DOWN
-                    } else if resp.hovered() {
-                        c::FIELD_HOVER
-                    } else {
-                        c::FIELD
-                    }
-                } else if resp.is_pointer_button_down_on() {
-                    c::ACCENT_DOWN
-                } else if resp.hovered() {
-                    c::ACCENT_HOVER
-                } else {
-                    c::ACCENT
-                };
-                // The brand's cut (D2): the top left and bottom right corners slanted as the
-                // mark's C arms, PLAY's alone in the window.
-                let edge = if ending { Stroke::new(1.0, c::BAD) } else { Stroke::NONE };
-                ui.painter().add(egui::Shape::convex_polygon(play_shape(r, PLAY_CUT), fill, edge));
-                if resp.has_focus() {
-                    // The keyboard's focus 3 points outside, its cuts parallel to the button's.
-                    const GAP: f32 = 3.0;
-                    let cut = PLAY_CUT + GAP * (1.0 + BRAND_SLOPE - (1.0 + BRAND_SLOPE * BRAND_SLOPE).sqrt()) / BRAND_SLOPE;
-                    ui.painter().add(egui::Shape::closed_line(play_shape(r.expand(GAP), cut), Stroke::new(2.0, c::FOCUS)));
-                }
-                let left = r.center().x - (13.0 + 12.0 + tw) / 2.0;
-                let cy = r.center().y;
-                let h = 13.0 * 0.58;
-                let color = if on { c::WHITE } else { c::DIM };
-                if ending {
-                    // A stop square in place of the play triangle.
-                    ui.painter().rect_filled(Rect::from_center_size(pos2(left + 6.5, cy), vec2(12.0, 12.0)), CornerRadius::same(1), c::BAD);
-                } else {
-                    ui.painter().add(egui::Shape::convex_polygon(vec![pos2(left, cy - h), pos2(left + 13.0, cy), pos2(left, cy + h)], color, Stroke::NONE));
-                }
-                paint_text(ui, pos2(left + 25.0, cy), Align2::LEFT_CENTER, play_label, play_font.clone(), color);
-                clicked = resp.on_hover_text(self.t(if ending { "end_game_tip" } else { "play_tip" })).clicked();
-            });
-        });
-        // What stands left of PLAY (Skip while the shaders are prepared) ends here; Enter is in PLAY's tip.
-        let key = Rect::from_min_size(pos2(play_rect.left() - 8.0, rect.center().y - 11.0), vec2(0.0, 22.0));
-        let left = rect.left() + 36.0;
-        let mut skip = false;
-        if let Some(task) = &self.task {
-            // A download or an install: its words and a thin bar under them, whatever the page.
-            let words = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
-            let room = (key.left() - 24.0 - left).max(120.0);
-            let mut job = egui::text::LayoutJob::simple_singleline(format!("\u{2026} {words}"), strong(), c::TEXT);
-            job.wrap = egui::text::TextWrapping::truncate_at_width(room);
-            let galley = ui.painter().layout_job(job);
-            let at = pos2(left, rect.center().y - 4.0 - galley.size().y / 2.0);
-            let sr = Rect::from_min_size(at, galley.size());
-            ui.painter().galley(at, galley, c::TEXT);
-            let bar = Rect::from_min_size(pos2(left, sr.bottom() + 6.0), vec2(room.min(320.0), 4.0));
-            ui.painter().rect_filled(bar, CornerRadius::same(2), c::FIELD);
-            if let Some(done) = progress_fraction(&words) {
-                ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * done, bar.height())), CornerRadius::same(2), c::ACCENT);
-            }
-        } else if let Some(p) = &self.preparing {
-            // The shaders being prepared: their count and the time left (or the time taken), the thin
-            // bar where counted, and Skip where the Enter keycap stands (PLAY waits meanwhile).
-            let (words, done) = self.prepare_words(p);
-            let label = self.t("b_skip");
-            let skip_w = (text_width(ui, label, strong()) + 2.0 * ui.spacing().button_padding.x).max(72.0).ceil();
-            let skip_rect = Rect::from_min_size(pos2(key.right() - skip_w, rect.center().y - CTL_H_SM / 2.0), vec2(skip_w, CTL_H_SM));
-            let room = (skip_rect.left() - 16.0 - left).max(1.0);
-            let mut job = egui::text::LayoutJob::simple_singleline(format!("\u{2026} {words}"), strong(), c::TEXT);
-            job.wrap = egui::text::TextWrapping::truncate_at_width(room);
-            let galley = ui.painter().layout_job(job);
-            let at = pos2(left, rect.center().y - if done.is_some() { 4.0 } else { 0.0 } - galley.size().y / 2.0);
-            let sr = Rect::from_min_size(at, galley.size());
-            ui.painter().galley(at, galley, c::TEXT);
-            if let Some(done) = done {
-                let bar = Rect::from_min_size(pos2(left, sr.bottom() + 6.0), vec2(room.min(320.0), 4.0));
-                ui.painter().rect_filled(bar, CornerRadius::same(2), c::FIELD);
-                ui.painter().rect_filled(Rect::from_min_size(bar.min, vec2(bar.width() * done, bar.height())), CornerRadius::same(2), c::ACCENT);
-            }
-            ui.scope_builder(egui::UiBuilder::new().max_rect(skip_rect), |ui| {
-                // Pressed once: it waits for the game to leave, off meanwhile.
-                ui.add_enabled_ui(p.stop.is_none(), |ui| {
-                    skip = button(ui, label, false, skip_w, CTL_H_SM).on_hover_text(self.t(if p.native { "eng_skip_tip" } else { "prep_skip_tip" })).clicked();
-                });
-            });
+        let resp = ui.interact(play_rect, ui.scope_id().with("play_big"), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, play_label));
+        let fill = if !enabled {
+            c::OFF
+        } else if ending {
+            if resp.hovered() { Color32::from_rgb(0x8E, 0x24, 0x2B) } else { Color32::from_rgb(0x70, 0x1D, 0x22) }
+        } else if resp.is_pointer_button_down_on() {
+            c::ACCENT_DOWN
+        } else if resp.hovered() {
+            c::ACCENT_HOVER
         } else {
-            // Ready, or the first thing PLAY lacks, named (a click opens Home's status at it).
-            let l = self.root.layer.as_ref();
-            let missing = first_missing(l.is_some(), self.game_state() == GameExe::Ok, !self.memory_blocks(), play::has_agility(l));
-            let status = match missing {
-                // PLAY waiting for DLSS INT8's files to be checked.
-                None if self.int8_wait => self.t("int8_play_wait").to_owned(),
-                // The first PLAY held for the PC to be read (its suggestion).
-                None if self.reco_wait.is_some() => self.t("reco_wait").to_owned(),
-                // PLAY asking what the shader cache lacks.
-                None if self.prep.asking() => self.t("prep_checking").to_owned(),
-                None => self.t("ready").to_owned(),
-                Some(k) => fmt(self.t("missing_item"), &[self.t(k)]),
-            };
-            let ok = missing.is_none();
-            // The words in the text's colour (PLAY is the one red here); the dot says how it stands:
-            // ready, what PLAY fetches by itself (the Agility SDK), or what stops it.
-            let dot = match missing {
-                None => c::GOOD,
-                Some("st_agility") => c::WARN,
-                Some(_) => c::BAD,
-            };
-            ui.painter().circle_filled(pos2(left - 12.0, rect.center().y), 4.5, dot);
-            if ok {
-                paint_text(ui, pos2(left, rect.center().y), Align2::LEFT_CENTER, &status, strong(), c::TEXT);
-            } else {
-                // A link to Home's status: an arrow after its words, underlined under the pointer.
-                let shown = format!("{status}  \u{203A}");
-                let size = ui.fonts_mut(|f| f.layout_no_wrap(shown.clone(), strong(), c::TEXT).size());
-                let sr = Rect::from_min_size(pos2(left, rect.center().y - size.y / 2.0), size);
-                let sresp = ui.interact(sr.expand2(vec2(6.0, 10.0)), ui.scope_id().with("status"), Sense::click());
-                sresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, &status));
-                paint_text(ui, sr.left_center(), Align2::LEFT_CENTER, &shown, strong(), c::TEXT);
-                if sresp.hovered() {
-                    ui.painter().hline(sr.x_range(), sr.bottom(), Stroke::new(1.0, c::TEXT));
-                }
-                if sresp.has_focus() {
-                    focus_ring(ui, sr.expand(6.0), R_SM);
-                }
-                if sresp.on_hover_text(self.t("missing_tip")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    self.apply_fix(Fix::Home);
-                }
-            }
+            c::ACCENT
+        };
+        ui.painter().rect_filled(play_rect, CornerRadius::ZERO, fill);
+        if resp.has_focus() {
+            ui.painter().rect_stroke(play_rect.shrink(2.0), CornerRadius::ZERO, Stroke::new(2.0, c::WHITE), StrokeKind::Inside);
         }
-        if skip {
-            self.skip_prepare();
+        let sub = if ending {
+            self.t("playtime_active").to_owned()
+        } else if let Some(task) = &self.task {
+            task.progress.lock().map(|p| p.clone()).unwrap_or_default()
+        } else if let Some(p) = &self.preparing {
+            self.prepare_words(p).0
+        } else {
+            format!("Enter \u{b7} {}", self.s.get("console"))
+        };
+        let color = if enabled { c::WHITE } else { c::SUB };
+        paint_text(ui, pos2(play_rect.center().x, play_rect.center().y - 9.0), Align2::CENTER_CENTER, play_label, cond(22.0), color);
+        paint_text(ui, pos2(play_rect.center().x, play_rect.center().y + 18.0), Align2::CENTER_CENTER, &sub, small(), Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 0xCC));
+        // Thin white progress bar at the bottom of PLAY when busy.
+        let frac = if let Some(task) = &self.task {
+            task.progress.lock().ok().and_then(|p| progress_fraction(&p))
+        } else if let Some(p) = &self.preparing {
+            self.prepare_words(p).1
+        } else {
+            None
+        };
+        if let Some(f) = frac {
+            let bar = Rect::from_min_max(pos2(play_rect.left(), play_rect.bottom() - 6.0), pos2(play_rect.left() + play_rect.width() * f.clamp(0.0, 1.0), play_rect.bottom()));
+            ui.painter().rect_filled(bar, CornerRadius::ZERO, c::WHITE);
         }
+        let clicked = enabled && resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(self.t(if ending { "end_game_tip" } else { "play_tip" })).clicked();
         if clicked && ending {
             self.ask_verb(self.t("m_end_game"), "b_end_now", Then::EndOnly(self.running.1.clone()));
         } else if clicked {
             self.play(ctx, 0);
         }
     }
-}
 
-/// How far PLAY's corners are cut (across; up by [`BRAND_SLOPE`] of it).
-const PLAY_CUT: f32 = 16.0;
-
-/// An outlined button of the side bar in `rect`: a glyph (`ink`) and its words, centred, and a
-/// trailing glyph (a link's arrow) at its right; its edge goes `lit` under the pointer. Where the
-/// words do not fit, the glyph alone (the words still its name and in its tip).
-#[allow(clippy::too_many_arguments)]
-fn outlined(ui: &mut egui::Ui, rect: Rect, id: &str, glyph: char, ink: Color32, words: &str, trailing: Option<char>, lit: Color32) -> egui::Response {
-    let resp = ui.interact(rect, ui.scope_id().with(id), Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::labeled(if trailing.is_some() { egui::Role::Link } else { egui::Role::Button }, true, words));
-    let p = ui.painter();
-    if resp.hovered() {
-        p.rect_filled(rect, CornerRadius::same(R_MD), c::NAV_HOVER);
-    }
-    p.rect_stroke(rect, CornerRadius::same(R_MD), Stroke::new(1.0, if resp.hovered() { lit } else { c::FIELD_LINE }), StrokeKind::Inside);
-    if resp.has_focus() {
-        focus_ring(ui, rect, R_MD);
-    }
-    let tail = if trailing.is_some() && rect.width() > 150.0 { 24.0 } else { 0.0 };
-    let lw = ui.fonts_mut(|f| f.layout_no_wrap(words.to_owned(), strong(), c::TEXT).size().x);
-    let fits = 20.0 + lw + 2.0 * tail + 16.0 <= rect.width();
-    let x = rect.center().x - if fits { (20.0 + lw) / 2.0 } else { 7.0 };
-    paint_text(ui, pos2(x + 7.0, rect.center().y), Align2::CENTER_CENTER, &glyph.to_string(), icon(12.0), ink);
-    if fits {
-        paint_text(ui, pos2(x + 20.0, rect.center().y), Align2::LEFT_CENTER, words, strong(), c::TEXT);
-        if let Some(t) = trailing.filter(|_| tail > 0.0) {
-            paint_text(ui, pos2(rect.right() - 16.0, rect.center().y), Align2::CENTER_CENTER, &t.to_string(), icon(9.0), c::SUB);
+    fn nav_tab(&mut self, ui: &mut egui::Ui, page: usize, slot: usize, r: Rect) {
+        let (_, key, glyph) = PAGES[page];
+        let sel = self.page == page;
+        let has_new = page == SETTINGS && self.check.release().is_some();
+        let name = if has_new {
+            format!("{}. {}", self.t(key), fmt(self.t("home_upd"), &[&self.check.release().unwrap().version_text()]))
+        } else {
+            self.t(key).to_owned()
+        };
+        let tip = fmt(self.t("nav_tip"), &[&format!("Ctrl+{}", slot + 1)]);
+        let resp = ui.interact(r, ui.scope_id().with(("nav", page)), Sense::click()).on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand);
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, sel, &name));
+        if resp.clicked() {
+            if page == MODS && self.page != MODS {
+                self.first_mods_tab();
+            }
+            self.page = page;
         }
+        let p = ui.painter();
+        if sel {
+            p.rect_filled(r, CornerRadius::ZERO, c::NAV_SEL);
+            p.rect_filled(Rect::from_min_size(r.left_top(), vec2(r.width(), 3.0)), CornerRadius::ZERO, c::ACCENT);
+        } else if resp.hovered() {
+            p.rect_filled(r, CornerRadius::ZERO, c::NAV_HOVER);
+        }
+        if resp.has_focus() {
+            p.rect_stroke(r.shrink(2.0), CornerRadius::same(R_SM), Stroke::new(1.5, c::FOCUS), StrokeKind::Inside);
+        }
+        if has_new {
+            p.circle_filled(pos2(r.right() - 12.0, r.top() + 12.0), 4.0, c::ACCENT_BAR);
+        }
+        let ink = if sel || resp.hovered() { c::TEXT } else { c::SUB };
+        paint_text(ui, pos2(r.center().x, r.center().y - 11.0), Align2::CENTER_CENTER, &glyph.to_string(), icon(14.5), ink);
+        paint_text(ui, pos2(r.center().x, r.center().y + 15.0), Align2::CENTER_CENTER, self.t(key), small(), ink);
     }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
-
 
 #[cfg(test)]
 mod tests {
     use super::super::tests::folder;
     use super::*;
 
-    /// A frame of the side bar in a window `height` tall, with `events`: what a screen reader finds
-    /// on it (the kind, the name and the place of each).
-    fn bar(app: &mut App, ctx: &egui::Context, height: f32, events: Vec<egui::Event>) -> Vec<(egui::Role, String, Rect)> {
-        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(940.0, height))), events, ..Default::default() };
+    fn shell(app: &mut App, ctx: &egui::Context, width: f32, height: f32) -> Vec<(egui::Role, String, Rect)> {
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height))), ..Default::default() };
         let mut out = ctx.run_ui(input, |ui| {
-            let width = app.nav_width(ui.ctx());
-            ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height))), |ui| app.nav(ui));
+            egui::Panel::top("header").exact_size(40.0).frame(egui::Frame::new().fill(c::HEADER)).show(ui, |ui| app.header(ui, ctx));
+            egui::Panel::bottom("footer").exact_size(84.0).frame(egui::Frame::new().fill(c::BASE)).show(ui, |ui| app.footer(ui, ctx));
         });
         out.textures_delta.clear();
-        let nodes = out.platform_output.accesskit_update.map(|update| update.nodes).unwrap_or_default();
+        let nodes = out.platform_output.accesskit_update.map(|u| u.nodes).unwrap_or_default();
         nodes
             .iter()
             .filter_map(|(_, n)| {
@@ -556,47 +400,36 @@ mod tests {
             .collect()
     }
 
-    /// `folder` with five supporters and F10's catalogue said to be missing (no clancy.exe asked).
-    fn with_supporters(name: &str) -> (PathBuf, App, egui::Context) {
-        let (dir, mut app) = folder(name);
+    #[test]
+    fn the_bottom_nav_and_play_button_hold_all_eight_pages_without_overlap() {
+        let (dir, mut app) = folder("new-shell-nav");
         app.opts.cat = Some((app.lang, None));
-        app.donors.0 = (1..=5).map(|n| donors::Donor { name: format!("Supporter {n}"), message: String::new() }).collect();
         let ctx = egui::Context::default();
         fonts(&ctx, true);
         style(&ctx);
         ctx.enable_accesskit();
-        (dir, app, ctx)
-    }
-
-    fn place(nodes: &[(egui::Role, String, Rect)], role: egui::Role, name: &str) -> Option<Rect> {
-        nodes.iter().find(|(r, n, _)| *r == role && n == name).map(|(_, _, rect)| *rect)
-    }
-
-    /// Every page's row, Settings', Discord and the way to support Clancy are on the side bar at any
-    /// height the window has, the supporters too from 720 points up (its height at first), none over
-    /// another.
-    #[test]
-    fn the_side_bar_holds_every_page_and_settings_with_nothing_over_another() {
-        use egui::Role::{Button, Link, Tab};
-        let (dir, mut app, ctx) = with_supporters("nav-rows");
-        for lang in Lang::ALL {
+        for lang in [Lang::En, Lang::Pt] {
             app.lang = lang;
             app.opts.cat = Some((lang, None));
-            for height in [540.0, 720.0, 760.0, 1000.0] {
-                bar(&mut app, &ctx, height, Vec::new());
-                let nodes = bar(&mut app, &ctx, height, Vec::new());
-                let mut wanted: Vec<(egui::Role, &str)> = PAGES[..NAV].iter().map(|p| (Tab, app.t(p.1))).collect();
-                wanted.extend([(Tab, app.t("tab_settings")), (Link, "Discord"), (Button, app.t("b_support_us"))]);
-                if height >= 720.0 {
-                    wanted.push((Link, app.t("donors_top")));
-                }
-                let at = |(role, name): (egui::Role, &str)| place(&nodes, role, name).unwrap_or_else(|| panic!("{} at {height}: no {name}", lang.code()));
-                let places: Vec<Rect> = wanted.iter().map(|&w| at(w)).collect();
-                let bar_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(app.nav_width(&ctx), height));
-                for (i, a) in places.iter().enumerate() {
-                    assert!(bar_rect.contains_rect(*a), "{} at {height}: {} is at {a:?}", lang.code(), wanted[i].1);
-                    for (j, b) in places.iter().enumerate().skip(i + 1) {
-                        assert!(!a.shrink(0.5).intersects(b.shrink(0.5)), "{} at {height}: {} {a:?} over {} {b:?}", lang.code(), wanted[i].1, wanted[j].1);
+            for (w, h) in [(860.0, 560.0), (1140.0, 720.0), (1280.0, 760.0)] {
+                let _ = shell(&mut app, &ctx, w, h);
+                let nodes = shell(&mut app, &ctx, w, h);
+                let tabs: Vec<Rect> = NAV_ORDER
+                    .iter()
+                    .map(|&p| {
+                        let name = app.t(PAGES[p].1);
+                        nodes.iter().find(|(r, n, _)| *r == egui::Role::Tab && n == name).map(|(_, _, rect)| *rect).unwrap_or_else(|| panic!("{} {w}x{h}: missing tab {name}", lang.code()))
+                    })
+                    .collect();
+                let play = nodes
+                    .iter()
+                    .find(|(r, n, _)| *r == egui::Role::Button && n == app.t("play"))
+                    .map(|(_, _, rect)| *rect)
+                    .expect("PLAY button");
+                for (i, a) in tabs.iter().enumerate() {
+                    assert!(!a.shrink(0.5).intersects(play.shrink(0.5)), "{} {w}x{h}: tab {i} overlaps PLAY", lang.code());
+                    for (j, b) in tabs.iter().enumerate().skip(i + 1) {
+                        assert!(!a.shrink(0.5).intersects(b.shrink(0.5)), "{} {w}x{h}: tab {i} overlaps tab {j}", lang.code());
                     }
                 }
             }
@@ -604,43 +437,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Settings' row opens it, and says a new version; the supporters' card and the support button open
-    /// their page; the pages' rows (Ctrl+1 to 7) are neither.
-    #[test]
-    fn settings_row_opens_settings_and_the_supporters_their_page() {
-        let (dir, mut app, ctx) = with_supporters("nav-gear");
-        let click = |app: &mut App, at: egui::Pos2| {
-            let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-            for events in [vec![egui::Event::PointerMoved(at)], vec![button(true)], vec![button(false)]] {
-                bar(app, &ctx, 760.0, events);
-            }
-        };
-        bar(&mut app, &ctx, 760.0, Vec::new());
-        let nodes = bar(&mut app, &ctx, 760.0, Vec::new());
-        let settings = place(&nodes, egui::Role::Tab, app.t("tab_settings")).expect("Settings' row");
-        let supporters = place(&nodes, egui::Role::Link, app.t("donors_top")).expect("the supporters");
-        let support = place(&nodes, egui::Role::Button, app.t("b_support_us")).expect("the support button");
-        click(&mut app, settings.center());
-        assert_eq!(app.page, SETTINGS);
-        click(&mut app, supporters.center());
-        assert_eq!(app.page, SUPPORTERS);
-        app.page = HOME;
-        click(&mut app, support.center());
-        assert_eq!(app.page, SUPPORTERS);
-        // Neither of them is a row of the side bar.
-        assert!(PAGES[..NAV].iter().all(|p| p.0 != "settings" && p.0 != "supporters"));
-        // A new version: Settings' row's name says it.
-        let new = update::release_of_tag("v9.9.9").expect("a release");
-        app.check = Check::New(new.clone());
-        let nodes = bar(&mut app, &ctx, 760.0, Vec::new());
-        let name = format!("{}. {}", app.t("tab_settings"), fmt(app.t("home_upd"), &[&new.version_text()]));
-        assert!(place(&nodes, egui::Role::Tab, &name).is_some(), "{nodes:?}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     #[test]
     fn the_status_names_the_first_thing_play_lacks() {
-        // PLAY's order: the layer, the game's folder, virtual memory, the files it fetches.
         assert_eq!(first_missing(false, false, false, false), Some("st_layer"));
         assert_eq!(first_missing(true, false, false, false), Some("st_game"));
         assert_eq!(first_missing(true, true, false, false), Some("st_memory"));

@@ -13,6 +13,7 @@
 
 pub mod blocks;
 pub mod config;
+pub mod controller;
 pub mod cpusets;
 pub mod drivershaders;
 pub mod exitcode;

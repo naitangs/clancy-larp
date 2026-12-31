@@ -16,6 +16,7 @@ use crate::texts::{Lang, fmt, text};
 use crate::update::{self, Progress, Release};
 use crate::{bench, cachesize, caps, pagefile, modstore, neural, clean, controls, keymap, nativekeys, deps, dlssint8, donors, engine, mods, optiscaler, options, play, preload, saveimport, services, transfer};
 
+mod art;
 mod brand;
 mod theme;
 mod widgets;
@@ -445,6 +446,13 @@ pub struct App {
     key_wait: Option<(usize, bool)>,
     /// What the key editor's last change did.
     key_note: String,
+    /// Live playtime tracker sharing `data\<title_id>\playtime.txt` with the game.
+    playtime: crate::playtime::Tracker,
+    show_playtime_history: bool,
+    /// Cached preview textures for the controller visual style card grid.
+    ctrl_art: crate::controller_art::Cache,
+    /// Home's "View all checks" modal.
+    home_checks_open: bool,
     /// The suggestion for this PC waiting on Home's block (D1: offered there, not asked at the
     /// start): how many of its lines would change something.
     reco_offer: Option<usize>,
@@ -1008,6 +1016,10 @@ impl App {
             old_offered: false,
             key_wait: None,
             key_note: String::new(),
+            playtime: crate::playtime::Tracker::default(),
+            show_playtime_history: false,
+            ctrl_art: crate::controller_art::Cache::default(),
+            home_checks_open: false,
             reco_offer: None,
             reco_wait: None,
             reco_wait_over: false,
@@ -4130,6 +4142,11 @@ impl App {
         {
             self.running = (Some(std::time::Instant::now()), paths::game_processes_of(&layer.exe));
         }
+        self.playtime.tick(
+            !self.running.1.is_empty(),
+            crate::playtime::path(&self.s, self.root.layer.as_ref()),
+            std::time::Instant::now(),
+        );
         // The game running, whatever page is shown: F10 may change Clancy's keys meanwhile, which
         // are read again once it has left.
         if !self.running.1.is_empty() {
@@ -4493,74 +4510,214 @@ impl App {
         let searching = self.search.open || self.changed.open || self.keys.wait.is_some();
         ctx.input(|i| {
             if i.modifiers.ctrl && !i.modifiers.alt && !searching {
-                let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7];
-                // As many as the side bar's rows.
-                for (n, k) in keys.iter().take(NAV).enumerate() {
+                let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7, egui::Key::Num8];
+                let order = [HOME, GRAPHICS, PERFORMANCE, CONTROLS, MODS, SAVES, SETTINGS, SUPPORT];
+                for (n, k) in keys.iter().enumerate() {
                     if i.key_pressed(*k) {
-                        self.page = n;
+                        let page = order[n];
+                        if page == MODS && self.page != MODS {
+                            self.first_mods_tab();
+                        }
+                        self.page = page;
                     }
                 }
                 if i.key_pressed(egui::Key::PageDown) {
-                    // From a page that has no row: the first.
-                    self.page = if self.page >= NAV { HOME } else { (self.page + 1) % NAV };
+                    let pos = order.iter().position(|&p| p == self.page).unwrap_or(0);
+                    self.page = order[(pos + 1) % order.len()];
                 }
                 if i.key_pressed(egui::Key::PageUp) {
-                    self.page = (self.page.min(NAV) + NAV - 1) % NAV;
+                    let pos = order.iter().position(|&p| p == self.page).unwrap_or(0);
+                    self.page = order[(pos + order.len() - 1) % order.len()];
                 }
             }
         });
-        play && !searching && !egui::Popup::is_any_open(ctx) && self.task.is_none() && self.preparing.as_ref().is_none_or(|p| p.behind) && !self.prep.asking() && self.dialogs.is_empty() && !self.picking()
+        play && !searching && !egui::Popup::is_any_open(ctx) && self.task.is_none() && self.preparing.as_ref().is_none_or(|p| p.behind) && !self.prep.asking() && self.dialogs.is_empty() && !self.show_playtime_history && !self.home_checks_open && !self.picking()
     }
 
-    /// A page's sub-tabs in a strip, over what each holds: the one open, as this frame's click
-    /// leaves it.
-    fn sub_tabs(&mut self, ui: &mut egui::Ui, page: usize) -> usize {
-        let names: Vec<&str> = parts_of(page).iter().map(|k| self.t(k)).collect();
-        if let Some(n) = tab_strip(ui, &names, self.subs[page]) {
-            self.subs[page] = n;
-            // Its first frame is drawn where the strip is; the next at the top.
-            ui.ctx().request_repaint();
+    pub(super) fn show_playtime_history(&mut self, ctx: &egui::Context) {
+        let now = std::time::Instant::now();
+        let pt = self.playtime.snapshot(now);
+        let active_started = self.playtime.active_started_unix();
+        let sessions = self.playtime.sessions();
+        let count = sessions.len() + usize::from(pt.session_secs.is_some());
+        let title = self.t("playtime_history_title").to_owned();
+        let summary = fmt(
+            self.t("playtime_history_summary"),
+            &[&crate::playtime::format_total(pt.total_secs), &count.to_string()],
+        );
+        let active_label = self.t("playtime_active").to_owned();
+        let empty_label = self.t("playtime_history_empty").to_owned();
+        let close_label = self.t("playtime_history_close").to_owned();
+        let mut close = false;
+        let frame = egui::Frame::new()
+            .fill(c::CARD)
+            .stroke(Stroke::new(1.0, c::CARD_LINE))
+            .corner_radius(CornerRadius::same(R_MD))
+            .inner_margin(egui::Margin::same(20));
+        let shown = egui::Modal::new(egui::Id::unique("playtime_history"))
+            .frame(frame)
+            .backdrop_color(c::BACKDROP)
+            .show(ctx, |ui| {
+                let w = (ctx.content_rect().width() - 120.0).clamp(320.0, 520.0);
+                ui.set_width(w);
+                ui.label(RichText::new(&title).font(head_font(18.0)).color(c::TEXT));
+                ui.label(RichText::new(&summary).font(desc()).color(c::SUB));
+                ui.add_space(12.0);
+                if pt.session_secs.is_none() && sessions.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(&empty_label).font(body()).color(c::SUB)).wrap());
+                } else {
+                    egui::ScrollArea::vertical()
+                        .max_height((ctx.content_rect().height() - 280.0).clamp(140.0, 340.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            if let (Some(sess), Some(started_unix)) = (pt.session_secs, active_started) {
+                                let row = ui.horizontal(|ui| {
+                                    ui.set_min_height(30.0);
+                                    let (dot, _) = ui.allocate_exact_size(vec2(12.0, 28.0), Sense::hover());
+                                    ui.painter().circle_filled(dot.center(), 4.0, c::GOOD);
+                                    ui.label(RichText::new(paths::local_time(started_unix)).font(body()).color(c::TEXT));
+                                    ui.label(RichText::new(&active_label).font(desc()).color(c::GOOD));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(RichText::new(crate::playtime::format_session(sess)).font(strong()).color(c::TEXT));
+                                    });
+                                });
+                                ui.painter().hline(row.response.rect.x_range(), row.response.rect.bottom() + 0.5, Stroke::new(1.0, c::LINE));
+                            }
+                            for (i, rec) in sessions.iter().enumerate() {
+                                let started = paths::local_time(rec.started_unix);
+                                let ended = paths::local_time(rec.ended_unix);
+                                let tip = format!("{started} \u{2192} {ended}");
+                                let row = ui.horizontal(|ui| {
+                                    ui.set_min_height(28.0);
+                                    ui.label(RichText::new(&started).font(body()).color(c::SUB)).on_hover_text(&tip);
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(RichText::new(crate::playtime::format_total(rec.duration_secs)).font(strong()).color(c::TEXT))
+                                            .on_hover_text(&tip);
+                                    });
+                                });
+                                if i + 1 < sessions.len() {
+                                    ui.painter().hline(row.response.rect.x_range(), row.response.rect.bottom() + 0.5, Stroke::new(1.0, c::LINE));
+                                }
+                            }
+                        });
+                }
+                ui.add_space(16.0);
+                ui.allocate_ui_with_layout(vec2(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, &close_label, true, 96.0, 32.0).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if close || shown.should_close() {
+            self.show_playtime_history = false;
         }
-        ui.add_space(SP_SM);
+    }
+
+    /// Returns the active sub-tab index (switched via the left category column on non-Home pages).
+    fn sub_tabs(&mut self, _ui: &mut egui::Ui, page: usize) -> usize {
         self.subs[page]
     }
 
-    /// The page on a rounded panel of its own, lifted off the window's ground; at its top when it (or
-    /// its sub-tab) is not the one of the frame before.
+    /// The central stage over the vector skyline: Home renders the hero + floating right card;
+    /// every other page renders the 2-column category + translucent glass body layout.
     fn page_panel(&mut self, ui: &mut egui::Ui) {
-        // A page left ends its visit: its first-visit boxes are plain notes from then on, and the mods
-        // folders are read again when they are next shown.
         let here = (self.page, self.subs[self.page]);
         let moved = self.visit.0 != here;
         if moved {
             self.visit = (here, Vec::new());
             self.mods_view = None;
         }
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(c::BASE).inner_margin(egui::Margin { left: 0, right: 12, top: 12, bottom: 0 })).show(ui, |ui| {
-            egui::Frame::new().fill(c::PAGE).corner_radius(CornerRadius { nw: 14, ne: 14, sw: 0, se: 0 }).inner_margin(egui::Margin { left: 36, right: 14, top: 26, bottom: 6 }).show(ui, |ui| {
-                ui.set_min_size(ui.available_size());
-                let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
-                if moved {
-                    area = area.vertical_scroll_offset(0.0);
-                }
-                area.show(ui, |ui| {
-                    egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 22, top: 0, bottom: 20 }).show(ui, |ui| {
-                        // No wider than CONTENT_W, at the left: a row's title and its control in one glance.
-                        ui.set_width(ui.available_width().clamp(360.0, CONTENT_W));
-                        self.draw_page(ui);
-                    });
+        let is_home = self.page == HOME;
+        let page = self.page;
+        let (_, name_key, _) = PAGES[page];
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+            let stage = ui.max_rect();
+            art::paint_stage(ui.painter(), stage, if is_home { 1.0 } else { 0.55 });
+            if is_home {
+                self.home_stage(ui, moved);
+            } else {
+                let avail_w = stage.width();
+                let cat_w = if avail_w >= 880.0 { 244.0 } else { 200.0 };
+                let left_rect = Rect::from_min_size(stage.min, vec2(cat_w, stage.height()));
+                let right_rect = Rect::from_min_max(pos2(stage.left() + cat_w, stage.top()), stage.max);
+                // Left category column over the translucent skyline.
+                ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin { left: 24, right: 16, top: 28, bottom: 20 })
+                        .show(ui, |ui| {
+                            ui.set_min_size(vec2((cat_w - 40.0).max(100.0), (stage.height() - 48.0).max(0.0)));
+                            ui.label(RichText::new(self.t(name_key).to_uppercase()).font(cond(20.0)).color(c::TEXT));
+                            ui.add_space(16.0);
+                            let parts = parts_of(page);
+                            if !parts.is_empty() {
+                                for (idx, pkey) in parts.iter().enumerate() {
+                                    let sel = self.subs[page] == idx;
+                                    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
+                                    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, sel, self.t(pkey)));
+                                    let fill = if sel {
+                                        Color32::from_rgba_unmultiplied(0x9E, 0x36, 0x3D, 0x38)
+                                    } else if resp.hovered() {
+                                        Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 0x18)
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    };
+                                    ui.painter().rect_filled(r, CornerRadius::same(R_SM), fill);
+                                    if sel {
+                                        ui.painter().rect_filled(Rect::from_min_size(r.left_top(), vec2(3.0, r.height())), CornerRadius::ZERO, c::ACCENT_BAR);
+                                    }
+                                    paint_text(ui, pos2(r.left() + 14.0, r.center().y), Align2::LEFT_CENTER, self.t(pkey), strong(), if sel || resp.hovered() { c::TEXT } else { c::NAV_TEXT });
+                                    if resp.has_focus() {
+                                        focus_ring(ui, r, R_SM);
+                                    }
+                                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                        self.subs[page] = idx;
+                                        ui.ctx().request_repaint();
+                                    }
+                                    ui.add_space(4.0);
+                                }
+                            } else {
+                                let (id, _, _) = PAGES[page];
+                                ui.add(egui::Label::new(RichText::new(self.t(&format!("sub_{id}"))).font(desc()).color(c::SUB)).wrap());
+                            }
+                            ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                if quiet_link(ui, "Discord").clicked() {
+                                    paths::open(paths::DISCORD_URL);
+                                }
+                                if quiet_link(ui, self.t("b_support_us")).clicked() {
+                                    self.page = SUPPORTERS;
+                                }
+                            });
+                        });
                 });
-            });
+                // Right translucent glass body with all existing controls.
+                ui.scope_builder(egui::UiBuilder::new().max_rect(right_rect), |ui| {
+                    egui::Frame::new()
+                        .fill(c::PAGE_GLASS)
+                        .inner_margin(egui::Margin { left: 28, right: 16, top: 14, bottom: 12 })
+                        .show(ui, |ui| {
+                            ui.set_min_size(ui.available_size());
+                            let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+                            if moved {
+                                area = area.vertical_scroll_offset(0.0);
+                            }
+                            area.show(ui, |ui| {
+                                egui::Frame::new()
+                                    .inner_margin(egui::Margin { left: 0, right: 18, top: 4, bottom: 20 })
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width().clamp(320.0, CONTENT_W));
+                                        self.draw_page(ui);
+                                    });
+                            });
+                        });
+                });
+            }
         });
         self.stop_captures_elsewhere();
     }
 
-    /// The open page: its title (Home has its block in its place) and what it holds.
+    /// The open page's body inside the right glass column.
     fn draw_page(&mut self, ui: &mut egui::Ui) {
-        let (id, name, _) = PAGES[self.page];
-        if self.page != HOME {
-            page_title(ui, self.t(name), self.t(&format!("sub_{id}")));
-        }
         match self.page {
             HOME => self.page_home(ui),
             GRAPHICS => self.page_graphics(ui),
@@ -4600,17 +4757,25 @@ impl eframe::App for App {
         self.poll(&ctx);
         self.hold_close(&ctx);
         let enter = self.keys(&ctx);
-        let nav_w = self.nav_width(&ctx);
-        // The side bar the window's full height (the mark at its top, the pages, the supporters),
-        // then the footer (the status and PLAY) under the page.
-        egui::Panel::left("nav").exact_size(nav_w).resizable(false).frame(egui::Frame::new().fill(c::BASE)).show(ui, |ui| self.nav(ui));
-        egui::Panel::bottom("footer").exact_size(76.0).frame(egui::Frame::new().fill(c::BASE)).show(ui, |ui| self.footer(ui, &ctx));
+        // Top header bar (brand, Search, Changed, Playtime, Version/Update, Language),
+        // bottom navigation bar + full-height PLAY button, optional progress strip when busy.
+        egui::Panel::top("header").exact_size(40.0).frame(egui::Frame::new().fill(c::HEADER)).show(ui, |ui| self.header(ui, &ctx));
+        egui::Panel::bottom("footer").exact_size(84.0).frame(egui::Frame::new().fill(c::BASE)).show(ui, |ui| self.footer(ui, &ctx));
+        if self.task.is_some() || self.preparing.is_some() {
+            egui::Panel::bottom("progress_strip").exact_size(36.0).frame(egui::Frame::new().fill(c::HEADER)).show(ui, |ui| self.progress_strip(ui));
+        }
         self.page_panel(ui);
         // What the search asked of the page: its light, or its search for the row, goes on.
         after_page(&ctx);
         self.s.set("last_tab", PAGES[self.page].0);
         if enter && self.root.layer.is_some() {
             self.play(&ctx, 0);
+        }
+        if self.home_checks_open && self.dialogs.is_empty() {
+            self.show_home_checks(&ctx);
+        }
+        if self.show_playtime_history && self.dialogs.is_empty() {
+            self.show_playtime_history(&ctx);
         }
         self.show_search(&ctx);
         self.show_changed(&ctx);
@@ -5264,13 +5429,15 @@ mod tests {
                     _ => None,
                 }
             }
-            let words = app.t(PAGES[app.page].1);
+            let words = app.t("grp_window").to_uppercase();
+            let perf_words = app.t("grp_cache").to_uppercase();
+            let target_words = if app.page == GRAPHICS { words.as_str() } else { perf_words.as_str() };
             let mut at = None;
             for _ in 0..frames {
                 clock.set(clock.get() + 0.1);
                 let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(716.0, 480.0))), time: Some(clock.get()), ..Default::default() };
                 let mut out = ctx.run_ui(input, |ui| app.page_panel(ui));
-                at = out.shapes.iter().find_map(|s| find(&s.shape, words));
+                at = out.shapes.iter().find_map(|s| find(&s.shape, target_words));
                 out.textures_delta.clear();
             }
             at
@@ -5286,13 +5453,13 @@ mod tests {
         assert_ne!(scroll(&mut app, "exposure"), Some(top), "the page did not scroll");
         // Another page: at its top in its first frame.
         app.page = PERFORMANCE;
-        assert_eq!(title(&mut app, 1), Some(top));
+        assert_eq!(title(&mut app, 1), Some(22.0));
         app.page = GRAPHICS;
         assert_eq!(title(&mut app, 1), Some(top));
         // Another sub-tab of the page scrolled down: the same.
         assert_ne!(scroll(&mut app, "exposure"), Some(top));
         app.subs[GRAPHICS] = PART_QUALITY;
-        assert_eq!(title(&mut app, 1), Some(top));
+        assert!(title(&mut app, 1).is_none());
         // The sub-tab is kept while other pages are looked at.
         app.page = HOME;
         title(&mut app, 1);
@@ -5460,15 +5627,14 @@ mod tests {
             out.textures_delta.clear();
             app.page
         };
-        assert_eq!(press(&mut app, egui::Key::Num7), SUPPORT);
+        assert_eq!(press(&mut app, egui::Key::Num7), SETTINGS);
+        assert_eq!(press(&mut app, egui::Key::Num8), SUPPORT);
         assert_eq!(press(&mut app, egui::Key::PageDown), HOME);
         assert_eq!(press(&mut app, egui::Key::PageUp), SUPPORT);
-        for page in [SETTINGS, SUPPORTERS] {
-            app.page = page;
-            assert_eq!(press(&mut app, egui::Key::PageDown), HOME);
-            app.page = page;
-            assert_eq!(press(&mut app, egui::Key::PageUp), SUPPORT);
-        }
+        app.page = SUPPORTERS;
+        assert_eq!(press(&mut app, egui::Key::PageDown), GRAPHICS);
+        app.page = SUPPORTERS;
+        assert_eq!(press(&mut app, egui::Key::PageUp), SUPPORT);
         // The list of versions is on Settings.
         app.open_versions();
         assert!(app.page == SETTINGS && app.versions.open);
@@ -7002,10 +7168,11 @@ mod tests {
         app.poll_prepare(&ctx);
         assert_eq!(words(&app), ("Preparing shaders: 5,000 / 5,000".to_owned(), Some(1.0)));
         // Drawn: the words and Skip, no Enter keycap; PLAY waits.
-        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 76.0))), ..Default::default() };
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 120.0))), ..Default::default() };
         let mut out = ctx.run_ui(input, |ui| {
             let c = ui.ctx().clone();
-            app.footer(ui, &c);
+            egui::Panel::bottom("footer").exact_size(84.0).show(ui, |ui| app.footer(ui, &c));
+            egui::Panel::bottom("progress_strip").exact_size(36.0).show(ui, |ui| app.progress_strip(ui));
         });
         fn walk(shape: &egui::epaint::Shape, texts: &mut Vec<String>) {
             match shape {

@@ -152,6 +152,25 @@ impl App {
         if self.versions.open {
             self.versions_panel(ui);
         }
+        if let Some(backup) = update::previous_backup(&self.root) {
+            ui.add_space(SP_XS);
+            let note = fmt(self.t("upd_rollback_note"), &[&backup.version]);
+            let mut rollback = false;
+            widgets::card(ui, self.t("upd_rollback"), &note, ready, |ui| {
+                rollback = button(ui, self.t("b_rollback"), false, 0.0, CTL_H_SM).clicked();
+            });
+            if rollback {
+                let progress = Arc::new(Mutex::new(String::new()));
+                match update::restore_previous(&self.root, &progress) {
+                    Ok(v) => {
+                        self.say(&fmt(self.t("m_rollback_done"), &[&v]), Kind::Info);
+                        let _ = std::process::Command::new(self.root.dir.join(paths::LAUNCHER_EXE)).current_dir(&self.root.dir).spawn();
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(e) => self.say(&fmt(self.t("m_rollback_bad"), &[&e.to_string()]), Kind::Error),
+                }
+            }
+        }
         ui.add_space(SP_XS);
         // The test channel: test builds (pre-releases) offered as updates too; a look again when
         // it changes.

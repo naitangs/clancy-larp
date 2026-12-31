@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-pub const REPO_URL: &str = "https://github.com/ka1qux/clancy-larp";
+pub const REPO_URL: &str = "https://github.com/naitangs/clancy-larp";
 /// Where a player in Brazil can support the project: a PIX donation page on LivePix.
 pub const DONATE_URL: &str = "https://livepix.gg/ka1qux";
 /// Where a player in any other country can support the project: the Ko-fi page (card or PayPal).
@@ -18,11 +18,11 @@ pub const DISCORD_URL: &str = "https://discord.gg/CTUvmvEMRu";
 pub const TESTERS_URL: &str = "https://discord.gg/Yr6R8fTexC";
 /// The same donation as a PIX "copy and paste" code (a random key; any amount), for a bank app.
 pub const PIX_CODE: &str = "00020101021126580014br.gov.bcb.pix0136a608181f-dd05-4d02-aa97-12161256f2175204000053039865802BR5920KAIQUE C DE OLIVEIRA6009SAO PAULO62070503***6304FE77";
-pub const RELEASE_LATEST: &str = "https://github.com/ka1qux/clancy-larp/releases/latest";
-pub const RELEASE_API: &str = "https://api.github.com/repos/ka1qux/clancy-larp/releases/latest";
+pub const RELEASE_LATEST: &str = "https://github.com/naitangs/clancy-larp/releases/latest";
+pub const RELEASE_API: &str = "https://api.github.com/repos/naitangs/clancy-larp/releases/latest";
 /// The last 30 releases and pre-releases (the test channel).
-pub const RELEASES_API: &str = "https://api.github.com/repos/ka1qux/clancy-larp/releases?per_page=30";
-pub const RELEASE_DOWNLOAD: &str = "https://github.com/ka1qux/clancy-larp/releases/download";
+pub const RELEASES_API: &str = "https://api.github.com/repos/naitangs/clancy-larp/releases?per_page=30";
+pub const RELEASE_DOWNLOAD: &str = "https://github.com/naitangs/clancy-larp/releases/download";
 pub const AGILITY_PAGE: &str = "https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2";
 pub const FSR_PAGE: &str = "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/main/Kits/FidelityFX/signedbin";
 pub const DLSS_PAGE: &str = "https://github.com/NVIDIA/DLSS";

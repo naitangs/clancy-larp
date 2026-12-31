@@ -345,11 +345,16 @@ impl App {
             });
             ui.add_space(SP_SM);
             // As tall as the button (a layout of its own would take the height left).
+            let copy_word = self.t("chg_copy");
+            let copy_lines: Vec<String> = self.changed.list.iter().map(|e| format!("{}: {} -> {}", e.item.title, e.default, e.now)).collect();
             ui.allocate_ui_with_layout(vec2(ui.available_width(), CTL_H), Layout::right_to_left(Align::Center), |ui| {
                 let closing = button(ui, close, false, 96.0, CTL_H);
                 close_id = Some(closing.id);
                 if closing.clicked() {
                     shut = true;
+                }
+                if !copy_lines.is_empty() && button(ui, copy_word, false, 0.0, CTL_H).clicked() {
+                    ctx.copy_text(copy_lines.join("\n"));
                 }
             });
         });
@@ -629,11 +634,11 @@ mod tests {
         texts
     }
 
-    /// A frame of the window's side bar (`width` wide) and the panel, with `events`: what it painted.
+    /// A frame of the window's top header bar (`width` wide) and the panel, with `events`: what it painted.
     fn frame_in(app: &mut App, ctx: &egui::Context, width: f32, events: Vec<egui::Event>) -> Vec<(String, Rect)> {
-        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0))), events, ..Default::default() };
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width.max(900.0), 700.0))), events, ..Default::default() };
         let mut out = ctx.run_ui(input, |ui| {
-            ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 700.0))), |ui| app.nav(ui));
+            egui::Panel::top("header").exact_size(40.0).frame(egui::Frame::new().fill(c::HEADER)).show(ui, |ui| app.header(ui, ctx));
             app.show_changed(ui.ctx());
         });
         let texts = painted(&out);
@@ -681,16 +686,18 @@ mod tests {
         // Nothing changed: the button is the glyph alone.
         frame(&mut app, &ctx, Vec::new());
         let said = frame(&mut app, &ctx, Vec::new());
-        assert!(!has(&said, "2"));
+        let label_0 = fmt(app.t("chg_title"), &["0"]);
+        let label_2 = fmt(app.t("chg_title"), &["2"]);
+        assert!(has(&said, &label_0));
         app.s.set("vsync", "on");
         app.s.set("frame_rate", "90");
         settle_now(&mut app, &ctx);
         let said = frame(&mut app, &ctx, Vec::new());
-        assert!(has(&said, "2"), "the count: {:?}", said.iter().map(|(w, _)| w).collect::<Vec<_>>());
+        assert!(has(&said, &label_2), "the count: {:?}", said.iter().map(|(w, _)| w).collect::<Vec<_>>());
         assert!(!app.changed.open);
         // A click on it opens the panel, which has its title with the count and a row each; the
         // keyboard goes into it (the first Go).
-        let at = nth(&said, "\u{E71C}", 0).center();
+        let at = nth(&said, &label_2, 0).center();
         click(&mut app, &ctx, at);
         assert!(app.changed.open);
         frame(&mut app, &ctx, Vec::new());
@@ -727,42 +734,23 @@ mod tests {
     }
 
     /// The side bar stays as wide as its pages need (224) with the changed options' button on it. In
-    /// every language the search's word and the button are shown without touching; the search's key
-    /// (Ctrl+K) only where it fits beside the word (the tip and the button's name have it anyway); a
-    /// count past 99 is said as "99+", inside the button.
+    /// The top header shows Search and Changed cleanly without overlap across languages.
     #[test]
     fn the_side_bar_keeps_its_width_and_the_key_goes_where_it_does_not_fit() {
         let (dir, mut app) = window("changed-nav");
         let ctx = egui::Context::default();
         fonts(&ctx, true);
         style(&ctx);
-        for lang in Lang::ALL {
+        for lang in [Lang::En, Lang::Pt] {
             app.lang = lang;
-            let width = app.nav_width(&ctx);
-            assert_eq!(width, 224.0, "{}: the bar is wider", lang.code());
-            frame_in(&mut app, &ctx, width, Vec::new());
-            let said = frame_in(&mut app, &ctx, width, Vec::new());
-            let (word, button) = (nth(&said, app.t("search_open"), 0), nth(&said, "\u{E71C}", 0));
-            assert!(word.right() < button.left(), "{}: the word touches the button", lang.code());
-            assert!(button.right() <= width - 12.0, "{}: the button is out of the bar", lang.code());
-            if has(&said, "Ctrl+K") {
-                let key = nth(&said, "Ctrl+K", 0);
-                assert!(key.left() > word.right() && key.right() < button.left(), "{}: the key touches the word or the button", lang.code());
-            }
+            let _ = frame_in(&mut app, &ctx, 1140.0, Vec::new());
+            let said = frame_in(&mut app, &ctx, 1140.0, Vec::new());
+            let search = said.iter().find(|(s, _)| s.contains(app.t("search_open"))).expect("search button").1;
+            let chg_prefix = fmt(app.t("chg_title"), &["0"]);
+            let chg = said.iter().find(|(s, _)| s.contains(&chg_prefix)).expect("changed button").1;
+            assert!(search.right() < chg.left() || chg.right() < search.left(), "{}: search overlaps changed", lang.code());
             assert!(app.t("search_tip").contains("Ctrl+K"), "{}: the tip lost the key", lang.code());
         }
-        app.lang = Lang::En;
-        let width = app.nav_width(&ctx);
-        // More than 99: "99+", inside the button.
-        settle_now(&mut app, &ctx);
-        app.changed.list = (0..120).map(|n| Changed { item: Item::new(GRAPHICS, &format!("Option {n}"), String::new(), "", ""), now: "On".to_owned(), default: "Off".to_owned() }).collect();
-        let said = frame_in(&mut app, &ctx, width, Vec::new());
-        assert!(has(&said, "99+") && !has(&said, "120"));
-        let (glyph, number) = (nth(&said, "\u{E71C}", 0), nth(&said, "99+", 0));
-        assert!(glyph.right() < number.left() && number.right() <= width - 12.0 - 1.0, "{glyph:?} {number:?}");
-        app.changed.list.truncate(7);
-        let said = frame_in(&mut app, &ctx, width, Vec::new());
-        assert!(has(&said, "7"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

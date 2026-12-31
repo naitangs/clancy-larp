@@ -8,54 +8,54 @@ pub(super) mod ui_colors {
     //! The brand kit's palette: charcoal and panel greys, paper for text, muted grey for what
     //! is secondary, signal red for what acts (deep red pressed).
     use eframe::egui::Color32;
-    pub const BASE: Color32 = Color32::from_rgb(0x0B, 0x0B, 0x0C);
-    pub const PAGE: Color32 = Color32::from_rgb(0x15, 0x14, 0x16);
-    pub const CARD: Color32 = Color32::from_rgb(0x17, 0x17, 0x19);
-    pub const CARD_LINE: Color32 = Color32::from_rgb(0x26, 0x26, 0x2A);
-    pub const FIELD: Color32 = Color32::from_rgb(0x20, 0x1F, 0x22);
-    pub const FIELD_HOVER: Color32 = Color32::from_rgb(0x2A, 0x29, 0x2D);
-    pub const FIELD_DOWN: Color32 = Color32::from_rgb(0x1C, 0x1C, 0x1F);
-    pub const FIELD_LINE: Color32 = Color32::from_rgb(0x63, 0x62, 0x68);
-    pub const FIELD_OFF: Color32 = Color32::from_rgb(0x1D, 0x1D, 0x20);
-    pub const TEXT: Color32 = Color32::from_rgb(0xE8, 0xE1, 0xD6);
-    pub const SUB: Color32 = Color32::from_rgb(0xA3, 0x9E, 0x97);
-    pub const DIM: Color32 = Color32::from_rgb(0x77, 0x74, 0x77);
-    pub const WHITE: Color32 = Color32::from_rgb(0xFF, 0xFA, 0xF2);
-    pub const LINE: Color32 = Color32::from_rgb(0x24, 0x23, 0x26);
-    /// The brand's red: PLAY, the mark, what is on or chosen without words on it.
-    pub const ACCENT: Color32 = Color32::from_rgb(0xE1, 0x26, 0x2F);
-    pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0xEE, 0x3F, 0x48);
-    pub const ACCENT_DOWN: Color32 = Color32::from_rgb(0x9F, 0x17, 0x20);
-    /// Red words on the dark grounds: 5.28:1 on BASE, 4.93:1 on PAGE (the accent has 4.23 and 3.95).
-    pub const ACCENT_TEXT: Color32 = Color32::from_rgb(0xF0, 0x44, 0x4C);
-    /// The red under small white words (buttons, a chosen segment): WHITE on it 4.97:1 (4.47 on
-    /// the accent). PLAY's words are large and keep the accent.
-    pub const ACCENT_SMALL: Color32 = Color32::from_rgb(0xD4, 0x22, 0x2B);
-    /// ACCENT_SMALL under the pointer: darker, not lighter, so that its words keep their
-    /// contrast (WHITE on it 5.65:1; a light veil took it to 4.35).
-    pub const ACCENT_SMALL_HOVER: Color32 = Color32::from_rgb(0xC4, 0x1F, 0x28);
-    /// What is chosen among others (a segment, a sub-tab): paper, with BASE's words on it (14:1), so
-    /// that the red is left to what acts (PLAY, a button that does something) and to what is wrong.
-    pub const CHOSEN: Color32 = Color32::from_rgb(0xE8, 0xE1, 0xD6);
-    pub const CHOSEN_TEXT: Color32 = Color32::from_rgb(0x15, 0x14, 0x16);
-    pub const OFF: Color32 = Color32::from_rgb(0x3A, 0x38, 0x3A);
-    pub const FOCUS: Color32 = Color32::from_rgb(0xF0, 0x5A, 0x62);
+    pub const HEADER: Color32 = Color32::from_rgb(0x14, 0x15, 0x18);
+    pub const BASE: Color32 = Color32::from_rgb(0x12, 0x13, 0x16);
+    pub const PAGE: Color32 = Color32::from_rgb(0x1C, 0x1D, 0x21);
+    pub const PAGE_GLASS: Color32 = Color32::from_rgba_premultiplied(27, 28, 31, 0xF2);
+    pub const SIDE_GLASS: Color32 = Color32::from_rgba_premultiplied(26, 27, 31, 0xEE);
+    pub const CARD: Color32 = Color32::from_rgb(0x22, 0x24, 0x29);
+    pub const CARD_LINE: Color32 = Color32::from_rgb(0x34, 0x36, 0x3C);
+    pub const FIELD: Color32 = Color32::from_rgb(0x2A, 0x2C, 0x32);
+    pub const FIELD_HOVER: Color32 = Color32::from_rgb(0x34, 0x37, 0x3E);
+    pub const FIELD_DOWN: Color32 = Color32::from_rgb(0x23, 0x25, 0x2A);
+    pub const FIELD_LINE: Color32 = Color32::from_rgb(0x52, 0x55, 0x5E);
+    pub const FIELD_OFF: Color32 = Color32::from_rgb(0x22, 0x23, 0x27);
+    pub const TEXT: Color32 = Color32::from_rgb(0xF2, 0xF2, 0xF3);
+    pub const SUB: Color32 = Color32::from_rgb(0xA9, 0xAC, 0xB4);
+    pub const DIM: Color32 = Color32::from_rgb(0x78, 0x7B, 0x84);
+    pub const WHITE: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
+    pub const LINE: Color32 = Color32::from_rgba_premultiplied(0x1F, 0x1F, 0x1F, 0x1F);
+    /// The brand's crimson: PLAY, active accent bars, switches and highlighted buttons.
+    pub const ACCENT: Color32 = Color32::from_rgb(0x9E, 0x36, 0x3D);
+    pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0xB3, 0x41, 0x49);
+    pub const ACCENT_DOWN: Color32 = Color32::from_rgb(0x80, 0x2A, 0x30);
+    pub const ACCENT_BAR: Color32 = Color32::from_rgb(0xC0, 0x55, 0x5B);
+    /// Red words on the dark slate grounds.
+    pub const ACCENT_TEXT: Color32 = Color32::from_rgb(0xE0, 0x66, 0x6C);
+    /// The crimson under small white words (buttons, chosen segment).
+    pub const ACCENT_SMALL: Color32 = Color32::from_rgb(0x9E, 0x36, 0x3D);
+    pub const ACCENT_SMALL_HOVER: Color32 = Color32::from_rgb(0xB3, 0x41, 0x49);
+    /// Chosen segment or pill.
+    pub const CHOSEN: Color32 = Color32::from_rgb(0xF2, 0xF2, 0xF3);
+    pub const CHOSEN_TEXT: Color32 = Color32::from_rgb(0x14, 0x15, 0x18);
+    pub const OFF: Color32 = Color32::from_rgb(0x3A, 0x3C, 0x44);
+    pub const FOCUS: Color32 = Color32::from_rgb(0xE0, 0x66, 0x6C);
     pub const GOOD: Color32 = Color32::from_rgb(102, 187, 106);
     pub const WARN: Color32 = Color32::from_rgb(230, 184, 0);
     /// WARN at 8% over whatever is under it: a warning's box.
     pub const WARN_BG: Color32 = Color32::from_rgba_premultiplied(18, 14, 0, 20);
-    pub const BAD: Color32 = Color32::from_rgb(0xE1, 0x26, 0x2F);
+    pub const BAD: Color32 = Color32::from_rgb(0xE0, 0x52, 0x5A);
     /// What lies under a popup, a tip or a dialog: black, 47% (a popup's) and 63% (a dialog's).
     pub const SHADOW: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 120);
     pub const SHADOW_DEEP: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 160);
     /// The window under a dialog: black at 59%.
     pub const BACKDROP: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 150);
-    pub const NAV_HOVER: Color32 = Color32::from_rgb(0x16, 0x16, 0x18);
-    pub const NAV_SEL: Color32 = Color32::from_rgb(0x1E, 0x1D, 0x20);
-    pub const NAV_TEXT: Color32 = Color32::from_rgb(0xBD, 0xB6, 0xAC);
-    pub const BANNER_TEXT: Color32 = Color32::from_rgb(0xD8, 0xD1, 0xC6);
-    /// Home's block: one flat dark red (no gradient), its red bar at the left.
-    pub const HERO: Color32 = Color32::from_rgb(0x26, 0x14, 0x18);
+    pub const NAV_HOVER: Color32 = Color32::from_rgb(0x23, 0x25, 0x2A);
+    pub const NAV_SEL: Color32 = Color32::from_rgb(0x2C, 0x2E, 0x34);
+    pub const NAV_TEXT: Color32 = Color32::from_rgb(0xC9, 0xCB, 0xD1);
+    pub const BANNER_TEXT: Color32 = Color32::from_rgb(0xE2, 0xE3, 0xE6);
+    /// Home's block: deep slate-crimson tint over the skyline.
+    pub const HERO: Color32 = Color32::from_rgb(0x26, 0x1A, 0x1E);
     /// Discord's own blue (its button's glyph and edge under the pointer).
     pub const DISCORD: Color32 = Color32::from_rgb(0x58, 0x65, 0xF2);
     /// The words on a medal (dark on gold, silver and bronze).

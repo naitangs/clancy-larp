@@ -28,7 +28,7 @@ fn choice(asked: Option<&str>, setting: impl FnOnce() -> PromptMode) -> Choice {
     match asked.map(|asked| asked.trim().to_ascii_lowercase()).as_deref() {
         // (The launcher has more sets than there are here: each the nearest.)
         Some("0" | "off" | "xbox" | "xbox360" | "steamdeck" | "none") => Choice::Own,
-        Some("playstation" | "ps" | "ps4" | "dualsense") => Choice::Always(Style::PlayStation),
+        Some("playstation" | "ps" | "ps4" | "ps5" | "dualsense") => Choice::Always(Style::PlayStation),
         Some("nintendo" | "switch" | "switch-pro") => Choice::Always(Style::Nintendo),
         Some("keys" | "keycaps" | "keyboard" | "kb") => Choice::Always(Style::KeyCaps),
         Some("auto") => Choice::Auto,

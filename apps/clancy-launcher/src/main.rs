@@ -15,6 +15,7 @@ mod bench;
 mod cachesize;
 mod caps;
 mod clean;
+mod controller_art;
 mod controls;
 mod deps;
 mod dlssint8;
@@ -33,6 +34,7 @@ mod options;
 mod pagefile;
 mod paths;
 mod play;
+mod playtime;
 mod preload;
 mod saveimport;
 mod services;
@@ -118,8 +120,8 @@ fn main() -> eframe::Result<()> {
     for renderer in startfail::renderers(&args) {
         let options = eframe::NativeOptions {
             viewport: eframe::egui::ViewportBuilder::default()
-                .with_inner_size([940.0, 720.0])
-                .with_min_inner_size([760.0, 540.0])
+                .with_inner_size([1140.0, 720.0])
+                .with_min_inner_size([860.0, 560.0])
                 .with_title("Clancy N.")
                 .with_icon(std::sync::Arc::new(ui::window_icon())),
             centered: true,

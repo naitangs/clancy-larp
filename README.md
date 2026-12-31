@@ -1,19 +1,34 @@
-# Clancy
+# Clancy N.
 
-**A compatibility layer that runs an Xbox Series title natively on Windows,
-from files you supply.** The title's own x86-64 code runs directly on your CPU;
-its system calls are answered by the layer, and its Direct3D 12.X command
-streams and shaders are translated to ordinary Direct3D 12 on your graphics
-card. Where the code came from is in [NOTICE](NOTICE).
+**Clancy N.** is a UX, stability, and performance fork built on **Clancy `v3.1.14`** (GPL-3.0-or-later). It is a compatibility layer that runs an Xbox Series title natively on Windows from files you supply. Where the original code came from is in [NOTICE](NOTICE).
 
 > 🇧🇷 **[Guia em português (instalar e jogar)](README.pt-BR.md)**
 
-> **Discord:** [discord.gg/CTUvmvEMRu](https://discord.gg/CTUvmvEMRu): help, news and the
-> community, in English and Portuguese. Support Clancy: [livepix.gg/ka1qux](https://livepix.gg/ka1qux).
+> **Downloads:** [github.com/naitangs/clancy-larp/releases/latest](https://github.com/naitangs/clancy-larp/releases/latest) · **Discord (upstream):** [discord.gg/CTUvmvEMRu](https://discord.gg/CTUvmvEMRu) · Support upstream Clancy: [livepix.gg/ka1qux](https://livepix.gg/ka1qux).
 
 > **This repository contains no game files, code or assets.** You need your
 > own copy of the game. The project is not affiliated with or endorsed by the
 > game's developer or publisher.
+
+<p align="center">
+  <img src="docs/images/launcher-en-1.png" width="49%" alt="Clancy N. Launcher: Home">
+  <img src="docs/images/launcher-en-2.png" width="49%" alt="Clancy N. Launcher: Graphics">
+</p>
+
+## Clancy N. Exclusive Improvements (vs upstream Clancy 3.1.14)
+
+- **Redesigned Clancy N. Launcher:** new slate-and-crimson visual shell with vector skyline backdrop, compact top header bar (`Search (Ctrl+K)`, `Changed (N)` with **Copy list**, live playtime chip, version/update status, and language selector), bottom 8-tab navigation bar with full-height **PLAY** button, 2-column content layout, and Home checks modal.
+- **Live Playtime Counter & Session History:** shares `data\<title_id>\playtime.txt` and `playtime-sessions.txt` (up to 200 sessions) safely via `LockFileEx` and atomic writes without double-counting.
+- **Multi-Controller Visual Styles:** visual card grid in Launcher Controls for **Auto**, **Xbox Series X|S**, **Xbox 360**, **PS5**, **PS4**, **Nintendo Switch**, **Steam Deck**, and **Keyboard/Mouse**, live `platform.ttpf` controller diagram replacement in-game, and `ps5` alias in Native.
+- **Automatic Pre-Update Backup & Offline Rollback:** snapshots binaries, `launcher.ini`, and `data\<title>\*.ini` into `backups\previous-version\` before updating (preserving saves and shader caches) with one-click restore in **Settings**.
+- **Pre-Game Native GPU Shader Warm-Up:** optional Launcher toggle (`CLANCY_NATIVE_PRELOAD_WAIT`) to pre-warm known GPU pipelines before play and raised preload limit for 32 GB RAM systems.
+- **DX12 Queue-Renewal Stability Fixes (`v3.1.14`):**
+  - Full queue renewal support with **Frame Generation active** (`screen.rs` tears down and recreates `self.front` and the swapchain).
+  - Minimum `HEADROOM = 256 MiB` free VRAM check in `renew.rs` before churning queues.
+  - Drain and drop the old queue before allocating the new one in `submit.rs` to prevent doubling driver scratch memory.
+- **Native VRAM, PCIe & Upload Optimizations:** scaled VRAM reserve below 12 GiB (`MIN_RESERVE = 384 MiB`), split `HostCache` TTL (`90 s` non-resident / `30 s` resident duplicate), single-read `sync_copy_wc_nofence` with batched `_mm_mfence()`, `64 MiB` upload heap watermarks with out-of-lock `ensure_free_tiles`, 8 GB residency priority guard, and SRV mip clamp.
+- **Rendering, CPU & Visual Quality:** Hardware VRS, `rows_asked`, negative radiance clamp and reflection sparkles for FSR/XeSS, XeSS/XeLL pacing, buddy constant pool, lock-free upscaler retirement, async compute lending, LOD governor, lean AMD volumes, foreground texture-book priority, filtered audio events, title fault guards, and aircraft rudder/roll split.
+- **Fork Updates:** `Clancy Launcher.exe` checks and downloads `Clancy-N-<version>.zip` releases from `naitangs/clancy-larp`.
 
 > [!IMPORTANT]
 > **NVIDIA cards (GeForce RTX): one required step, once.** In the Clancy
@@ -22,11 +37,6 @@ card. Where the code came from is in [NOTICE](NOTICE).
 > game **closes after a while with "Device Lost" / `0x887A0005`**. It takes a
 > second and changes only the setting for `clancy.exe`. Details in
 > [Step 4](#step-4---nvidia-cards-only-raise-the-drivers-shader-heap).
-
-<p align="center">
-  <img src="docs/images/launcher-en-1.png" width="49%" alt="The launcher: Home">
-  <img src="docs/images/launcher-en-2.png" width="49%" alt="The launcher: Graphics, with the profiles">
-</p>
 
 ## Contents
 

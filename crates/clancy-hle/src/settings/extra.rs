@@ -238,7 +238,7 @@ pub(super) fn live_now(o: &Start) -> bool {
         Store::Sensitivity | Store::InvertY | Store::WheelInvert | Store::FlightMouse => true,
         Store::Menu => matches!(
             o.key,
-            "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain" | "perf_warnings"
+            "prompts" | "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain" | "perf_warnings"
         ) || o.key.starts_with("panel_")
             || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live()),
     }
@@ -514,6 +514,11 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         return;
     }
     menu::set_value(s, o.key, (to != default_of(o) && !value.is_empty()).then_some(value));
+    if o.key == "prompts" {
+        clancy_core::controller::set_live_prompts_choice(clancy_core::controller::PromptsChoice::parse(value));
+        println!("settings       menu: prompts -> {}", name(o.values[to].1));
+        return;
+    }
     if o.key.starts_with("panel_") {
         // At once: the panels read it at their next painting.
         clancy_gpu::overlay::panels::set(o.key, value);

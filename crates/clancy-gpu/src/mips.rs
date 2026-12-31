@@ -430,6 +430,8 @@ struct Buffer {
     /// With [`kept_check`], a read of a change answered from the store:
     /// what its bytes are compared with.
     check: Option<Box<Check>>,
+    /// Destination holds `platform.ttpf` controller diagram bytes.
+    is_platform_ttpf: bool,
 }
 
 /// A transient buffer's bytes, freed with the last reference to them: the
@@ -1138,11 +1140,20 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
         let at = memory.at;
         m.buffers.insert(
             at as usize,
-            Buffer { handle, change, offset, memory, landed: BTreeMap::new(), covered: 0, failed: false, check },
+            Buffer { handle, change, offset, memory, landed: BTreeMap::new(), covered: 0, failed: false, check, is_platform_ttpf: false },
         );
         BUFFERS.fetch_add(1, Relaxed);
         at
     })
+}
+
+/// Marks a mip handle's transient buffer as receiving `platform.ttpf`.
+pub fn note_platform_ttpf(hold: &Hold) {
+    with_mips(|m| {
+        if let Some(b) = m.buffers.get_mut(&(hold.memory.at as usize)) {
+            b.is_platform_ttpf = true;
+        }
+    });
 }
 
 /// Every read of the handle's open change has been asked for
@@ -1178,6 +1189,7 @@ pub fn reads_pending(handle: u64) -> bool {
 /// The handle is the title's no longer. Its texture is freed when no
 /// submission in flight can read it and no slot shows it.
 pub fn release(handle: u64) {
+    crate::controller_art::unregister_target(handle);
     with_mips(|m| {
         let pending = match mip_record(m, handle) {
             Ok(r) => r.changes.iter().any(|c| c.open > 0),
@@ -1411,6 +1423,7 @@ pub fn landed(into: Destination, ok: bool) {
     });
     let Some((b, work)) = complete else { return };
     let handle = b.handle;
+    let is_platform_ttpf = b.is_platform_ttpf;
     let shifted_image = |image: Image| match image {
         Some((Some(layout), first)) => Some((layout, first)),
         Some((None, first)) => {
@@ -1437,6 +1450,9 @@ pub fn landed(into: Destination, ok: bool) {
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check(), true);
+            if is_platform_ttpf {
+                crate::controller_art::register_target(handle);
+            }
             (id, d, shape, new, origin)
         }
     };
@@ -2750,6 +2766,9 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         handle
     });
     if handle != HANDLE {
+        if l.memory != 0 && crate::controller_art::matches_title_range(l.memory as u64) {
+            crate::controller_art::register_target(handle);
+        }
         NOTES.with(|n| n.borrow_mut().push((handle, l.memory, l.size as usize)));
     }
     handle

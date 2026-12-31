@@ -170,7 +170,9 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     let seeks = seek_penalty(&file);
     tracing::debug!(path = name, iid = iid_text(iid), seek_penalty = ?seeks, "dstorage: file opened");
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, seeks, id));
+    let mut state = File::new(file, seeks, id);
+    state.is_platform_ttpf = is_platform_ttpf_path(&name);
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
     put(out, file)
 }
 
@@ -344,6 +346,13 @@ struct File {
     lost: AtomicBool,
     /// Its length, asked of the host at the first read and kept ([`File::len`]).
     len: OnceLock<u64>,
+    /// True when this file is `ttdb\ui\platform.ttpf` (the controller diagram).
+    is_platform_ttpf: bool,
+}
+
+fn is_platform_ttpf_path(name: &str) -> bool {
+    let norm = name.replace('/', "\\").to_ascii_lowercase();
+    norm.ends_with("\\ttdb\\ui\\platform.ttpf") || norm == "platform.ttpf"
 }
 
 /// The waits before a read that failed for its drive is tried again, each through the file
@@ -408,6 +417,7 @@ impl File {
             again: RwLock::new(None),
             lost: AtomicBool::new(false),
             len: OnceLock::new(),
+            is_platform_ttpf: false,
         }
     }
 
@@ -1823,6 +1833,17 @@ fn execute_once(request: &Request, into: Option<&Destination>) -> Result<Served,
     }
     let bc = ((options & BCPACK) >> 1) as u8;
     let size = request.destination_size as usize;
+    if size == 524_288 && file_of(request).is_some_and(|f| f.is_platform_ttpf) {
+        match into {
+            Some(Destination::Buffer(hold)) => clancy_gpu::mips::note_platform_ttpf(hold),
+            Some(Destination::Title) => {
+                if let Some((addr, len)) = request.address_destination() {
+                    clancy_gpu::controller_art::register_title_range(addr as u64, len as u64);
+                }
+            }
+            _ => {}
+        }
+    }
     if options & (ZLIB | BCPACK) == 0 {
         if request.source_size > request.destination_size {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
@@ -3821,5 +3842,14 @@ mod queue_tests {
         assert_eq!(unsafe { &*file.cast_const().cast::<Instance<File>>() }.state.len.get(), Some(&5));
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn recognizes_platform_ttpf_paths_only() {
+        assert!(is_platform_ttpf_path(r"G:\data\ttdb\ui\platform.ttpf"));
+        assert!(is_platform_ttpf_path("g:/data/ttdb/ui/PLATFORM.TTPF"));
+        assert!(is_platform_ttpf_path("platform.ttpf"));
+        assert!(!is_platform_ttpf_path(r"G:\data\ttdb\ui\ttdb_ui.ttpf"));
+        assert!(!is_platform_ttpf_path(r"G:\data\ttdb\ui\other_platform.ttpf"));
     }
 }
