@@ -8,8 +8,8 @@ impl App {
     /// giant condensed brand title on the left + floating translucent "Antes de jogar" / "Este PC" card on the right.
     pub(super) fn home_stage(&mut self, ui: &mut egui::Ui, moved: bool) {
         let stage = ui.max_rect();
-        let pad = 32.0;
-        let side_w = (stage.width() * 0.36).clamp(320.0, 410.0);
+        let pad = ((stage.width() - 1280.0) * 0.10).max(0.0) + 32.0;
+        let side_w = (stage.width() * 0.34).clamp(340.0, 460.0);
         let side_rect = Rect::from_min_max(
             pos2(stage.right() - pad - side_w, stage.top() + 24.0),
             pos2(stage.right() - pad, stage.bottom() - 24.0),

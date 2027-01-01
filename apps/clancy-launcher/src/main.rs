@@ -122,6 +122,8 @@ fn main() -> eframe::Result<()> {
             viewport: eframe::egui::ViewportBuilder::default()
                 .with_inner_size([1140.0, 720.0])
                 .with_min_inner_size([860.0, 560.0])
+                .with_decorations(false)
+                .with_resizable(true)
                 .with_title("Clancy N.")
                 .with_icon(std::sync::Arc::new(ui::window_icon())),
             centered: true,

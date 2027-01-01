@@ -74,24 +74,29 @@ impl App {
         let view = self.mods_seen(layer);
         head(ui, self.t("grp_mods"), true);
         self.toggle_card(ui, "mods", "mods_load", "mods_load_note", true);
-        let keys = ["b_import_mod", "b_open", "b_refresh"];
-        let bw = keys.iter().map(|k| ui.fonts_mut(|f| f.layout_no_wrap(self.t(k).to_owned(), body(), c::TEXT).size().x) + 36.0).fold(100.0, f32::max);
+        let keys = ["b_import_mod", "b_import_url", "b_open", "b_refresh"];
+        let bw = keys.iter().map(|k| ui.fonts_mut(|f| f.layout_no_wrap(self.t(k).to_owned(), body(), c::TEXT).size().x) + 28.0).fold(96.0, f32::max);
         let folders: Vec<String> = view.dirs.iter().map(|d| d.display().to_string()).collect();
         let note = fmt(self.t("mods_folders_note"), &[&folders.join("\n")]);
         let mut act = "";
-        let busy = self.task.is_some() || !self.running.1.is_empty() || self.picking();
+        let busy = self.task.is_some() || self.playing_now() || self.picking();
         // The folders' paths whole on their lines where the room allows, else the buttons under them.
         let longest = folders.iter().map(|f| text_width(ui, f, desc())).fold(0.0, f32::max);
         card_help_wide(ui, self.t("mods_folders"), Help { note: &note, more: self.more_of("mods_folders_note"), link: None }, longest, |ui| {
-            if ui.add_enabled_ui(!busy, |ui| button(ui, self.t("b_import_mod"), true, bw, 32.0).clicked()).inner {
-                act = "import";
-            }
-            if button(ui, self.t("b_open"), false, bw, 32.0).clicked() {
-                act = "open";
-            }
-            if button(ui, self.t("b_refresh"), false, bw, 32.0).clicked() {
-                act = "refresh";
-            }
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled_ui(!busy, |ui| button(ui, self.t("b_import_mod"), true, bw, 32.0).clicked()).inner {
+                    act = "import";
+                }
+                if ui.add_enabled_ui(!busy, |ui| button(ui, self.t("b_import_url"), false, bw, 32.0).clicked()).inner {
+                    act = "import_url";
+                }
+                if button(ui, self.t("b_open"), false, bw, 32.0).clicked() {
+                    act = "open";
+                }
+                if button(ui, self.t("b_refresh"), false, bw, 32.0).clicked() {
+                    act = "refresh";
+                }
+            });
         });
         // A standing word, not a state: the section's note (D3).
         self.foot(ui, "mods_trust");
@@ -155,6 +160,7 @@ impl App {
         }
         match act {
             "import" => self.pick_local_mod(None),
+            "import_url" => self.open_import_url_modal(),
             "open" => {
                 let dir = mods::main_dir(layer);
                 let _ = std::fs::create_dir_all(&dir);

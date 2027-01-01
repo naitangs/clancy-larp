@@ -89,17 +89,23 @@ impl App {
                 }
             });
         }
-        // Off while it runs (its time as the reason) or while a download works.
+        // Show a working "Stop compiling" button while shaders/pipelines are compiling.
         let preparing = self.preparing.as_ref().map(|p| self.prepare_words(p).0);
-        let why = match &preparing {
-            Some(text) => Some(Why { text, fix: None }),
-            None => self.task.is_some().then(|| Why { text: self.t("why_busy"), fix: None }),
-        };
-        card_help(ui, self.t("t_prepare"), self.help_of("t_prepare_note", None), why, |ui| {
-            if button(ui, self.t("b_prepare"), false, bw, 32.0).clicked() {
-                act = "prepare";
-            }
-        });
+        if let Some(text) = &preparing {
+            let note = format!("{}\n{text}", self.t("t_prepare_note"));
+            card_help(ui, self.t("t_prepare"), Help { note: &note, more: self.more_of("t_prepare_note"), link: None }, None, |ui| {
+                if button(ui, self.t("b_stop_compile"), false, bw, 32.0).on_hover_text(self.t("stop_compile_tip")).clicked() {
+                    act = "stop_prepare";
+                }
+            });
+        } else {
+            let why = self.task.is_some().then(|| Why { text: self.t("why_busy"), fix: None });
+            card_help(ui, self.t("t_prepare"), self.help_of("t_prepare_note", None), why, |ui| {
+                if button(ui, self.t("b_prepare"), false, bw, 32.0).clicked() {
+                    act = "prepare";
+                }
+            });
+        }
         // PLAY preparing them first after an update or another driver (it asks the first time).
         self.toggle_card(ui, "prepare_auto", "prepare_auto", "prepare_auto_note", true);
         self.cache_folder_card(ui, bw);
@@ -133,6 +139,7 @@ impl App {
                 }
             }
             "prepare" => self.prepare_shaders(),
+            "stop_prepare" => self.cancel_prepare(),
             _ => {}
         }
     }

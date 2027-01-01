@@ -32,6 +32,15 @@ pub(super) struct ModStoreView {
     checking_updates: bool,
     /// Modal dialog for linking/editing a mod's repository URL.
     link_modal: Option<LinkModal>,
+    /// Modal dialog for importing a mod directly from a GitHub or Forgejo/Gitea URL.
+    import_url_modal: Option<ImportUrlModal>,
+    /// Background lookup of the latest release for a URL import.
+    url_inspect_rx: Option<Receiver<Result<modstore::UrlPreview, String>>>,
+}
+
+struct ImportUrlModal {
+    input: String,
+    error: Option<String>,
 }
 
 struct LinkModal {
@@ -50,7 +59,11 @@ impl ModStoreView {
     }
 
     pub(super) fn linking(&self) -> bool {
-        self.link_modal.is_some()
+        self.link_modal.is_some() || self.import_url_modal.is_some()
+    }
+
+    pub(super) fn busy_url_inspect(&self) -> bool {
+        self.url_inspect_rx.is_some()
     }
 }
 
@@ -72,10 +85,21 @@ impl App {
         if self.mcat.list.is_some() || self.mcat.rx.is_some() {
             return;
         }
+        self.reload_mcat();
+    }
+
+    /// Re-fetches the online catalogue in the background without clearing the cached list, so
+    /// catalog cards never flash as unlinked/local while checking for updates.
+    fn reload_mcat(&mut self) {
+        if self.mcat.rx.is_some() {
+            return;
+        }
+        let vise = self.has_cap(caps::VISE);
         self.mcat.vise = vise;
-        // The tests draw the page with no network.
         if cfg!(test) {
-            self.mcat.list = Some(Ok(Vec::new()));
+            if self.mcat.list.is_none() {
+                self.mcat.list = Some(Ok(Vec::new()));
+            }
             return;
         }
         let (tx, rx) = channel();
@@ -95,11 +119,16 @@ impl App {
         if let Some(rx) = &self.mcat.rx {
             match rx.try_recv() {
                 Ok(answer) => {
-                    self.mcat.list = Some(answer);
+                    // Keep a good cached catalogue if a background refresh failed.
+                    if answer.is_ok() || !matches!(&self.mcat.list, Some(Ok(_))) {
+                        self.mcat.list = Some(answer);
+                    }
                     self.mcat.rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.mcat.list = Some(Err("the catalogue's thread ended without an answer".to_owned()));
+                    if !matches!(&self.mcat.list, Some(Ok(_))) {
+                        self.mcat.list = Some(Err("the catalogue's thread ended without an answer".to_owned()));
+                    }
                     self.mcat.rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -145,7 +174,7 @@ impl App {
     /// Queries live GitHub or Forgejo/Gitea `/releases/latest` for all installed linked/catalog mods.
     pub(super) fn check_mod_updates(&mut self, installed: &[Looked], force: bool) {
         if force {
-            self.mcat.list = None;
+            self.reload_mcat();
             self.mcat.updates_checked = false;
         }
         if self.mcat.checking_updates || (self.mcat.updates_checked && !force) {
@@ -276,7 +305,89 @@ impl App {
         self.mod_pick_rx = Some(rx);
     }
 
+    pub(super) fn open_import_url_modal(&mut self) {
+        if self.picking() {
+            return;
+        }
+        self.mcat.import_url_modal = Some(ImportUrlModal { input: String::new(), error: None });
+    }
+
+    pub(super) fn show_import_url_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut modal) = self.mcat.import_url_modal.take() else { return };
+        let title = self.t("mcat_import_url_title").to_owned();
+        let note = self.t("mcat_import_url_note").to_owned();
+        let hint = self.t("mcat_link_hint").to_owned();
+        let bad = self.t("mcat_link_bad").to_owned();
+        let go_lbl = self.t("b_fetch_release").to_owned();
+        let cancel_lbl = self.t("b_cancel").to_owned();
+        let mut submit: Option<String> = None;
+        let mut close = false;
+        let frame = egui::Frame::new()
+            .fill(c::CARD)
+            .stroke(Stroke::new(1.0, c::CARD_LINE))
+            .corner_radius(CornerRadius::same(R_MD))
+            .inner_margin(egui::Margin::same(20));
+        let shown = egui::Modal::new(egui::Id::unique("mod_import_url"))
+            .frame(frame)
+            .backdrop_color(c::BACKDROP)
+            .show(ctx, |ui| {
+                let w = (ctx.content_rect().width() - 120.0).clamp(320.0, 520.0);
+                ui.set_width(w);
+                ui.label(RichText::new(&title).font(head_font(18.0)).color(c::TEXT));
+                ui.add_space(SP_XS);
+                ui.add(egui::Label::new(RichText::new(&note).font(desc()).color(c::SUB)).wrap());
+                ui.add_space(SP_SM);
+                let resp = ui.add_sized(
+                    vec2(ui.available_width(), CTL_H),
+                    egui::TextEdit::singleline(&mut modal.input).hint_text(&hint).font(body()).margin(vec2(10.0, 6.0)),
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    match modstore::parse_repo_input(&modal.input) {
+                        Some(repo) => submit = Some(repo),
+                        None => modal.error = Some(bad.clone()),
+                    }
+                }
+                if let Some(err) = &modal.error {
+                    ui.add_space(SP_XS);
+                    ui.label(RichText::new(err).font(desc()).color(c::WARN));
+                }
+                ui.add_space(SP_MD);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, &go_lbl, true, 0.0, 32.0).clicked() {
+                        match modstore::parse_repo_input(&modal.input) {
+                            Some(repo) => submit = Some(repo),
+                            None => modal.error = Some(bad.clone()),
+                        }
+                    }
+                    ui.add_space(SP_XS);
+                    if button(ui, &cancel_lbl, false, 96.0, 32.0).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if let Some(repo) = submit {
+            let catalog = self.mcat.list.as_ref().and_then(|l| l.as_ref().ok()).cloned().unwrap_or_default();
+            let (tx, rx) = channel();
+            std::thread::spawn(move || {
+                let res = modstore::inspect_repo_url(&repo, &catalog).map_err(|e| format!("{e:#}"));
+                let _ = tx.send(res);
+            });
+            self.mcat.url_inspect_rx = Some(rx);
+        } else if !close && !shown.should_close() {
+            self.mcat.import_url_modal = Some(modal);
+        }
+    }
+
     pub(super) fn poll_mod_pick(&mut self) {
+        if let Some(rx) = &self.mcat.url_inspect_rx
+            && let Ok(res) = rx.try_recv()
+        {
+            self.mcat.url_inspect_rx = None;
+            match res {
+                Ok(p) => self.ask_url_import(p),
+                Err(e) => self.say(fmt(self.t("mcat_import_url_failed"), &[&e]), Kind::Warning),
+            }
+        }
         if let Some(rx) = &self.mod_pick_rx
             && let Ok(picked) = rx.try_recv()
         {
@@ -301,6 +412,27 @@ impl App {
                 Ok(preview) => self.ask_local_import(preview),
                 Err(e) => self.say(fmt(self.t("mcat_local_failed"), &[&e]), Kind::Warning),
             }
+        }
+    }
+
+    fn ask_url_import(&mut self, p: modstore::UrlPreview) {
+        let mb = (p.asset_size as f64) / (1024.0 * 1024.0);
+        let size = if mb >= 0.1 { format!("{mb:.1} MB") } else { format!("{} KB", p.asset_size.div_ceil(1024)) };
+        let mut text = fmt(self.t("mcat_ask_url_import"), &[&p.name, &p.tag, &p.asset_name, &size, &p.repo]);
+        if p.catalog_match {
+            text = format!("{text}\n\n{}", fmt(self.t("mcat_ask_local_catalog_match"), &[&p.name, &p.repo]));
+        }
+        let entry = modstore::Entry {
+            id: p.id,
+            name: p.name,
+            repo: p.repo,
+            tag: p.tag,
+            ..modstore::Entry::default()
+        };
+        let labels = (self.t("b_install_anyway"), self.t("b_cancel"));
+        self.ask_careful(text, self.t("mcat_ask_unverified_detail"), Kind::Warning, Then::ModInstall(vec![(entry, true, true)]));
+        if let Some(d) = self.dialogs.back_mut() {
+            d.labels = Some(labels);
         }
     }
 
@@ -414,7 +546,7 @@ impl App {
         ui.label(RichText::new(self.t("mcat_installed_title")).strong().color(c::TEXT));
         ui.add_space(SP_XS);
         let list = self.mcat.list.as_ref().and_then(|l| l.as_ref().ok()).cloned().unwrap_or_default();
-        let busy = self.task.is_some() || !self.running.1.is_empty();
+        let busy = self.task.is_some() || self.playing_now();
         let due: Vec<(String, modstore::Entry, String, bool)> = installed
             .iter()
             .filter_map(|(r, _, _)| {
@@ -477,7 +609,10 @@ impl App {
                 continue;
             }
             let newer = newer_of(rec, &list, &self.mcat.live_tags);
-            let is_custom_linked = entry.is_none();
+            let list_loaded = self.mcat.list.as_ref().is_some_and(Result::is_ok);
+            let is_custom_linked = !rec.is_local()
+                && modstore::curated_of(&rec.id).is_none()
+                && (rec.repo.starts_with("https://") || !rec.name.is_empty() || (list_loaded && entry.is_none()));
             if newer.as_ref().is_some_and(|(_, _, past)| *past) && !is_custom_linked {
                 chips.push((self.t("mcat_chip_past_curated").to_owned(), c::WARN));
             }
@@ -571,7 +706,7 @@ impl App {
         ui.label(RichText::new(fmt(self.t("mcat_count"), &[&found.len().min(self.mcat.shown).to_string(), &found.len().to_string()])).font(desc()).color(c::SUB));
         ui.add_space(SP_XS);
         let busy = self.task.is_some();
-        let game_open = !self.running.1.is_empty();
+        let game_open = self.playing_now();
         let vise = self.has_cap(caps::VISE);
         let mut ask: Option<modstore::Entry> = None;
         for e in found.iter().take(self.mcat.shown) {

@@ -124,12 +124,15 @@ impl App {
         }
     }
 
-    /// Top header bar: compact brand mark + `CLANCY N.`, Search (Ctrl+K), Changed (N), Playtime,
-    /// Version / Update status button, and compact Language picker.
+    /// Top header bar (acts as the unified borderless window titlebar): compact brand mark +
+    /// `CLANCY N.`, draggable spacer, Search (Ctrl+K), Changed (N), Playtime, Version / Update
+    /// button, Language picker, and native-style Minimize / Maximize-Restore / Close controls.
     pub(super) fn header(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         self.refresh_changed(ctx);
         let rect = ui.max_rect();
         ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, c::CARD_LINE));
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let mut controls_left = rect.right();
         ui.horizontal_centered(|ui| {
             ui.add_space(14.0);
             let (mark_r, _) = ui.allocate_exact_size(vec2(16.0, 20.0), Sense::hover());
@@ -137,13 +140,70 @@ impl App {
             ui.add_space(4.0);
             ui.label(RichText::new("CLANCY N.").font(cond(12.5)).color(c::TEXT));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(12.0);
+                ui.spacing_mut().item_spacing.x = 0.0;
+                // Integrated window controls flush against the top-right edge.
+                let btn_sz = vec2(42.0, rect.height());
+                let (close_r, close_resp) = ui.allocate_exact_size(btn_sz, Sense::click());
+                close_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, self.t("win_close")));
+                if close_resp.hovered() {
+                    ui.painter().rect_filled(close_r, CornerRadius::ZERO, Color32::from_rgb(0xC4, 0x2B, 0x1C));
+                }
+                let x_col = if close_resp.hovered() { c::WHITE } else { c::NAV_TEXT };
+                let xc = close_r.center();
+                let xo = 5.0;
+                ui.painter().line_segment([pos2(xc.x - xo, xc.y - xo), pos2(xc.x + xo, xc.y + xo)], Stroke::new(1.3, x_col));
+                ui.painter().line_segment([pos2(xc.x + xo, xc.y - xo), pos2(xc.x - xo, xc.y + xo)], Stroke::new(1.3, x_col));
+                if close_resp.on_hover_text(self.t("win_close")).clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+
+                let (max_r, max_resp) = ui.allocate_exact_size(btn_sz, Sense::click());
+                let max_lbl = self.t(if maximized { "win_restore" } else { "win_max" });
+                max_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, max_lbl));
+                if max_resp.hovered() {
+                    ui.painter().rect_filled(max_r, CornerRadius::ZERO, c::NAV_HOVER);
+                }
+                let m_col = if max_resp.hovered() { c::TEXT } else { c::NAV_TEXT };
+                let mc = max_r.center();
+                if maximized {
+                    let back = Rect::from_center_size(pos2(mc.x + 1.5, mc.y - 1.5), vec2(8.0, 8.0));
+                    let front = Rect::from_center_size(pos2(mc.x - 1.5, mc.y + 1.5), vec2(8.0, 8.0));
+                    ui.painter().rect_stroke(back, CornerRadius::ZERO, Stroke::new(1.1, m_col), StrokeKind::Middle);
+                    ui.painter().rect_filled(front, CornerRadius::ZERO, if max_resp.hovered() { c::NAV_HOVER } else { c::HEADER });
+                    ui.painter().rect_stroke(front, CornerRadius::ZERO, Stroke::new(1.1, m_col), StrokeKind::Middle);
+                } else {
+                    let sq = Rect::from_center_size(mc, vec2(9.5, 9.5));
+                    ui.painter().rect_stroke(sq, CornerRadius::ZERO, Stroke::new(1.2, m_col), StrokeKind::Middle);
+                }
+                if max_resp.on_hover_text(max_lbl).clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                }
+
+                let (min_r, min_resp) = ui.allocate_exact_size(btn_sz, Sense::click());
+                min_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, self.t("win_min")));
+                if min_resp.hovered() {
+                    ui.painter().rect_filled(min_r, CornerRadius::ZERO, c::NAV_HOVER);
+                }
+                let nc = min_r.center();
+                ui.painter().line_segment(
+                    [pos2(nc.x - 5.0, nc.y + 0.5), pos2(nc.x + 5.0, nc.y + 0.5)],
+                    Stroke::new(1.2, if min_resp.hovered() { c::TEXT } else { c::NAV_TEXT }),
+                );
+                if min_resp.on_hover_text(self.t("win_min")).clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+
+                // Subtle divider between window controls and launcher header actions.
+                let (div_r, _) = ui.allocate_exact_size(vec2(1.0, 18.0), Sense::hover());
+                ui.painter().vline(div_r.center().x, div_r.y_range(), Stroke::new(1.0, c::CARD_LINE));
+                ui.add_space(10.0);
+
                 // Compact language dropdown.
                 let mut lang_value = self.lang.code().to_owned();
                 let langs: Vec<String> = Lang::ALL.iter().map(|l| l.code().to_owned()).collect();
                 let names: Vec<String> = Lang::ALL.iter().map(|l| l.name().to_owned()).collect();
                 let prev = lang_value.clone();
-                egui::ComboBox::from_id_salt("hdr_lang")
+                let lang_r = egui::ComboBox::from_id_salt("hdr_lang")
                     .selected_text(self.lang.name())
                     .width(96.0)
                     .show_ui(ui, |ui| {
@@ -151,6 +211,7 @@ impl App {
                             ui.selectable_value(&mut lang_value, val.clone(), label);
                         }
                     });
+                controls_left = controls_left.min(lang_r.response.rect.left());
                 if lang_value != prev {
                     self.s.set("ui_language", lang_value.as_str());
                     self.lang = App::lang_of(&lang_value);
@@ -172,6 +233,7 @@ impl App {
                         .stroke(Stroke::NONE)
                         .corner_radius(CornerRadius::same(R_SM)),
                 );
+                controls_left = controls_left.min(ver_btn.rect.left());
                 if ver_btn.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     if has_new {
                         self.page = SETTINGS;
@@ -190,6 +252,7 @@ impl App {
                         .stroke(Stroke::NONE)
                         .corner_radius(CornerRadius::same(R_SM)),
                 );
+                controls_left = controls_left.min(pt_btn.rect.left());
                 if pt_btn.on_hover_text(self.t("playtime_tip")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     self.show_playtime_history = true;
                 }
@@ -203,6 +266,7 @@ impl App {
                         .stroke(Stroke::NONE)
                         .corner_radius(CornerRadius::same(R_SM)),
                 );
+                controls_left = controls_left.min(chg_btn.rect.left());
                 if chg_btn.on_hover_text(self.t("chg_tip")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     self.open_changed_panel(ctx);
                 }
@@ -215,11 +279,60 @@ impl App {
                         .stroke(Stroke::NONE)
                         .corner_radius(CornerRadius::same(R_SM)),
                 );
+                controls_left = controls_left.min(search_btn.rect.left());
                 if search_btn.on_hover_text(self.t("search_tip")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     self.open_search(ctx);
                 }
             });
         });
+        // Brand + empty header space acts as a native draggable titlebar.
+        let drag_right = (controls_left - 8.0).max(rect.left() + 120.0);
+        let drag_rect = Rect::from_min_max(rect.min, pos2(drag_right, rect.bottom()));
+        let drag = ui.interact(drag_rect, ui.scope_id().with("titlebar_drag"), Sense::click_and_drag());
+        if drag.drag_started_by(egui::PointerButton::Primary) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+        if drag.double_clicked_by(egui::PointerButton::Primary) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+        }
+    }
+
+    /// Subtle 1px outer border and invisible 6px edge resize handles for the borderless window
+    /// when not maximized.
+    pub(super) fn window_frame_edges(&self, ctx: &egui::Context) {
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        if maximized {
+            return;
+        }
+        let screen = ctx.content_rect();
+        let border = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("win_border")));
+        border.rect_stroke(screen.shrink(0.5), CornerRadius::ZERO, Stroke::new(1.0, c::CARD_LINE), StrokeKind::Inside);
+        if !self.dialogs.is_empty() || egui::Popup::is_any_open(ctx) {
+            return;
+        }
+        let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else { return };
+        let edge = 6.0;
+        let left = pos.x <= screen.left() + edge;
+        let right = pos.x >= screen.right() - edge;
+        let top = pos.y <= screen.top() + edge;
+        let bottom = pos.y >= screen.bottom() - edge;
+        let dir = match (left, right, top, bottom) {
+            (true, _, true, _) => Some((egui::ResizeDirection::NorthWest, egui::CursorIcon::ResizeNwSe)),
+            (_, true, true, _) => Some((egui::ResizeDirection::NorthEast, egui::CursorIcon::ResizeNeSw)),
+            (true, _, _, true) => Some((egui::ResizeDirection::SouthWest, egui::CursorIcon::ResizeNeSw)),
+            (_, true, _, true) => Some((egui::ResizeDirection::SouthEast, egui::CursorIcon::ResizeNwSe)),
+            (true, _, _, _) => Some((egui::ResizeDirection::West, egui::CursorIcon::ResizeHorizontal)),
+            (_, true, _, _) => Some((egui::ResizeDirection::East, egui::CursorIcon::ResizeHorizontal)),
+            (_, _, true, _) => Some((egui::ResizeDirection::North, egui::CursorIcon::ResizeVertical)),
+            (_, _, _, true) => Some((egui::ResizeDirection::South, egui::CursorIcon::ResizeVertical)),
+            _ => None,
+        };
+        if let Some((resize_dir, cursor)) = dir {
+            ctx.set_cursor_icon(cursor);
+            if ctx.input(|i| i.pointer.primary_pressed()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(resize_dir));
+            }
+        }
     }
 
     /// Slim progress strip shown directly above the bottom navigation bar while a task or shader
@@ -228,6 +341,7 @@ impl App {
         let rect = ui.max_rect();
         ui.painter().hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, c::CARD_LINE));
         let mut skip = false;
+        let mut stop_compile = false;
         let left = rect.left() + 18.0;
         let mut bar_frac = None;
         let text = if let Some(task) = &self.task {
@@ -246,13 +360,20 @@ impl App {
             ui.label(RichText::new(text).font(small()).color(c::TEXT));
             if let Some(p) = &self.preparing {
                 let stop_none = p.stop.is_none();
+                let show_skip = p.then_play;
                 let tip = self.t(if p.native { "eng_skip_tip" } else { "prep_skip_tip" });
-                let label = self.t("b_skip");
+                let skip_label = self.t("b_skip");
+                let stop_label = self.t("b_stop_compile");
+                let stop_tip = self.t("stop_compile_tip");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(16.0);
-                    ui.add_enabled_ui(stop_none, |ui| {
-                        skip = button(ui, label, false, 0.0, 24.0).on_hover_text(tip).clicked();
-                    });
+                    stop_compile = button(ui, stop_label, false, 0.0, 24.0).on_hover_text(stop_tip).clicked();
+                    if show_skip {
+                        ui.add_space(6.0);
+                        ui.add_enabled_ui(stop_none, |ui| {
+                            skip = button(ui, skip_label, false, 0.0, 24.0).on_hover_text(tip).clicked();
+                        });
+                    }
                 });
             }
         });
@@ -260,7 +381,9 @@ impl App {
             let bar = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 3.0), pos2(rect.left() + rect.width() * frac.clamp(0.0, 1.0), rect.bottom()));
             ui.painter().rect_filled(bar, CornerRadius::ZERO, c::ACCENT);
         }
-        if skip {
+        if stop_compile {
+            self.cancel_prepare();
+        } else if skip {
             self.skip_prepare();
         }
     }
@@ -283,7 +406,7 @@ impl App {
 
         // Full-height crimson PLAY button.
         let preparing = self.preparing.as_ref().is_some_and(|p| !p.behind);
-        let ending = !self.running.1.is_empty() && self.preparing.is_none();
+        let ending = self.playing_now();
         let play_label = if ending {
             self.t("end_game")
         } else if self.task.is_some() || preparing {
@@ -411,7 +534,7 @@ mod tests {
         for lang in [Lang::En, Lang::Pt] {
             app.lang = lang;
             app.opts.cat = Some((lang, None));
-            for (w, h) in [(860.0, 560.0), (1140.0, 720.0), (1280.0, 760.0)] {
+            for (w, h) in [(860.0, 560.0), (1140.0, 720.0), (1280.0, 760.0), (1920.0, 1080.0)] {
                 let _ = shell(&mut app, &ctx, w, h);
                 let nodes = shell(&mut app, &ctx, w, h);
                 let tabs: Vec<Rect> = NAV_ORDER

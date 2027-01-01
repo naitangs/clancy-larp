@@ -417,6 +417,60 @@ pub fn repo_page_url(repo: &str) -> Option<String> {
     }
 }
 
+/// Preview of a mod fetched by repository URL (GitHub or Forgejo/Gitea) before downloading.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UrlPreview {
+    pub id: String,
+    pub name: String,
+    pub repo: String,
+    pub tag: String,
+    pub asset_name: String,
+    pub asset_size: u64,
+    pub catalog_match: bool,
+}
+
+/// Inspects the latest release of a user-provided GitHub or Forgejo/Gitea repository link
+/// (verifying that an installable asset and a published SHA-256 exist) without downloading it.
+pub fn inspect_repo_url(repo_raw: &str, catalog: &[Entry]) -> Result<UrlPreview> {
+    let repo = parse_repo_input(repo_raw).context("invalid repository link")?;
+    let (id, name, repo, catalog_match) = match catalog.iter().find(|e| {
+        !e.incompatible
+            && !e.redundant
+            && (e.repo.eq_ignore_ascii_case(&repo)
+                || repo_page_url(&e.repo).as_deref().is_some_and(|u| u.eq_ignore_ascii_case(&repo)))
+    }) {
+        Some(e) => (e.id.clone(), e.name.clone(), e.repo.clone(), true),
+        None => {
+            let (_, slug) = split_forge(&repo).context("invalid repository link")?;
+            let repo_name = slug.rsplit('/').next().unwrap_or(&slug);
+            (slug_id(repo_name), display_title(repo_name), repo, false)
+        }
+    };
+    let release_json = clancy_net::text(&release_url(&repo, None)).context("could not fetch latest release")?;
+    let release = read_release(&release_json, &repo).context("the release answer could not be read")?;
+    let asset = pick_asset(&release, None).context("the release has no file the launcher installs (a .zip, or a .asi or .dll)")?;
+    if asset.size > ASSET_MOST {
+        bail!("{} is {} MB, more than the launcher takes", asset.name, asset.size >> 20);
+    }
+    if !safe_rel(&asset.name) || asset.name.contains('/') {
+        bail!("a file name the launcher does not take: {}", asset.name);
+    }
+    if asset.sha256.is_none() {
+        let sums = sums_asset(&release).context("the release publishes no SHA-256 of its file: not installed")?;
+        let sums_text = clancy_net::text(&sums.url)?;
+        sum_of(&sums_text, &asset.name).context("the release's checksums do not name its file: not installed")?;
+    }
+    Ok(UrlPreview {
+        id,
+        name,
+        repo,
+        tag: release.tag.clone(),
+        asset_name: asset.name.clone(),
+        asset_size: asset.size,
+        catalog_match,
+    })
+}
+
 /// Checks `<repo>/releases/latest` via HTTP redirect first (no API rate-limit cost), falling back
 /// to the GitHub or Forgejo/Gitea JSON API if needed.
 pub fn latest_release_tag(repo: &str) -> Option<String> {
@@ -1211,6 +1265,7 @@ pub fn prepare_with(home: &Path, mods: &Path, entry: &Entry, use_latest: bool, a
         declared = members.iter().map(|m| (m.name.clone(), m.size)).collect();
         ready.plan = match curated {
             Some(c) => plan_curated(&members, c),
+            None if allow_untracked => plan_local(&members),
             None => plan(&members),
         }
         .map_err(anyhow::Error::msg)?;
@@ -2468,5 +2523,18 @@ mod tests {
         let tag = latest_release_tag("https://git.gtahub.st/seven/homestead").expect("tag from git.gtahub.st");
         assert!(tag.starts_with('v'), "unexpected tag: {tag}");
         eprintln!("git.gtahub.st/seven/homestead latest = {tag}");
+    }
+
+    #[test]
+    #[ignore]
+    fn live_inspect_gtahub_homestead_url() {
+        let p = inspect_repo_url("https://git.gtahub.st/seven/homestead", &[]).expect("inspect gtahub");
+        assert_eq!(p.id, "homestead");
+        assert_eq!(p.name, "Homestead");
+        assert_eq!(p.repo, "https://git.gtahub.st/seven/homestead");
+        assert!(p.tag.starts_with('v'));
+        assert!(p.asset_name.ends_with(".zip") && !p.asset_name.contains("pengvin"));
+        assert!(!p.catalog_match);
+        eprintln!("inspect_repo_url = {p:?}");
     }
 }

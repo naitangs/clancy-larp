@@ -1119,6 +1119,11 @@ impl App {
         slot.as_ref().map(|(_, all)| all.clone()).unwrap_or_default()
     }
 
+    /// Whether the actual game (not shader/pipeline compilation or a benchmark) is currently running.
+    pub(super) fn playing_now(&self) -> bool {
+        !self.running.1.is_empty() && self.preparing.is_none() && !self.benchmarking()
+    }
+
     /// This folder's game running (only its own: a game started from another folder uses its
     /// own files, see [`paths::game_processes_of`]).
     fn game_running_here(&self) -> bool {
@@ -1138,7 +1143,7 @@ impl App {
 
     /// A folder or a file dialog is open (on a thread of its own): only one at a time.
     fn picking(&self) -> bool {
-        self.folder_rx.is_some() || self.settings_rx.is_some() || self.neural_pick_rx.is_some() || self.mod_pick_rx.is_some() || self.mod_inspect_rx.is_some()
+        self.folder_rx.is_some() || self.settings_rx.is_some() || self.neural_pick_rx.is_some() || self.mod_pick_rx.is_some() || self.mod_inspect_rx.is_some() || self.mcat.busy_url_inspect()
     }
 
     /// Neural rendering's files here, read on a thread where not yet (and again after its work).
@@ -3064,8 +3069,8 @@ impl App {
     }
 
     /// That has ended: written down where nothing is missing; PLAY goes on whatever came of it (its game's menu makes the likeliest).
-    fn compile_ended(&mut self, ctx: &egui::Context, code: Option<i32>, p: (bool, bool)) {
-        let (then_play, behind) = p;
+    fn compile_ended(&mut self, ctx: &egui::Context, code: Option<i32>, p: (bool, bool, bool)) {
+        let (then_play, behind, stopped) = p;
         let alone = !then_play && !behind;
         if code == Some(0)
             && let Some(layer) = &self.root.layer
@@ -3075,9 +3080,9 @@ impl App {
         }
         if then_play {
             self.play(ctx, if behind { 0 } else { 10 });
-        } else if alone && code == Some(0) {
+        } else if alone && code == Some(0) && !stopped {
             self.say(self.t("m_native_prepared"), Kind::Info);
-        } else if alone && code != Some(preload::EXIT_STOPPED) {
+        } else if alone && !stopped && code != Some(preload::EXIT_STOPPED) {
             let code = code.map_or_else(|| "?".to_owned(), |c| format!("{c:#x}"));
             self.say(fmt(self.t("m_prepare_failed"), &[&code]), Kind::Warning);
         }
@@ -3421,6 +3426,21 @@ impl App {
     /// The footer's Skip: a `clancy.exe` that takes a stop is asked to (it keeps what it made, and is
     /// ended if it has not left in [`STOP_GRACE`]); another is ended at once. Not kept as prepared (but
     /// where it had already finished): the next PLAY offers it again. PLAY, if it came from there, goes on once it has left.
+    /// Stops shader/pipeline compilation without launching the game. Clicking a second time while
+    /// waiting for a graceful stop terminates the process immediately.
+    pub(super) fn cancel_prepare(&mut self) {
+        let Some(p) = &mut self.preparing else { return };
+        p.then_play = false;
+        if p.stop.is_some() {
+            p.end();
+            return;
+        }
+        p.stop = Some(std::time::Instant::now());
+        if !(p.told && preload::ask_stop(&p.logs).is_ok()) {
+            p.end();
+        }
+    }
+
     fn skip_prepare(&mut self) {
         let Some(p) = &mut self.preparing else { return };
         if p.stop.is_some() {
@@ -3453,10 +3473,11 @@ impl App {
         }
         if p.compiles {
             // (A Skip is no crash. One behind a game is not counted at all.)
-            if p.stop.is_some() && !p.behind && let Some(layer) = &self.root.layer {
+            let stopped = p.stop.is_some();
+            if stopped && !p.behind && let Some(layer) = &self.root.layer {
                 engine::skipped_compile(layer);
             }
-            let how = (p.then_play, p.behind);
+            let how = (p.then_play, p.behind, stopped);
             drop(p);
             self.compile_ended(ctx, code, how);
             ctx.request_repaint();
@@ -4170,7 +4191,7 @@ impl App {
             self.running = (Some(std::time::Instant::now()), paths::game_processes_of(&layer.exe));
         }
         self.playtime.tick(
-            !self.running.1.is_empty(),
+            self.playing_now(),
             crate::playtime::path(&self.s, self.root.layer.as_ref()),
             std::time::Instant::now(),
         );
@@ -4187,7 +4208,7 @@ impl App {
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
         let keys_busy = self.caps_rx.is_some() || self.keys.rx.is_some() || self.keys.write.is_some();
-        if keys_busy || self.int8_wait || self.reco_wait.is_some() || self.task.is_some() || !self.queued.is_empty() || matches!(self.check, Check::Checking { .. }) || self.versions.rx.is_some() || self.int8_pending.is_some() || self.clean_size_rx.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.settings_rx.is_some() || self.mod_pick_rx.is_some() || self.mod_inspect_rx.is_some() || self.mcat.checking_updates() || self.tdr.1.is_some() || self.preparing.is_some() || self.prep.status_rx.is_some() || self.prep.key_rx.is_some() {
+        if keys_busy || self.int8_wait || self.reco_wait.is_some() || self.task.is_some() || !self.queued.is_empty() || matches!(self.check, Check::Checking { .. }) || self.versions.rx.is_some() || self.int8_pending.is_some() || self.clean_size_rx.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.settings_rx.is_some() || self.mod_pick_rx.is_some() || self.mod_inspect_rx.is_some() || self.mcat.busy_url_inspect() || self.mcat.checking_updates() || self.tdr.1.is_some() || self.preparing.is_some() || self.prep.status_rx.is_some() || self.prep.key_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
@@ -4664,7 +4685,7 @@ impl App {
                 self.home_stage(ui, moved);
             } else {
                 let avail_w = stage.width();
-                let cat_w = if avail_w >= 880.0 { 244.0 } else { 200.0 };
+                let cat_w = if avail_w >= 1400.0 { 260.0 } else if avail_w >= 880.0 { 244.0 } else { 200.0 };
                 let left_rect = Rect::from_min_size(stage.min, vec2(cat_w, stage.height()));
                 let right_rect = Rect::from_min_max(pos2(stage.left() + cat_w, stage.top()), stage.max);
                 // Left category column over the translucent skyline.
@@ -4729,12 +4750,20 @@ impl App {
                                 area = area.vertical_scroll_offset(0.0);
                             }
                             area.show(ui, |ui| {
-                                egui::Frame::new()
-                                    .inner_margin(egui::Margin { left: 0, right: 18, top: 4, bottom: 20 })
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width().clamp(320.0, CONTENT_W));
+                                let avail = (ui.available_width() - 18.0).max(320.0);
+                                let content_w = avail.min(960.0);
+                                let side_pad = ((avail - content_w) * 0.5).max(0.0);
+                                ui.horizontal(|ui| {
+                                    if side_pad > 0.0 {
+                                        ui.add_space(side_pad);
+                                    }
+                                    ui.vertical(|ui| {
+                                        ui.set_width(content_w);
+                                        ui.add_space(4.0);
                                         self.draw_page(ui);
+                                        ui.add_space(20.0);
                                     });
+                                });
                             });
                         });
                 });
@@ -4786,7 +4815,7 @@ impl eframe::App for App {
         let enter = self.keys(&ctx);
         // Top header bar (brand, Search, Changed, Playtime, Version/Update, Language),
         // bottom navigation bar + full-height PLAY button, optional progress strip when busy.
-        egui::Panel::top("header").exact_size(40.0).frame(egui::Frame::new().fill(c::HEADER)).show(ui, |ui| self.header(ui, &ctx));
+        egui::Panel::top("header").exact_size(42.0).frame(egui::Frame::new().fill(c::HEADER)).show(ui, |ui| self.header(ui, &ctx));
         egui::Panel::bottom("footer").exact_size(84.0).frame(egui::Frame::new().fill(c::BASE)).show(ui, |ui| self.footer(ui, &ctx));
         if self.task.is_some() || self.preparing.is_some() {
             egui::Panel::bottom("progress_strip").exact_size(36.0).frame(egui::Frame::new().fill(c::HEADER)).show(ui, |ui| self.progress_strip(ui));
@@ -4806,6 +4835,7 @@ impl eframe::App for App {
         }
         if self.mcat.linking() && self.dialogs.is_empty() {
             self.show_mod_link_modal(&ctx);
+            self.show_import_url_modal(&ctx);
         }
         self.show_search(&ctx);
         self.show_changed(&ctx);
@@ -4816,6 +4846,7 @@ impl eframe::App for App {
         if self.s != self.saved {
             self.save_choices();
         }
+        self.window_frame_edges(&ctx);
     }
 }
 
@@ -7221,6 +7252,39 @@ mod tests {
         app.skip_prepare();
         assert_eq!(words(&app), (app.t("prep_stopping").to_owned(), None));
         drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn playtime_does_not_tick_while_compiling_shaders() {
+        let (dir, mut app) = folder("playtime-compile");
+        let run = FakeRun::default();
+        app.preparing = Some(Preparing::new(Box::new(run), false, preload::Prepared::default(), true, dir.join("logs")));
+        app.running = (Some(std::time::Instant::now()), vec![1234]);
+        assert!(!app.playing_now());
+        app.playtime.tick(app.playing_now(), None, std::time::Instant::now());
+        assert_eq!(app.playtime.snapshot(std::time::Instant::now()).session_secs, None);
+        app.preparing = None;
+        assert!(app.playing_now());
+        app.playtime.tick(app.playing_now(), None, std::time::Instant::now());
+        assert!(app.playtime.snapshot(std::time::Instant::now()).session_secs.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_prepare_clears_then_play_and_stops_compilation() {
+        let (dir, mut app) = folder("cancel-prepare");
+        let logs = dir.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let run = FakeRun::default();
+        app.preparing = Some(Preparing::new(Box::new(run.clone()), true, preload::Prepared::default(), true, logs));
+        app.cancel_prepare();
+        let p = app.preparing.as_ref().unwrap();
+        assert!(!p.then_play, "cancel must never launch the game afterward");
+        assert!(p.stop.is_some(), "stop timestamp recorded");
+        // Second click forces immediate termination.
+        app.cancel_prepare();
+        assert!(run.killed(), "second cancel click forces immediate stop");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
