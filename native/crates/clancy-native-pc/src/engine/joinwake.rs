@@ -461,6 +461,11 @@ fn acts_on(main: u32, tid: u32) -> bool {
     main != 0 && main == tid
 }
 
+/// Whether it is asked for: then it stands at the beginning of the two waits.
+pub(super) fn wanted() -> bool {
+    requested() != Mode::Off
+}
+
 pub(super) type WaitThunk = unsafe extern "system" fn(usize) -> u32;
 
 pub(super) fn descriptor_wait_requested() -> bool {

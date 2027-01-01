@@ -52,7 +52,7 @@ const KNOWN_ENDS: [(usize, &str); 4] = [
 /// Where the engine reads what is not there, and why (no stop of its own; `engine/entry_type.rs` has the rest).
 const NO_TYPE: (usize, &str) = (0x56_EDAB, "a pack of the game holds a file of no known type; it is damaged, or not the original one");
 
-/// What the log says of an end at `at`: why, if that is known, and where. (What was in the registers is in `crashes.log`.)
+/// What the log says of an end at `at`: why, if that is known, and where. (What was in the registers and who called is said after it.)
 fn ends_here(at: usize, base: usize) -> String {
     let place = at.wrapping_sub(base);
     match KNOWN_ENDS.iter().find(|stop| stop.0 == place) {
@@ -77,7 +77,13 @@ fn crashed(at: usize) {
     if STOOD_STILL.contains(&at.wrapping_sub(super::base())) {
         within(Duration::from_secs(4), stood_still);
     } else {
-        within(Duration::from_secs(4), move || tracing::error!("{}", ends_here(at, super::base())));
+        within(Duration::from_secs(4), move || {
+            tracing::error!("{}", ends_here(at, super::base()));
+            // (No error: the launcher tells the player the last one of those.)
+            if let Some(calls) = clancy_native_loader::calls_of_the_crash() {
+                tracing::warn!("in the registers then: {calls}");
+            }
+        });
         if let Some(pipeline) = crate::render::being_set() {
             // SAFETY: this thread waits here, in its crash. (Should that take too long, the process is over soon after.)
             within(Duration::from_secs(4), move || tracing::error!("this thread was setting a pipeline in a list: {}", unsafe { pipeline.words() }));

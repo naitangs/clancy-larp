@@ -1185,7 +1185,7 @@
     "look.start.ram_trim.label": "Riduzione della RAM",
     "look.start.ray_reconstruction.about": "Attivo: DLSS Ray Reconstruction ripulisce riflessi e luci in ray tracing. Schede NVIDIA RTX con upscaling DLSS e ray tracing attivi. Predefinito disattivo. Ha effetto al prossimo avvio.",
     "look.start.ray_reconstruction.label": "Ray Reconstruction (DLSS)",
-    "look.start.ray_tracing.about": "Luce, ombre e riflessi del titolo. Hardware: sui core di ray tracing della scheda. Software: in questa build uguale all’hardware. Off: nessuna struttura della scena viene costruita, per schede più deboli; stima della luce, stima dei riflessi e luce degli specchi li sostituiscono. Effetto al prossimo avvio.",
+    "look.start.ray_tracing.about": "Luce, ombre e riflessi creati con veri raggi. Hardware: con i core di ray tracing della scheda, immagine completa. Software: senza raggi; luce e riflessi sono stimati da ciò che è sullo schermo. Risparmia memoria della scheda, immagine più semplice. Disattivato: il più leggero; si stima solo la luce e i riflessi sono i più semplici. Vale dal prossimo avvio.",
     "look.start.ray_tracing.hardware": "hardware",
     "look.start.ray_tracing.label": "Ray tracing",
     "look.start.ray_tracing.software": "software",

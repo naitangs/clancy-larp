@@ -172,7 +172,7 @@ impl App {
         });
     }
 
-    /// Modal displaying every status check (`status_rows()`) plus quick game configuration.
+    /// Modal displaying every status check (`status_rows()`).
     pub(super) fn show_home_checks(&mut self, ctx: &egui::Context) {
         let mut close = false;
         let frame = egui::Frame::new()
@@ -194,7 +194,6 @@ impl App {
                         ui.set_width(ui.available_width());
                         self.status_open = true;
                         self.status_group(ui);
-                        self.page_game(ui);
                     });
                 ui.add_space(12.0);
                 ui.allocate_ui_with_layout(vec2(ui.available_width(), 34.0), Layout::right_to_left(Align::Center), |ui| {
@@ -218,7 +217,6 @@ impl App {
         }
         // The whole status under the block (its first lines are in the block when PLAY lacks one).
         self.status_group(ui);
-        self.page_game(ui);
     }
 
     /// Home's top: the brand's block, one flat dark red, the mark faded behind. It answers "can I

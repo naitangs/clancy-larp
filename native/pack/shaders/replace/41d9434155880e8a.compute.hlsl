@@ -156,6 +156,7 @@ static const uint _138[1188] = { 1065353216u, 0u, 0u, 0u, 1065353216u, 0u, 0u, 0
 
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
+#include "heap_atomics.hlsli"
 // The host top level of structure view 0 (table at root parameter 1, +0x80: sites 1 and 2).
 RaytracingAccelerationStructure scene0 : register(t248, space1);
 // The host top level of structure view 1 (table at root parameter 1, +0xE0: site 3).
@@ -8544,7 +8545,7 @@ void comp_main()
                     uint _15807 = _15788 * 4u;
                     uint tl_169_352 = table_lists.Load<uint>(((((_169 + 352u) >> 5u) << 2u) >> 2u) * 4 + 0);
                     uint s_169_352 = min(tl_169_352, NULL_SLOT);
-                    RWByteAddressBuffer h_RWByteAddressBuffer_169_352 = heap_RWByteAddressBuffer(s_169_352);
+                    HEAP_ATOMICS_VIEW h_RWByteAddressBuffer_169_352 = HEAP_ATOMICS(heap_RWByteAddressBuffer, s_169_352);
                     uint sh_169_352 = view_shifts.Load<uint>((min((min(tl_169_352, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0);
                     uint _15821 = _15807 + sh_169_352;
                     uint _15829;
@@ -8590,7 +8591,7 @@ void comp_main()
                     uint _15868 = _15849 * 4u;
                     uint tl_169_480 = table_lists.Load<uint>(((((_169 + 480u) >> 5u) << 2u) >> 2u) * 4 + 0);
                     uint s_169_480 = min(tl_169_480, NULL_SLOT);
-                    RWByteAddressBuffer h_RWByteAddressBuffer_169_480 = heap_RWByteAddressBuffer(s_169_480);
+                    HEAP_ATOMICS_VIEW h_RWByteAddressBuffer_169_480 = HEAP_ATOMICS(heap_RWByteAddressBuffer, s_169_480);
                     uint sh_169_480 = view_shifts.Load<uint>((min((min(tl_169_480, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0);
                     uint _15882 = _15868 + sh_169_480;
                     uint _15890;

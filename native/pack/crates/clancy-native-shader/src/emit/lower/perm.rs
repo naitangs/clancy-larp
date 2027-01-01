@@ -31,11 +31,56 @@ fn byte(pick: u32) -> Byte {
 }
 
 impl Lower<'_> {
+    /// [`Self::perm_constant`] with each byte a field of its own: nothing where all move by one distance or one repeats a sign, for no byte swap is
+    /// seen in those.
+    fn bytes_apart(&mut self, a: V, b: V, sel: u32) -> Option<V> {
+        let (mut moves, mut ones, mut all) = (Vec::new(), 0u32, Vec::new());
+        for at in 0..4u32 {
+            match byte(sel >> (8 * at) & 0xFF) {
+                Byte::Data(src, from) => {
+                    all.push((at, src, from));
+                    moves.push((src, at as i32 - from as i32));
+                }
+                Byte::Sign(..) => return None,
+                Byte::Zero => {}
+                Byte::Ones => ones |= 0xFF << (8 * at),
+            }
+        }
+        moves.dedup();
+        if moves.len() < 2 {
+            return None;
+        }
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let eight = self.s.m.i32(8);
+        let mut sum = (ones != 0).then(|| self.s.m.i32(ones));
+        for (at, src, from) in all {
+            // Ubfe(width, offset, value)
+            let offset = self.s.m.i32(8 * from);
+            let mut field = self.s.op(c, "tertiary.i32", Attr::ReadNone, i32t, 52, &[eight, offset, if src { a } else { b }]);
+            if at > 0 {
+                let up = self.s.m.i32(8 * at);
+                field = self.s.m.bin(c, Bin::Shl, field, up);
+            }
+            sum = Some(match sum {
+                Some(sum) => self.s.m.bin(c, Bin::Or, sum, field),
+                None => field,
+            });
+        }
+        sum
+    }
+
     /// `v_perm_b32` with selector `sel` known at translation time: result bytes coming from the
     /// same source moved by the same distance become one shift and one mask (omitted when the shift
     /// already clears every other bit), sign bytes of one source become one arithmetic shift and
     /// a mask (omitted for `0xFFFF_FFFF`), and `0xFF` bytes fold into one constant.
+    /// On an Intel card bytes moved by several distances are taken one by one ([`Self::bytes_apart`]).
     pub(super) fn perm_constant(&mut self, a: V, b: V, sel: u32) -> V {
+        if super::super::bytes_apart()
+            && let Some(v) = self.bytes_apart(a, b, sel)
+        {
+            return v;
+        }
         let c = self.cur;
         // (source, left shift in bits, negative right) -> result bit mask
         let mut moves: Vec<(bool, i32, u32)> = Vec::new();

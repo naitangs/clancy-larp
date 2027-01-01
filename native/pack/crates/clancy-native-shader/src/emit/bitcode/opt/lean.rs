@@ -2,7 +2,7 @@
 //! the programs get shorter (`NOTICE.md` says whose it is). Clancy's own renderer does not run it: its programs are as they were.
 //!
 //! Not all of it is exact. [`Module::lean_simplify_legacy_muls`] does not see an infinity a program reads from memory, nor one made more
-//! than some steps before the product, and float arithmetic is folded as `fast` lets it be. What it takes for granted of the host's lists
+//! than some steps before the product (but in the programs of `emit::whole_products`), and float arithmetic is folded as `fast` lets it be. What it takes for granted of the host's lists
 //! of views (`is_heap_view_offset`): a short address ends below `CONSTANTS_REACH`.
 //!
 //! Its methods begin with `lean_`, for `opt` has most of the same names. Left out: what it does for AMD, and its switches (each stands as
@@ -10280,6 +10280,8 @@ impl Module {
     }
 
     fn lean_simplify_legacy_muls(&mut self) -> bool {
+        // (Then a factor is finite only where it is seen to be.)
+        let whole = crate::emit::whole_products();
         let reached = self.lean_reached();
         let mut protected = vec![false; self.insts.len()];
         let mut seeds: Vec<V> = Vec::new();
@@ -10452,8 +10454,8 @@ impl Module {
                     continue;
                 };
                 let bdepth = if nextgen_codegen() { 8 } else { 6 };
-                let a_fin = self.lean_bounded(a, bdepth).is_some() || !self.lean_may_be_non_finite(a, 4);
-                let b_fin = self.lean_bounded(b_op, bdepth).is_some() || !self.lean_may_be_non_finite(b_op, 4);
+                let is_finite = |v: V| self.lean_bounded(v, bdepth).is_some() || !whole && !self.lean_may_be_non_finite(v, 4);
+                let (a_fin, b_fin) = (is_finite(a), is_finite(b_op));
 
                 if let Some(&Op::Bin(Bin::Or, c1, c2)) = self.lean_op_of(cond)
                     && let (Some(x1), Some(x2)) = (match_oeq_zero(self, c1), match_oeq_zero(self, c2))

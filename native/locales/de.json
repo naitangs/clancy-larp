@@ -1188,7 +1188,7 @@
     "look.start.ram_trim.label": "RAM-Trimmen",
     "look.start.ray_reconstruction.about": "An: DLSS Ray Reconstruction glättet raytracing-Spiegelungen und -Licht. NVIDIA-RTX-Karten mit DLSS-Hochskalierung und Raytracing an. Standard aus. Wirkt beim nächsten Start.",
     "look.start.ray_reconstruction.label": "Ray Reconstruction (DLSS)",
-    "look.start.ray_tracing.about": "Licht, Schatten und Spiegelungen des Titels. Hardware: auf den Raytracing-Kernen der Karte. Software: in diesem Build wie Hardware. Aus: keine Szenenstrukturen werden gebaut, für schwächere Karten; Lichtschätzung, Reflexionsschätzung und Spiegellicht springen ein. Wirkt ab dem nächsten Start.",
+    "look.start.ray_tracing.about": "Licht, Schatten und Spiegelungen aus echten Strahlen. Hardware: mit den Raytracing-Kernen der Karte, volles Bild. Software: keine Strahlen; Licht und Spiegelungen werden aus dem Bildschirminhalt geschätzt. Spart Grafikspeicher, das Bild ist einfacher. Aus: am leichtesten; nur das Licht wird geschätzt, Spiegelungen sind am einfachsten. Gilt ab dem nächsten Start.",
     "look.start.ray_tracing.hardware": "Hardware",
     "look.start.ray_tracing.label": "Raytracing",
     "look.start.ray_tracing.software": "Software",

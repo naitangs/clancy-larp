@@ -43,10 +43,14 @@ pub struct Card {
     pub lanes: u32,
     /// It traces rays out of ordinary programs (DXR 1.1). Else no program for it does: every ray hits nothing.
     pub rays: bool,
+    /// It has barycentrics (`emit::set_host_barycentrics`): Intel's Arc A series has none.
+    pub barycentrics: bool,
 }
 
 /// The end of the word for a card without rays.
 const NO_RAYS: &str = "-without-rays";
+/// And before that for one without barycentrics.
+pub const NO_BARYCENTRICS: &str = "-without-barycentrics";
 /// What stands behind the lanes of AMD's, by [`Card::rdna2`]. (Programs made before there were two kinds had nothing there: they are made again.)
 const RDNA2: &str = "-rdna2";
 const RDNA3: &str = "-rdna3";
@@ -62,12 +66,19 @@ pub fn is_rdna3(device: u32) -> bool {
     matches!(device, 0x7440..=0x749f | 0x73f0 | 0x15bf | 0x15c8 | 0x164f | 0x1900 | 0x1901)
 }
 
+impl Card {
+    /// Whether the card refuses a program for what it asks of it (`emit::asks_for_barycentrics`).
+    fn refuses(self, code: &[u8]) -> bool {
+        !self.barycentrics && emit::asks_for_barycentrics(code)
+    }
+}
+
 impl std::fmt::Display for Card {
     /// One word, for the name of a file: `nvidia-32`, `amd-64-rdna2`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let maker = if self.nvidia { "nvidia" } else if self.amd { "amd" } else { "other" };
         let kind = if !self.amd { "" } else if self.rdna2 { RDNA2 } else if self.rdna3 { RDNA3 } else { LATER };
-        write!(f, "{maker}-{}{kind}{}", self.lanes, if self.rays { "" } else { NO_RAYS })
+        write!(f, "{maker}-{}{kind}{}{}", self.lanes, if self.barycentrics { "" } else { NO_BARYCENTRICS }, if self.rays { "" } else { NO_RAYS })
     }
 }
 
@@ -76,6 +87,7 @@ impl std::str::FromStr for Card {
 
     fn from_str(word: &str) -> Result<Self, ()> {
         let (word, rays) = word.strip_suffix(NO_RAYS).map_or((word, true), |word| (word, false));
+        let (word, barycentrics) = word.strip_suffix(NO_BARYCENTRICS).map_or((word, true), |word| (word, false));
         let (word, rdna2) = word.strip_suffix(RDNA2).map_or((word, false), |word| (word, true));
         let (word, rdna3) = word.strip_suffix(RDNA3).map_or((word, false), |word| (word, true));
         let (word, later) = word.strip_suffix(LATER).map_or((word, false), |word| (word, true));
@@ -84,7 +96,7 @@ impl std::str::FromStr for Card {
             return Err(());
         }
         let lanes = lanes.parse().map_err(|_| ())?;
-        matches!(maker, "nvidia" | "amd" | "other").then_some(Self { nvidia: maker == "nvidia", amd: maker == "amd", rdna2, rdna3, lanes, rays }).ok_or(())
+        matches!(maker, "nvidia" | "amd" | "other").then_some(Self { nvidia: maker == "nvidia", amd: maker == "amd", rdna2, rdna3, lanes, rays, barycentrics }).ok_or(())
     }
 }
 
@@ -226,10 +238,14 @@ pub fn set_card(card: Card) {
     emit::set_no_rr();
     emit::set_host_nvidia(card.nvidia);
     emit::set_host_amd(card.amd);
-    emit::set_radeon(card.amd.then_some(if card.rdna2 { emit::Radeon::Rdna2 } else { emit::Radeon::Later }));
+    let radeon = if card.rdna2 { emit::Radeon::Rdna2 } else if card.rdna3 { emit::Radeon::Rdna3 } else { emit::Radeon::Later };
+    emit::set_radeon(card.amd.then_some(radeon));
     emit::set_wider_cables(card.rdna3);
+    // (A card of neither maker's is one of Intel's; for another these forms are as right.)
+    emit::set_intel(!card.nvidia && !card.amd);
     // (Intel's Arc A series has none, and refused two programs in five for asking.)
-    emit::set_host_sparing_barycentrics(!card.nvidia && !card.amd);
+    emit::set_host_sparing_barycentrics(!card.nvidia && !card.amd || !card.barycentrics);
+    emit::set_host_barycentrics(card.barycentrics);
     emit::set_host_max_wave(card.lanes);
     // (Compared with a ready pack's on this kind of card alone.)
     emit::set_lean(card.nvidia);
@@ -376,9 +392,17 @@ const CABLE_SHADOWS: [u64; 3] = [0x7eef_b872_d56b_b1d8, 0x86d0_6db8_8ef2_7ba7, 0
 /// The overhead cables themselves, their straight pieces: wider on RX 7000 cards (`WIDER_CABLES` in the converter's `by_hash.rs`).
 const CABLE: u64 = 0x38ad_582f_523f_d7cf;
 
+/// The march through the volumetric fog for fifteen of its 32 kinds of tile, which is ours on NVIDIA's cards (one source,
+/// `shaders/replace/fog_tiles.hlsli`, `alone` in the `.tabled` files). The other cards' are as they were.
+const FOG_TILES: [u64; 15] = [
+    0xc7fe_ccae_4e01_e454, 0xbc6c_a78d_5425_c179, 0x8bbc_bda6_008e_aa37, 0x915e_d81e_a580_a276, 0x2862_e80a_e0bf_bd1f,
+    0xdf3a_ef23_e6df_0b24, 0x90f6_6a7c_e8cd_6085, 0x84ea_fa50_504b_c9ef, 0x8a7b_6807_6089_f7a8, 0x776d_835d_a5ff_a646,
+    0x87df_9971_1607_dd60, 0x85f8_e9ab_a7fd_e2a6, 0xdb18_772f_ff8e_2c62, 0x481d_8caa_494c_661c, 0xa764_02b7_1586_13cf,
+];
+
 /// Whether the converter makes program `hash` otherwise than for the pack of a version before.
 fn anew(hash: u64) -> bool {
-    hash == LIGHTS || hash == PROBES || hash == CABLE || emit::draws_cables(hash) || CABLE_SHADOWS.contains(&hash) || LOOPS.binary_search(&hash).is_ok() || emit::host_amd() && (HALVES.contains(&hash) || SHORT_PLACES.contains(&hash) || RADEONS.contains(&hash)) || COUNTS.contains(&hash) || TILES.contains(&hash) || AGREED.contains(&hash) || ROUNDS.contains(&hash) || EXACT.contains(&hash) || hash == GRID || emit::has_thirds(hash) || emit::has_wide_lens(hash) || emit::has_told_strands(hash)
+    hash == LIGHTS || hash == PROBES || emit::lean() && FOG_TILES.contains(&hash) || hash == CABLE || emit::draws_cables(hash) || CABLE_SHADOWS.contains(&hash) || LOOPS.binary_search(&hash).is_ok() || emit::host_nvidia() && emit::leaves_endless_light_out(hash) || emit::host_amd() && (HALVES.contains(&hash) || SHORT_PLACES.contains(&hash) || RADEONS.contains(&hash)) || COUNTS.contains(&hash) || TILES.contains(&hash) || AGREED.contains(&hash) || ROUNDS.contains(&hash) || EXACT.contains(&hash) || hash == GRID || emit::has_thirds(hash) || emit::has_wide_lens(hash) || emit::has_told_strands(hash)
 }
 
 /// Runs `f` with the rules for program `hash` alone.
@@ -889,7 +913,20 @@ pub fn make<C: AsRef<[u8]> + Sync>(
     } else {
         HashSet::new()
     };
-    let taken = |hash| before.as_ref().and_then(|before| before.has(hash));
+    // (What is asked here goes by the card, too.)
+    set_card(card);
+    let others = if before.is_some() && card.nvidia {
+        let containers: Vec<(u64, &[u8])> = containers.iter().map(|c| (c.0, c.1.as_ref())).collect();
+        those_of(&containers, threads, &|container| emit::layer_gradients() && emit::layer_gradients_may_change(container)).map_err(|e| format!("{}: {e}", out.display()))?
+    } else if before.is_some() && card.amd {
+        let containers: Vec<(u64, &[u8])> = containers.iter().map(|c| (c.0, c.1.as_ref())).collect();
+        those_of(&containers, threads, &emit::radeon_made_anew).map_err(|e| format!("{}: {e}", out.display()))?
+    } else {
+        HashSet::new()
+    };
+    let taken = |hash| before.as_ref().filter(|_| !others.contains(&hash)).and_then(|before| before.has(hash))
+        // (It may be the usual one of the card's maker: then what this card refuses is in it, and made anew, and all others are the same for both.)
+        .filter(|made| !made.iter().any(|m| card.refuses(&m.code)));
     let refused = refused_by(card);
     let depths = |hash| card.rdna3 && behind.contains(&hash);
     make_of(containers, card, &taken, refused, &depths, work, out, threads, check, tell, &|hash, container| program(hash, container, card.nvidia && behind.contains(&hash)))
@@ -911,6 +948,21 @@ pub fn make_others<C: AsRef<[u8]> + Sync>(
     make_of(containers, card, &|_| None, refused, &|_| card.rdna3, work, out, threads, check, tell, &|hash, container| {
         program(hash, container, card.nvidia && pixel(container))
     })
+}
+
+/// Those of `containers` that `changed` says come out otherwise on this card than in the pack of a version before. Which ones do only their translation
+/// says ([`emit::layer_gradients`] on NVIDIA's cards, [`emit::radeon_made_anew`] on AMD's), so all that may are made again; the others among them come
+/// out as they were.
+fn those_of(containers: &[(u64, &[u8])], threads: usize, changed: &(dyn Fn(&[u8]) -> bool + Sync)) -> std::io::Result<HashSet<u64>> {
+    let found = Mutex::new(HashSet::new());
+    let look = |n: usize| {
+        let (hash, container) = containers[n];
+        if guarded(|| Ok::<_, String>(changed(container))).unwrap_or(true) {
+            found.lock().unwrap_or_else(|e| e.into_inner()).insert(hash);
+        }
+    };
+    each(containers.len(), threads, &look, &|_| ())?;
+    Ok(found.into_inner().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// Adds what `one` makes of every number below `count`, as [`each`] runs it, in the order of the numbers and not of the threads: a mesh program's
@@ -1029,14 +1081,16 @@ fn make_of<C: AsRef<[u8]> + Sync>(
 mod tests {
     use super::*;
 
-    const CARD: Card = Card { nvidia: true, amd: false, rdna2: false, rdna3: false, lanes: 32, rays: true };
+    const CARD: Card = Card { nvidia: true, amd: false, rdna2: false, rdna3: false, lanes: 32, rays: true, barycentrics: true };
     const AMDS: Card = Card { nvidia: false, amd: true, lanes: 64, ..CARD };
 
     #[test]
     fn a_kind_of_card_is_one_word() {
         let all = [CARD, AMDS, Card { rdna2: true, ..AMDS }, Card { rdna3: true, ..AMDS }, Card { nvidia: false, lanes: 16, ..CARD }];
         for card in all.into_iter().chain(all.map(|card| Card { rays: false, ..card })) {
-            assert_eq!(card.to_string().parse(), Ok(card));
+            for card in [card, Card { barycentrics: false, ..card }] {
+                assert_eq!(card.to_string().parse(), Ok(card));
+            }
         }
         // (The name of the files that are there already.)
         assert_eq!((CARD.to_string(), Card { rays: false, ..CARD }.to_string()), ("nvidia-32".into(), "nvidia-32-without-rays".into()));
@@ -1260,6 +1314,9 @@ mod tests {
     #[test]
     fn our_own_programs_are_whole() {
         assert!(ours::all(), "one of ours cannot be read");
+        let mut fog = FOG_TILES;
+        fog.sort_unstable();
+        assert_eq!(ours::alone(), fog, "those with their views at registers alone are the fog's");
     }
 
     /// A card without rays refuses a program that traces, whatever else that does: each of ours has a form whose rays all miss.

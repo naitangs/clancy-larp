@@ -353,7 +353,7 @@ impl Job {
         self.fixed
             .iter()
             .find(|(k, _)| k == "+ray_tracing")
-            .map(|(_, v)| v != "off")
+            .map(|(_, v)| v == "hardware")
     }
 
     /// The resolution the player chose for the run (a fixed `resolution`).

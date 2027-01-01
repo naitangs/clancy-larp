@@ -1185,7 +1185,7 @@
     "look.start.ram_trim.label": "RAM kırpma",
     "look.start.ray_reconstruction.about": "Açık: DLSS Ray Reconstruction ışın izlemeli yansımaları ve ışığı temizler. DLSS ölçekleme ve ışın izleme açık NVIDIA RTX kartlar. Varsayılan kapalı. Bir sonraki başlatmada etkili olur.",
     "look.start.ray_reconstruction.label": "Ray Reconstruction (DLSS)",
-    "look.start.ray_tracing.about": "Yapımın ışığı, gölgeleri ve yansımaları. Donanım: kartın ışın izleme çekirdeklerinde. Yazılım: bu sürümde donanımla aynı. Kapalı: zayıf kartlar için sahne yapıları kurulmaz; yerlerine ışık tahmini, yansıma tahmini ve ayna ışığı geçer. Bir sonraki başlatmada etkili olur.",
+    "look.start.ray_tracing.about": "Işık, gölge ve yansımalar gerçek ışınlarla hesaplanır. Donanım: kartın ışın izleme çekirdekleriyle, tam görüntü. Yazılım: ışın yok; ışık ve yansımalar ekrandakilerden tahmin edilir. Kart belleğinden tasarruf eder, görüntü daha sadedir. Kapalı: en hafif seçenek; yalnızca ışık tahmin edilir, yansımalar en basit haldedir. Sonraki açılışta geçerli olur.",
     "look.start.ray_tracing.hardware": "donanım",
     "look.start.ray_tracing.label": "Işın izleme",
     "look.start.ray_tracing.software": "yazılım",

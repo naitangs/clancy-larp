@@ -1308,7 +1308,13 @@ impl Module {
         w.exit();
 
         // (`CLANCY_FAST_FP` alone: `None` writes what it always did.)
-        let strict = self.fast_fp.then(|| self.strict_fp_insts());
+        let strict = self.fast_fp.then(|| {
+            let mut strict = self.strict_fp_insts();
+            if crate::emit::whole_products() {
+                self.keep_products_whole(&mut strict);
+            }
+            strict
+        });
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
         let mut inst_id = base;

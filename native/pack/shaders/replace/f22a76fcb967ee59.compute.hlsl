@@ -182,6 +182,7 @@ static uint _587;
 
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
+#include "heap_atomics.hlsli"
 cbuffer _42_44 : register(b0, space0)
 {
     float4 _44_m0[4] : packoffset(c0);
@@ -4083,7 +4084,7 @@ void comp_main()
                     uint _3700 = _3682 * 4u;
                     uint _3714 = _3700 + shift_T5_100;
                     uint _3723;
-                    heap_RWByteAddressBuffer(view_T5_100).InterlockedAdd((min(((_3714 < shift_T5_100) ? _3700 : _3714), 2147483584u) >> 2u) * 4 + 0, _3688, _3723);
+                    HEAP_ATOMICS(heap_RWByteAddressBuffer, view_T5_100).InterlockedAdd((min(((_3714 < shift_T5_100) ? _3700 : _3714), 2147483584u) >> 2u) * 4 + 0, _3688, _3723);
                 }
             }
             _3680 = 1u ^ uint(_3683);

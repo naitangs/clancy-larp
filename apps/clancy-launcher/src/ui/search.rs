@@ -60,6 +60,8 @@ enum Need {
     Bench,
     /// The benchmark's default scene: clancy.exe takes `--scene`.
     BenchScene,
+    /// The native engine's way with rays: a game in it, and where its settings are known.
+    Rays,
     /// The native engine: this release has it.
     Engine,
     /// The automatic configuration after the benchmark: clancy.exe has it.
@@ -103,7 +105,7 @@ pub(super) fn title_of(setting: &str) -> Option<&'static str> {
 /// The headings of the pages (text keys).
 const SECTIONS: &[(usize, &str, Need)] = &[
     (HOME, "grp_status", Need::Always),
-    (HOME, "grp_game", Need::Always),
+    (SETTINGS, "grp_game", Need::Always),
     (GRAPHICS, "grp_window", Need::Always),
     (GRAPHICS, "grp_frame", Need::Always),
     (GRAPHICS, "grp_aa", Need::Always),
@@ -152,13 +154,13 @@ const ROWS: &[Row] = &[
     row_if(HOME, "grp_status", "st_driver", "", Need::Driver),
     row(HOME, "grp_status", "st_game", ""),
     row(HOME, "grp_status", "st_cache", ""),
-    row(HOME, "grp_game", "game_folder", "browse_desc"),
-    row(HOME, "grp_game", "reco", "reco_note"),
-    row(HOME, "grp_game", "console", "console_note").sets("console"),
-    row_if(HOME, "grp_game", "engine", "engine_note", Need::Engine).sets("engine"),
-    row(HOME, "grp_game", "game_language", "game_language_note").sets("language"),
-    row(HOME, "grp_game", "prompts", "prompts_note").sets("prompts"),
-    row(HOME, "grp_game", "skip_intro", "skip_intro_note").sets("skip_intro"),
+    row(SETTINGS, "grp_game", "game_folder", "browse_desc"),
+    row(SETTINGS, "grp_game", "reco", "reco_note"),
+    row(SETTINGS, "grp_game", "console", "console_note").sets("console"),
+    row_if(SETTINGS, "grp_game", "engine", "engine_note", Need::Engine).sets("engine"),
+    row(SETTINGS, "grp_game", "game_language", "game_language_note").sets("language"),
+    row(SETTINGS, "grp_game", "prompts", "prompts_note").sets("prompts"),
+    row(SETTINGS, "grp_game", "skip_intro", "skip_intro_note").sets("skip_intro"),
     // Graphics.
     row(GRAPHICS, "", "prof_title", "prof_note"),
     row(GRAPHICS, "grp_window", "window", "window_note").sets("window_mode"),
@@ -232,6 +234,7 @@ const ROWS: &[Row] = &[
     row(PERFORMANCE, "grp_debug", "metrics", "metrics_note").sets("metrics"),
     row(SUPPORT, "grp_audio", "audio_lock", "audio_lock_note").sets("audio_lock"),
     row(SAVES, "grp_weather", "weather", "weather_note").sets("weather_fix"),
+    row_if(GRAPHICS, "grp_rt", "rays", "rays_note", Need::Rays),
     row(GRAPHICS, "grp_rt", "rt_omm", "rt_omm_note").sets("rt_omm"),
     row(PERFORMANCE, "grp_pipelines", "all_pipes", "all_pipes_note").sets("pipelines_all"),
     row_if(PERFORMANCE, "grp_pipelines", "native_prewarm", "native_prewarm_note", Need::Native).sets("native_prewarm"),
@@ -546,6 +549,8 @@ fn part_of(page: usize, section: &str) -> Option<usize> {
         (MODS, "grp_mods") => PART_INSTALLED,
         (MODS, "grp_mod_catalog") => PART_CATALOG,
         (MODS, "grp_native_keys" | "grp_store") => PART_EXTRAS,
+        (SETTINGS, "grp_game") => PART_SETTINGS_GAME,
+        (SETTINGS, "t_update" | "grp_settings" | "grp_launcher") => PART_SETTINGS_LAUNCHER,
         _ => return None,
     })
 }
@@ -580,6 +585,7 @@ impl App {
             // As the Controls page draws Clancy's keys, and Advanced the cores' row.
             Need::Caps => self.root.layer.is_some() && (self.caps.is_some() || self.caps_error.is_some()),
             Need::ClancyKeys => self.root.layer.is_some() && self.has_cap(caps::CONTROLS) && self.keys_catalog().is_some(),
+            Need::Rays => self.native_wanted() && self.opts.files.is_some() && matches!(self.opts.cat, Some((_, Some(_)))),
             Need::ShaderThreads => self.has_cap(caps::SHADER_THREADS),
             Need::SaveImport => self.has_cap(caps::SAVE_IMPORT),
             // As the Mods page draws DLSS INT8.

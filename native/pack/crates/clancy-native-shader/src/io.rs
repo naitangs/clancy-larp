@@ -327,12 +327,6 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
             )),
         _ => Err(unsupported(inst.machine.offset, "an interpolation operand")),
     };
-    // A VGPR value's barycentric kind and index, if it is one as loaded.
-    let barycentric = |v: Option<Value>| match v.and_then(input_of) {
-        Some(Input::Barycentric { kind, index }) => Some((kind, index)),
-        _ => None,
-    };
-
     let mut io = Io {
         inputs: inputs.clone(),
         initialized_sgprs: match &native.io {
@@ -369,6 +363,20 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
         p,
         defs: &defs,
         phis: &phis,
+    };
+    // A VGPR value's barycentric kind and index, if it is one as loaded.
+    let loaded = |v: Value| match input_of(v) {
+        Some(Input::Barycentric { kind, index }) => Some((kind, index)),
+        _ => None,
+    };
+    // For a card without barycentrics also one that meets other numbers on the
+    // way, as there is no other way to read a parameter: the title uses the
+    // registers of its weights again. (Only a program in which no read can get
+    // one of those is made so: `emit::by_hash::NO_WEIGHTS`.)
+    let through_joins = !crate::emit::may_ask_for_barycentrics();
+    let barycentric = |v: Option<Value>| {
+        let v = v?;
+        loaded(v).or_else(|| through_joins.then(|| halves.met(v, &loaded))?)
     };
     for (b, block) in p.blocks.iter().enumerate() {
         for (i, inst) in block.insts.iter().enumerate() {
@@ -517,6 +525,20 @@ fn push_pair(io: &mut Io, site: Site, pair: Pair, attribute: Attribute) {
     io.interps.push((site, pair.with(attribute)));
 }
 
+/// The VGPR value `inst` hands on as it is, if it is a plain `v_mov_b32`.
+fn moved(inst: &Inst) -> Option<Value> {
+    let Fields::Valu(v) = &inst.fields else {
+        return None;
+    };
+    let changed = v.neg | v.abs | v.omod != 0 || v.clamp || v.sdwa.is_some() || v.dpp.is_some();
+    match v.src[..] {
+        [Operand::Vector { reg, .. }] if inst.name() == "v_mov_b32" && !changed => {
+            inst.read(Reg::V(reg))
+        }
+        _ => None,
+    }
+}
+
 /// Finds the first halves of interpolations.
 struct Halves<'a> {
     p: &'a Program,
@@ -572,6 +594,50 @@ impl Halves<'_> {
             barycentric: kind,
             first,
         })
+    }
+
+    /// What was in the register of `inst`'s result `v` before, if the
+    /// instruction takes that for no operand: the lanes it does not run in keep it.
+    fn kept(&self, inst: &Inst, v: Value) -> Option<Value> {
+        let &(reg, _) = inst.writes.iter().find(|w| w.1 == v)?;
+        let operand = operand_reads(self.p, inst).contains(&reg);
+        inst.read(reg).filter(|_| !operand)
+    }
+
+    /// The one loaded barycentric among what meets in `v`, through phis, plain
+    /// moves and what a write leaves in the lanes it does not run in: `None`
+    /// without any, or with two different ones.
+    fn met(
+        &self,
+        v: Value,
+        loaded: &impl Fn(Value) -> Option<(Barycentric, u8)>,
+    ) -> Option<(Barycentric, u8)> {
+        // (With each value the lanes it is looked at in, where a move took it
+        // there: a write in those same lanes leaves nothing old in them. So a join
+        // reached with other lanes is looked at again.)
+        let lanes = |i: &Inst| [i.read(Reg::S(126)), i.read(Reg::S(127))];
+        let (mut left, mut seen, mut one) = (vec![(v, None)], Vec::new(), None);
+        while let Some((v, of)) = left.pop() {
+            if let Some(weight) = loaded(v) {
+                if one.is_some_and(|o| o != weight) {
+                    return None;
+                }
+                one = Some(weight);
+            } else if let Some(&(b, i)) = self.phis.get(&v) {
+                if !seen.contains(&(v, of)) {
+                    seen.push((v, of));
+                    let args = &self.p.blocks[b].phis[i].args;
+                    left.extend(args.iter().map(|&a| (a, of)));
+                }
+            } else if let Some(&(b, i)) = self.defs.get(&v) {
+                let inst = &self.p.blocks[b].insts[i];
+                left.extend(moved(inst).map(|from| (from, Some(lanes(inst)))));
+                if of != Some(lanes(inst)) {
+                    left.extend(self.kept(inst, v).map(|old| (old, of)));
+                }
+            }
+        }
+        one
     }
 
     /// The instructions `v` comes from, through phis (`seen`: phis on the

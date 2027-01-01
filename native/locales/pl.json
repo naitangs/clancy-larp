@@ -1184,7 +1184,7 @@
     "look.start.ram_trim.label": "Przycinanie RAM",
     "look.start.ray_reconstruction.about": "Wł.: DLSS Ray Reconstruction oczyszcza odbicia i oświetlenie ray tracingu. Karty NVIDIA RTX z włączonym skalowaniem DLSS i ray tracingiem. Domyślnie wył. Działa od następnego uruchomienia.",
     "look.start.ray_reconstruction.label": "Ray Reconstruction (DLSS)",
-    "look.start.ray_tracing.about": "Światło, cienie i odbicia tytułu. Sprzętowo: na rdzeniach ray tracingu karty. Programowo: w tej wersji tak samo jak sprzętowo. Wył.: nie są budowane struktury sceny, dla słabszych kart; zastępują je szacowanie światła, szacowanie odbić i światło luster. Działa od następnego uruchomienia.",
+    "look.start.ray_tracing.about": "Światło, cienie i odbicia z prawdziwych promieni. Sprzętowo: rdzenie ray tracingu karty, pełny obraz. Programowo: bez promieni; światło i odbicia są szacowane z tego, co jest na ekranie. Oszczędza pamięć karty, obraz jest prostszy. Wyłączone: najlżejszy wybór; szacowane jest tylko światło, odbicia są najprostsze. Działa od następnego uruchomienia.",
     "look.start.ray_tracing.hardware": "sprzętowo",
     "look.start.ray_tracing.label": "Ray tracing",
     "look.start.ray_tracing.software": "programowo",

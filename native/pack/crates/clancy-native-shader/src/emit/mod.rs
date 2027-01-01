@@ -102,8 +102,11 @@ mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
 mod buffer_tests;
+#[cfg(test)]
+mod rounds_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, draws_cables, rules_for};
+pub mod typed_counts;
 pub mod sites;
 mod container;
 mod counted;
@@ -356,6 +359,12 @@ pub(crate) fn class_cone() -> bool {
 
 static LEAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: what [`set_lean`] was told.
+    pub(crate) static TEST_LEAN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// For the programs of the native renderer's pack, in this process: [`class_cone`] unless the environment says otherwise, and the
 /// bounds of a raw view's reads shared (`bitcode::opt::more`, `share_address_bounds`): for a host whose raw views begin less than 2 GiB
 /// early, short addresses in a table's word among them (the native renderer's end at 2 GiB). The programs of Clancy's own renderer stay as
@@ -378,6 +387,10 @@ pub fn tidy() -> bool {
 }
 
 pub fn lean() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LEAN.get() {
+        return on && !PLAIN.get();
+    }
     LEAN.load(std::sync::atomic::Ordering::Relaxed) && !PLAIN.get()
 }
 
@@ -386,6 +399,8 @@ pub fn lean() -> bool {
 pub enum Radeon {
     /// The RX 6000 cards.
     Rdna2,
+    /// The RX 7000 cards, with AMD's own driver.
+    Rdna3,
     Later,
 }
 
@@ -407,6 +422,7 @@ pub fn set_radeon(card: Option<Radeon>) {
         None => 0,
         Some(Radeon::Rdna2) => 1,
         Some(Radeon::Later) => 2,
+        Some(Radeon::Rdna3) => 3,
     };
     RADEON.store(word, std::sync::atomic::Ordering::Relaxed);
 }
@@ -425,6 +441,7 @@ pub(crate) fn radeon() -> Option<Radeon> {
     match RADEON.load(std::sync::atomic::Ordering::Relaxed) {
         0 => None,
         1 => Some(Radeon::Rdna2),
+        3 => Some(Radeon::Rdna3),
         _ => Some(Radeon::Later),
     }
 }
@@ -484,6 +501,80 @@ pub(crate) fn paired_lane_reads() -> bool {
     *ON.get_or_init(|| std::env::var("CLANCY_PAIRED_LANE_READS").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// Whether the switch `name`, asked once, is on ([`on_by_default`]).
+fn switched_on(is: &std::sync::OnceLock<bool>, name: &str) -> bool {
+    *is.get_or_init(|| on_by_default(std::env::var(name).ok().as_deref()))
+}
+
+/// `CLANCY_NATIVE_SHADER_RAY_SOUND` (on; `0` off): on an AMD card the programs that trace are the form that keeps a ray which comes from or goes to
+/// infinity, or goes nowhere, from the card (`shaders/replace/sound_rays.hlsli`). In [`crate::SWITCHES`]. (Origin: NOTICE.md.)
+pub fn ray_sound() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    lower::host_amd() && switched_on(&ON, "CLANCY_NATIVE_SHADER_RAY_SOUND")
+}
+
+/// `CLANCY_NATIVE_SHADER_DWORD_COMPARES` (on; `0` off): on an AMD card 64-bit whole numbers are compared by their dwords, the high ones first
+/// (`lower.rs`, `Lower::compare64`). AMD's compiler puts them in order as if the dwords were swapped where both sides have one alike. Every value has
+/// the same answer both ways. In [`crate::SWITCHES`]. (Origin: NOTICE.md.)
+fn dword_compares() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    radeon().is_some() && switched_on(&ON, "CLANCY_NATIVE_SHADER_DWORD_COMPARES")
+}
+
+/// `CLANCY_NATIVE_SHADER_SPLIT_JOINS` (on; `0` off): on an AMD card a descriptor joined where lanes that took a branch of their own meet again is each
+/// lane's own from the start (`lower.rs`, `Lower::split_join`). The whole wave does not take the branch instead: AMD's compiler crashed on that wider
+/// form, and RX 7000 and RX 9000 cards were lost. In [`crate::SWITCHES`]. (Origin: NOTICE.md.)
+pub fn joins_apart() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    radeon().is_some() && switched_on(&ON, "CLANCY_NATIVE_SHADER_SPLIT_JOINS")
+}
+
+/// `CLANCY_NATIVE_SHADER_HELPER_AT_ENTRY` (on; `0` off): on an RX 7000 card the programs that would ask in a loop whether a lane is a helper
+/// ([`asks_in_rounds`]) ask once, as they begin. In [`crate::SWITCHES`]. (Origin: NOTICE.md.)
+pub fn helper_at_entry() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    radeon() == Some(Radeon::Rdna3) && switched_on(&ON, "CLANCY_NATIVE_SHADER_HELPER_AT_ENTRY")
+}
+
+/// Whether `p` asks in a loop whether a lane is a helper, and nowhere behind an export, where a lane may have become one: then the answer at the entry
+/// stands for it too. All 3162 of the game's programs that ask in rounds are so. AMD's driver was seen to hang in eight of them on RX 7000 cards.
+fn asks_in_rounds(p: &ir::Program) -> bool {
+    let reach = |from: usize| {
+        let (mut seen, mut todo) = (vec![false; p.blocks.len()], p.blocks[from].exit.successors().to_vec());
+        while let Some(b) = todo.pop() {
+            if !std::mem::replace(&mut seen[b], true) {
+                todo.extend(p.blocks[b].exit.successors().iter());
+            }
+        }
+        seen
+    };
+    let asks = |i: &crate::ir::Inst| i.name() == "v_readfirstlane_b32";
+    let within = |insts: &[crate::ir::Inst]| insts.iter().any(asks);
+    let mut round = false;
+    for (b, block) in p.blocks.iter().enumerate() {
+        round |= within(&block.insts) && reach(b)[b];
+        if let Some(at) = block.insts.iter().position(|i| i.name().starts_with("exp")) {
+            let after = reach(b);
+            if within(&block.insts[at..]) || (0..after.len()).any(|o| after[o] && within(&p.blocks[o].insts)) {
+                return false;
+            }
+        }
+    }
+    round
+}
+
+/// Whether the program of `container` is made otherwise on this card since the number 11 of the pack ([`asks_in_rounds`]).
+pub fn radeon_made_anew(container: &[u8]) -> bool {
+    let Some(native) = Container::parse(container).ok().and_then(|c| translated_program(&c).ok()) else { return false };
+    if native.stage == HwStage::Cs {
+        return true;
+    }
+    // (What cannot be read here is made again, which is never wrong.)
+    let Ok(p) = crate::spill::build(&native) else { return true };
+    let wide = |i: &crate::ir::Inst| i.name().starts_with("v_mad_u64") || i.name().contains("cmp") && (i.name().contains("_u64") || i.name().contains("_i64"));
+    p.blocks.iter().any(|b| b.insts.iter().any(wide)) || native.stage == HwStage::Ps && helper_at_entry() && asks_in_rounds(&p)
+}
+
 /// A translation switch's value where the switch is on by default: off with `0`, `off`,
 /// `false`, `no` or an empty value (trimmed, any case), else on; unset is on.
 fn on_by_default(value: Option<&str>) -> bool {
@@ -538,6 +629,170 @@ pub fn rooted_constants() -> bool {
         _ => None,
     });
     asked.unwrap_or_else(host_nvidia)
+}
+
+/// `CLANCY_NATIVE_SHADER_ENDLESS_LIGHT` (on; `0` off, [`on_by_default`]): on NVIDIA's cards, whose programs alone are cleaned up whole ([`lean`]), a legacy
+/// product of the program at hand keeps its rule beside every factor that is not seen to be finite, a value read from a picture among them, if it is one of
+/// [`ENDLESS_LIGHT_PROGRAMS`]; and it is written without the `fast` flag, as is all that its factors are made of: by that flag the driver could take the rule out again
+/// (`bitcode/fastfp.rs`, `keep_products_whole`). In [`crate::SWITCHES`].
+pub(crate) fn whole_products() -> bool {
+    has_whole_products(by_hash::current_hash())
+}
+
+/// [`whole_products`] of program `hash`, on the card programs are made for.
+pub fn has_whole_products(hash: u64) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let asked = || *ON.get_or_init(|| on_by_default(std::env::var("CLANCY_NATIVE_SHADER_ENDLESS_LIGHT").ok().as_deref()));
+    lean() && leaves_endless_light_out(hash) && asked()
+}
+
+/// Whether program `hash` is one of [`ENDLESS_LIGHT_PROGRAMS`].
+pub fn leaves_endless_light_out(hash: u64) -> bool {
+    ENDLESS_LIGHT_PROGRAMS.contains(&hash)
+}
+
+/// Those programs. (For the test of who gets them anew.)
+pub fn leave_endless_light_out() -> impl Iterator<Item = u64> {
+    ENDLESS_LIGHT_PROGRAMS.into_iter()
+}
+
+/// Programs behind the traced reflections that blend the rays of a pixel's neighbours and of the frames before. Each weighs a ray's light by
+/// `1 / (1 + s * its brightness)`: where the light is endless the weight is nought, and as on the console nought times anything is nought, the ray is left
+/// out. The clean-up of NVIDIA's cards took what a picture holds for finite and asked for nought at the light alone, so nought times an endless light was
+/// no number, and went on over the neighbours and the frames.
+///
+/// Told by their code: in the packs before number 10 each has such a weight with the rule at the light's side alone, and a way from there to a picture it
+/// writes. That a picture holds endless light there in play is known where Ray Reconstruction gathers the rays (`shaders/rr_energy.hlsl` of the renderer), and
+/// not shown elsewhere. Other programs have such weights too; these alone were held against what they were.
+///
+/// Two of them add such a light up once more by products without the rule, on the console too. In `ca51795af843817e` the test behind that sum is false for no
+/// number, so the point keeps its own light, weighed with the rule: a point endless in every colour gives nought, one endless in a single colour no number
+/// (read in the title's own code; only where it stores the light plainly, for its other way makes nought of no number anyhow). In `9a33a94e28209a2f` it is
+/// two products of 280.
+const ENDLESS_LIGHT_PROGRAMS: [u64; 25] = [
+    0x0687_86c4_b7e0_4851, 0x0ffd_3b91_1e35_e7d0, 0x1069_ceb5_74bc_92ca, 0x2d16_a9b3_0ad8_b6bb, 0x3499_2f2b_65a7_89a5,
+    0x3c9d_23fa_83d6_3d43, 0x4031_c6c0_5fa7_ec48, 0x441c_0b39_40dd_fa2d, 0x5bd8_c98d_531f_1ffb, 0x6338_1c32_50b2_87fa,
+    0x6547_aeee_f562_cc81, 0x70b2_05a9_bd63_b9f0, 0x7188_3e40_620a_567a, 0x7805_46be_ec57_8f2c, 0x81c5_35cf_85fd_9fd5,
+    0x9a33_a94e_2820_9a2f, 0xa1e3_9804_6e06_4c21, 0xb1ef_93ea_4cf2_4e66, 0xc2e7_9432_ea3a_a5fe, 0xc6e2_5bcb_f786_246b,
+    0xca51_795a_f843_817e, 0xcdaa_46da_629c_a631, 0xdce0_85c0_7b94_14b6, 0xefa0_8e9c_39dd_660b, 0xff6f_df23_ce0b_9048,
+];
+
+static INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For the programs of the native renderer's pack on an Intel card with Intel's own driver, in this process: what that driver's compiler wants
+/// otherwise ([`no_live_quads`], [`bytes_apart`], [`lds_fence`], [`typed_counts`]). Each has a switch that takes it off. The programs for every other card stay as they are, byte for byte.
+pub fn set_intel(on: bool) {
+    INTEL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether the card is one of Intel's on this thread, over [`set_intel`] (tests).
+    pub(crate) static TEST_INTEL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn intel() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_INTEL.get() {
+        return on;
+    }
+    INTEL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `CLANCY_NATIVE_SHADER_NO_LIVE_QUADS` (on; `0` off, [`on_by_default`]): on an Intel card no pixel program's killed lanes ask their quad
+/// whether to go on ([`translate_as_usual`]). In [`crate::SWITCHES`].
+fn no_live_quads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    intel() && *ON.get_or_init(|| on_by_default(std::env::var("CLANCY_NATIVE_SHADER_NO_LIVE_QUADS").ok().as_deref()))
+}
+
+/// `CLANCY_NATIVE_SHADER_FOG_BURSTS` (on; `0` off, [`on_by_default`]): on NVIDIA's cards ([`set_lean`]) the march through the fog is ours for fifteen of
+/// its 32 kinds of tile (`FOG_TILES` in the pack's `lib.rs`), which asks for what a step reads in a few bursts; off, it is the translation there too,
+/// as on every other card. In [`crate::SWITCHES`].
+pub fn fog_bursts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    lean() && *ON.get_or_init(|| on_by_default(std::env::var("CLANCY_NATIVE_SHADER_FOG_BURSTS").ok().as_deref()))
+}
+
+/// `CLANCY_NATIVE_SHADER_BYTES_APART` (on; `0` off, [`on_by_default`]): on an Intel card a `v_perm_b32` that puts bytes together from more than one
+/// distance, a swap of a word's bytes among them, takes each by itself (`lower/perm.rs`, `bytes_apart`). Intel's compiler knows a byte swap in the
+/// shifts and masks of the whole word, and made a wrong one of it on the B series, the low byte twice. In [`crate::SWITCHES`]. (Origin: NOTICE.md.)
+fn bytes_apart() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    intel() && *ON.get_or_init(|| on_by_default(std::env::var("CLANCY_NATIVE_SHADER_BYTES_APART").ok().as_deref()))
+}
+
+/// `CLANCY_NATIVE_SHADER_LDS_FENCE` (on; `0` off, [`on_by_default`]): on an Intel card a fence of the group's memory, with no wait for its threads,
+/// goes before each access to it in a compute program whose console wave is one of the host's (`lower.rs`, `Lower::inst`). The console runs a wave's
+/// lanes in step, so that one reads what another stored by the instruction before; the host promises no such thing, and Intel's compiler moves the
+/// read ahead: tiles of 8 x 8 shadows lit or dark at random. In [`crate::SWITCHES`]. (Origin: NOTICE.md.)
+fn lds_fence() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    intel() && *ON.get_or_init(|| on_by_default(std::env::var("CLANCY_NATIVE_SHADER_LDS_FENCE").ok().as_deref()))
+}
+
+/// `CLANCY_NATIVE_SHADER_JOINED_ADDITIONS` (on; `0` off, [`on_by_default`]): on an Intel card the lanes of a wave that add to one counter do it once
+/// between them, with their sum, in the compute program [`BINNED_RAYS`] (`lower/joined_adds.rs`). Each of its threads, one ray of the indirect light, adds
+/// to its probe's total and to one of the eight ways of its tile of the screen, and reads neither back; one addition to a counter waits for the other. On
+/// an Arc B580 it took 0.67 ms of a frame and 0.19 ms so, by a report; not measured here. The counters end as they did. In
+/// [`crate::SWITCHES`]. (Origin: NOTICE.md.)
+pub fn joins_additions(hash: u64) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    hash == BINNED_RAYS && intel() && *ON.get_or_init(|| on_by_default(std::env::var("CLANCY_NATIVE_SHADER_JOINED_ADDITIONS").ok().as_deref()))
+}
+
+/// The program that sorts the rays of the indirect light by their ways ([`joins_additions`]).
+const BINNED_RAYS: u64 = 0xcb6a_dcc6_da26_13ff;
+
+static BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether the card the pack is for, in this process, has barycentrics: a pixel's weights (`SV_Barycentrics`) and a parameter's values at the three
+/// corners. One without refuses every program that asks for either, so a program whose usual form does is made once more so that it does not
+/// ([`without_barycentrics`]). All others are what they are for a card with them, byte for byte.
+pub fn set_host_barycentrics(there: bool) {
+    BARYCENTRICS.store(there, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether the card has them on this thread, over [`set_host_barycentrics`] (tests).
+    pub(crate) static TEST_BARYCENTRICS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Barycentrics nobody reads are not asked for on this thread, over [`set_host_sparing_barycentrics`] (tests).
+    pub(crate) static TEST_SPARING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// A program that counts as one of [`by_hash::NO_WEIGHTS`] (tests).
+    pub(crate) static TEST_NO_WEIGHTS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the card has them ([`set_host_barycentrics`]).
+pub fn host_barycentrics() -> bool {
+    #[cfg(test)]
+    if let Some(there) = TEST_BARYCENTRICS.get() {
+        return there;
+    }
+    BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+thread_local! {
+    static WITHOUT_BARYCENTRICS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the programs made on this thread asking for no barycentrics, which is right for those of [`by_hash::NO_WEIGHTS`]. The rasterizer
+/// interpolates every parameter: a weight that comes to a read through a join is taken for the card's own ([`crate::io::raise`]). As a number a weight
+/// is zero: what is left of it in a register nobody wrote.
+pub(crate) fn without_barycentrics<R>(f: impl FnOnce() -> R) -> R {
+    struct Before(bool);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            WITHOUT_BARYCENTRICS.set(self.0);
+        }
+    }
+    let _before = Before(WITHOUT_BARYCENTRICS.replace(true));
+    f()
+}
+
+/// Whether the program being made may ask for barycentrics.
+pub(crate) fn may_ask_for_barycentrics() -> bool {
+    !WITHOUT_BARYCENTRICS.get()
 }
 
 static NO_LISTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -611,6 +866,39 @@ fn early_depth_is_on_unless_0() {
     assert!(early_depth_from(Some("")));
     assert!(!early_depth_from(Some("0")));
     assert!(!early_depth_from(Some(" 0 ")));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`layer_gradients`] on this thread, whatever the card and the environment say (tests).
+    pub(crate) static TEST_LAYER_GRADIENTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `CLANCY_NATIVE_LAYER_GRADIENTS` (on; `0` off, [`on_by_default`]): on an NVIDIA card a pixel program's texture read behind a branch that only some
+/// pixels of a quad take is one at the level the whole quad asks for (`bitcode/opt/quad_gradients.rs`). Such a card reads the finest level there, and
+/// the layers of a road glitter at night along every edge of such a branch. For the pack's programs ([`lean`]). In [`crate::SWITCHES`].
+pub fn layer_gradients() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LAYER_GRADIENTS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    host_nvidia() && lean() && *ON.get_or_init(|| on_by_default(std::env::var("CLANCY_NATIVE_LAYER_GRADIENTS").ok().as_deref()))
+}
+
+/// Whether [`layer_gradients`] may make another program of `container`: whether it is a pixel program that reads a texture without saying at which
+/// level. Most of those come out as they were. (Code that does not decode may have such a read.)
+pub fn layer_gradients_may_change(container: &[u8]) -> bool {
+    let programs = Container::parse(container).ok().and_then(|c| crate::native_programs(c.part(FourCC::DXIL)?.data).ok());
+    let asks = |i: &crate::gfx10::Instruction| i.name().is_some_and(takes_the_quads_level);
+    programs.is_some_and(|all| {
+        all.iter().filter(|p| p.stage == HwStage::Ps).any(|p| crate::gfx10::decode(&p.patched_code()).map_or(true, |code| code.iter().any(asks)))
+    })
+}
+
+/// Whether the texture unit takes the level of a read by the instruction `name` from the quad: not of one with a level or changes of its own.
+fn takes_the_quads_level(name: &str) -> bool {
+    name.strip_prefix("image_sample").is_some_and(|how| !how.split('_').any(|part| matches!(part, "l" | "lz" | "d" | "cd")))
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -1025,6 +1313,35 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
     sites::counted() && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
 }
 
+/// Whether a program made here asks the card for barycentrics (its container's `SFI0`).
+pub fn asks_for_barycentrics(dxil: &[u8]) -> bool {
+    let bits = Container::parse(dxil).ok().and_then(|c| c.part(FourCC::SFI0).and_then(|p| p.data.get(2).copied()));
+    bits.is_some_and(|b| b & 1 << (17 - 16) != 0)
+}
+
+/// Whether the card has no barycentrics and the program of this number is one that is made without them there ([`by_hash::NO_WEIGHTS`]): for who has a pack that was made
+/// before that was done.
+pub fn made_without_barycentrics(hash: u64) -> bool {
+    !host_barycentrics() && by_hash::NO_WEIGHTS.contains(&hash)
+}
+
+/// [`translate`] of the program built ([`translate_as_usual`]). A pixel program that asks for barycentrics is made once more without where the card
+/// has none ([`set_host_barycentrics`]), if it is one of [`by_hash::NO_WEIGHTS`], and else not made; every other is the same for both.
+fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
+    let usual = translate_as_usual(c, native, p);
+    if native.stage != HwStage::Ps || host_barycentrics() || !usual.as_ref().is_ok_and(|shader| asks_for_barycentrics(&shader.dxil)) {
+        return usual;
+    }
+    let hash = by_hash::hash(c);
+    let listed = by_hash::NO_WEIGHTS.contains(&hash);
+    #[cfg(test)]
+    let listed = listed || TEST_NO_WEIGHTS.get() == Some(hash);
+    if !listed {
+        return Err(ShaderError::Unsupported { offset: 0, what: "barycentrics, which the card has not, in a program not known to do without" });
+    }
+    without_barycentrics(|| translate_as_usual(c, native, p))
+}
+
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
 /// quad ([`structure::live_quad_sources`]) and does not translate so is translated with them
 /// leaving at the kill ([`structure::without_live_quads`]), as before they went on.
@@ -1032,7 +1349,7 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 /// On an AMD card ([`set_radeon`]) no lane asks its quad: with that form its driver lost the card seconds into the world. Every lane goes on
 /// past the kill there and is left out where the program writes, so its neighbours keep what they sample with; on RX 6000 cards, where nobody
 /// has tried that, the killed ones leave at the kill, and so do those of one program ([`TEXTURED_EIGHT`]) on the later ones.
-fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
+fn translate_as_usual(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     FELL_BACK.with(|f| f.set(None));
     if native.stage != HwStage::Ps {
         // Whole-quad mode is a pixel program's: no other stage has a kill that goes on.
@@ -1040,11 +1357,19 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
     }
     let translated = || match radeon() {
         Some(Radeon::Rdna2) => structure::without_live_quads(|| translate_structured(c, native, p)),
-        Some(Radeon::Later) if by_hash::hash(c) == TEXTURED_EIGHT => structure::without_live_quads(|| translate_structured(c, native, p)),
+        Some(_) if by_hash::hash(c) == TEXTURED_EIGHT => structure::without_live_quads(|| translate_structured(c, native, p)),
         // (Their compiler crashes on this one where its branches are taken by the whole wave: each lane has its own descriptor.)
-        Some(Radeon::Later) if by_hash::hash(c) == LANES_OWN_VIEWS => lower::with_split_joins(|| translate_structured(c, native, p)),
-        Some(Radeon::Later) => lower::with_kills_going_on(|| translate_structured(c, native, p)),
-        None => translate_structured(c, native, p),
+        Some(_) if by_hash::hash(c) == LANES_OWN_VIEWS => lower::with_split_joins(|| translate_structured(c, native, p)),
+        // (One that kills in another way may make helpers on its way.)
+        Some(_) if helper_at_entry() && asks_in_rounds(p) && !structure::live_quad_sources(p).is_empty() => {
+            lower::with_kills_going_on(|| lower::with_helper_at_entry(|| translate_structured(c, native, p)))
+        }
+        Some(_) => lower::with_kills_going_on(|| translate_structured(c, native, p)),
+        None if !no_live_quads() => translate_structured(c, native, p),
+        // (Intel's compiler read a null pointer over the form in which they ask, which ends the process that compiles. So there they leave at the
+        // kill, but for the programs that read their quad behind one: a lane that left has nothing to give its quad. In those all go on.)
+        None if lower::reads_quad_behind_a_kill(p) => lower::with_kills_going_on(|| translate_structured(c, native, p)),
+        None => structure::without_live_quads(|| translate_structured(c, native, p)),
     };
     match translated() {
         Err(e) if !structure::live_quad_sources(p).is_empty() => {
@@ -1087,7 +1412,7 @@ pub fn kills() -> usize {
 }
 
 thread_local! {
-    /// Why the last [`translate_built`] on this thread left its killed lanes leaving at the
+    /// Why the last [`translate_as_usual`] on this thread left its killed lanes leaving at the
     /// kill, if it did ([`live_quads_fell_back`]).
     static FELL_BACK: std::cell::Cell<Option<ShaderError>> = const { std::cell::Cell::new(None) };
 }
@@ -1141,7 +1466,7 @@ pub fn lane_reads(container: &[u8]) -> [usize; 3] {
     lower::lane_reads(&p, native.stage, native.wave64)
 }
 
-/// [`translate_built`] of one structurisation.
+/// [`translate_as_usual`] of one structurisation.
 fn translate_structured(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
@@ -1241,6 +1566,8 @@ fn emit_forms(
     let _hash = by_hash::enter_hash(by_hash::hash(c));
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
+    // and the buffers it declares with a format
+    let _declared = typed_counts::enter(c);
     // Several counters in group memory: the console's one wave takes them all in one order of
     // its lanes, two host waves each in their own, and what a lane is given by one no longer
     // belongs to what it is given by another (particle emitters with another's texture or

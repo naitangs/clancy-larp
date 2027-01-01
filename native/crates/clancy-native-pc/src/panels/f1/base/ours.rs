@@ -5,7 +5,7 @@ use clancy_native_game::settings::Setting;
 use crate::settings::{self, Shown};
 
 /// Rows by Clancy's name for them, and the setting where it has another one here.
-const NAMES: &[(&str, &str)] = &[("sharpener", "upscaler_sharpener"), ("screen_gradient", "dark_edges")];
+const NAMES: &[(&str, &str)] = &[("sharpener", "upscaler_sharpener"), ("screen_gradient", "dark_edges"), ("ray_tracing", "rays")];
 
 fn name(row: &str) -> &str {
     NAMES.iter().find(|(of, _)| *of == row).map_or(row, |(_, name)| name)

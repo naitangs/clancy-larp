@@ -1184,7 +1184,7 @@
     "look.start.ram_trim.label": "Limpeza automática de RAM",
     "look.start.ray_reconstruction.about": "Ligado: usa IA da NVIDIA (DLSS Ray Reconstruction) para deixar reflexos e iluminação RT muito mais limpos. Requer GPU RTX com DLSS e Ray Tracing ligados. Padrão: Desligado. Requer reiniciar.",
     "look.start.ray_reconstruction.label": "Ray Reconstruction (DLSS)",
-    "look.start.ray_tracing.about": "Controla luz, sombras e reflexos realistas. Hardware usa os núcleos RT da GPU (Software funciona igual nesta versão). Desligado melhora muito o FPS em GPUs mais fracas usando iluminação substituta. Requer reiniciar.",
+    "look.start.ray_tracing.about": "Luz, sombras e reflexos feitos com raios de luz. Hardware: pelos núcleos de ray tracing da placa, com a imagem completa. Software: sem raios; luz e reflexos são estimados pelo que está na tela. Poupa memória da placa e a imagem fica mais simples. Desligado: o mais leve; só a luz é estimada e os reflexos são os mais simples. Vale ao abrir o jogo de novo.",
     "look.start.ray_tracing.hardware": "hardware",
     "look.start.ray_tracing.label": "Ray Tracing",
     "look.start.ray_tracing.software": "software",

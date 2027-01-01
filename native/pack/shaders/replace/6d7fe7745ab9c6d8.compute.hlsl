@@ -195,6 +195,7 @@ float4 cbv_row(ByteAddressBuffer b, uint o, uint row)
 // console's view (clancy_native_shader::emit::SLOT_SHIFTS, t253 space1): added to every byte offset through a
 // view from the heap, except where the sum passes 2^32, as the translation does.
 ByteAddressBuffer view_shifts : register(t253, space1);
+#include "heap_atomics.hlsli"
 // The same with the slot's shift read already (the table views' sh_ in comp_main).
 uint shifted_by(uint s, uint off) { uint b = off + s; return b < s ? off : b; }
 uint shifted(uint slot, uint off) { uint s = view_shifts.Load<uint>(min(slot, 2097151u) * 4); uint b = off + s; return b < s ? off : b; }
@@ -11998,7 +11999,7 @@ void comp_main()
                     uint _29492;
                     uint tl_171_352 = _50.Load<uint>(((((_171 + 352u) >> 5u) << 2u) >> 2u) * 4 + 0);
                     uint s_171_352 = min(tl_171_352, NULL_SLOT);
-                    RWByteAddressBuffer h_uav_raw_171_352 = heap_uav_raw(s_171_352);
+                    HEAP_ATOMICS_VIEW h_uav_raw_171_352 = HEAP_ATOMICS(heap_uav_raw, s_171_352);
                     uint sh_171_352 = view_shifts.Load<uint>(min(s_171_352, 2097151u) * 4);
                     h_uav_raw_171_352.InterlockedAdd(shifted_by(sh_171_352, (min((_29462 * 4u), 2147483584u) >> 2u) * 4 + 0), _29469, _29492);
                 }
@@ -12042,7 +12043,7 @@ void comp_main()
                     uint _29542;
                     uint tl_171_480 = _50.Load<uint>(((((_171 + 480u) >> 5u) << 2u) >> 2u) * 4 + 0);
                     uint s_171_480 = min(tl_171_480, NULL_SLOT);
-                    RWByteAddressBuffer h_uav_raw_171_480 = heap_uav_raw(s_171_480);
+                    HEAP_ATOMICS_VIEW h_uav_raw_171_480 = HEAP_ATOMICS(heap_uav_raw, s_171_480);
                     uint sh_171_480 = view_shifts.Load<uint>(min(s_171_480, 2097151u) * 4);
                     h_uav_raw_171_480.InterlockedAdd(shifted_by(sh_171_480, (min((_29512 * 4u), 2147483584u) >> 2u) * 4 + 0), _29519, _29542);
                 }

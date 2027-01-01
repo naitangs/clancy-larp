@@ -33,6 +33,7 @@ mod halves;
 /// `v_perm_b32` and `v_movrels_b32` lowering, a child module likewise.
 #[path = "lower/perm.rs"]
 mod perm;
+mod joined_adds;
 /// What the root signature binds of a program's tables itself, a child module likewise.
 #[path = "lower/tables.rs"]
 pub(super) mod tables;
@@ -774,6 +775,8 @@ struct Lower<'a> {
     /// What the program's rules say of its halves (`by_hash::HALVES_MEET`, `by_hash::GROUP_FENCES`).
     halves_meet: &'static [usize],
     group_fence: bool,
+    /// Additions to a buffer are made by a wave together ([`joined_adds`]).
+    adds_together: bool,
     /// `by_hash::RAY_CHECKED_TAPS`: the radiance reads that keep a texel only where a ray wrote it.
     ray_checked: Option<super::by_hash::RayChecked>,
     /// A group barrier before every LDS access (a console wave run as two host waves), but where
@@ -956,6 +959,8 @@ struct Lower<'a> {
     /// The SGPR values of first-lane reads a helper lane takes its own value of
     /// ([`Self::helper_reads_own`]): they may differ between the lanes of the host wave.
     helper_own: HashSet<Value>,
+    /// Whether this lane is a helper, once asked at the entry ([`with_helper_at_entry`]).
+    helper: Option<V>,
     /// [`quad_blocks`], made at the first kill.
     quad_whole: Option<Option<Vec<bool>>>,
     /// A pixel lane's position in its quad, once asked ([`Self::quad_position`]).
@@ -2834,6 +2839,17 @@ pub(super) fn with_table_words<R>(less: Option<u32>, f: impl FnOnce() -> R) -> R
 thread_local! {
     /// See [`with_kills_going_on`].
     static KILLS_GO_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_helper_at_entry`].
+    static HELPER_AT_ENTRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with a pixel program asking whether a lane is a helper once, as it begins, and not at each first-lane read
+/// ([`Lower::helper_reads_own`]). Only inside [`with_kills_going_on`]: no lane becomes a helper behind its entry then. (Origin: NOTICE.md.)
+pub(super) fn with_helper_at_entry<R>(f: impl FnOnce() -> R) -> R {
+    let before = HELPER_AT_ENTRY.replace(true);
+    let out = f();
+    HELPER_AT_ENTRY.set(before);
+    out
 }
 
 /// Runs `f` with every lane of a pixel program going on past its kills ([`Lower::quad_live`] true everywhere): none asks its quad and none leaves
@@ -2890,6 +2906,10 @@ pub fn set_host_sparing_barycentrics(sparing: bool) {
 
 /// See [`set_host_sparing_barycentrics`].
 pub fn host_sparing_barycentrics() -> bool {
+    #[cfg(test)]
+    if super::TEST_SPARING.get() {
+        return true;
+    }
     HOST_SPARING_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -3193,6 +3213,37 @@ pub(super) fn lane_reads(p: &Program, stage: HwStage, wave64: bool) -> [usize; 3
         }
     }
     n
+}
+
+/// Whether a pixel program reads its quad (`ds_swizzle` and DPP quad permutations) where a kill whose lanes go on with their quad
+/// ([`crate::structure::live_quad_sources`]) may lie before it.
+pub(super) fn reads_quad_behind_a_kill(p: &Program) -> bool {
+    let live = crate::structure::live_quad_sources(p);
+    let kill = |i: &Inst| i.write(Reg::Scc).is_some() && i.writes.iter().any(|&(r, v)| matches!(r, Reg::S(_)) && live.contains(&v));
+    let read = |i: &Inst| match &i.fields {
+        Fields::Ds { offset0, offset1, .. } => i.name() == "ds_swizzle_b32" && quad_swizzle(u32::from(*offset0) | u32::from(*offset1) << 8),
+        Fields::Valu(v) => matches!(v.dpp, Some(Dpp::Row { ctrl: 0..=0xFF, .. })),
+        _ => false,
+    };
+    let mut seen = vec![false; p.blocks.len()];
+    let mut work = Vec::new();
+    for b in &p.blocks {
+        let Some(at) = b.insts.iter().position(kill) else { continue };
+        if b.insts[at..].iter().any(read) {
+            return true;
+        }
+        work.extend(b.exit.successors());
+    }
+    while let Some(b) = work.pop() {
+        if std::mem::replace(&mut seen[b], true) {
+            continue;
+        }
+        if p.blocks[b].insts.iter().any(read) {
+            return true;
+        }
+        work.extend(p.blocks[b].exit.successors());
+    }
+    false
 }
 
 /// Whether the host's widest wave has 64 lanes (AMD): a console wave64 program then runs one
@@ -3860,6 +3911,7 @@ impl<'a> Lower<'a> {
             code_table: None,
             halves_meet: super::by_hash::current_lowering().halves_meet,
             group_fence: super::by_hash::current_lowering().group_fence,
+            adds_together: false,
             ray_checked: super::by_hash::current_lowering().ray_checked,
             counters: HashMap::new(),
             wave_loops: HashSet::new(),
@@ -3873,6 +3925,7 @@ impl<'a> Lower<'a> {
             every: &fixed.every,
             quad_live: HashMap::new(),
             helper_own: HashSet::new(),
+            helper: None,
             quad_live_on: HashSet::new(),
             quad_whole: None,
             quad_pos: None,
@@ -4989,7 +5042,12 @@ impl<'a> Lower<'a> {
     /// input): i is y and j is z.
     /// shortcut: triangles only; on lines and points the console's i and j
     /// are not checked against the host's weights.
+    ///
+    /// For a card without barycentrics ([`super::without_barycentrics`]): zero. No read weighs with it there ([`Self::corners`]).
     fn barycentric(&mut self, kind: Barycentric, index: u8) -> Val {
+        if !super::may_ask_for_barycentrics() {
+            return Val::I32(self.s.m.i32(0));
+        }
         let Some(mode) = interp_mode(kind) else {
             return Val::Missing("pull-model barycentrics");
         };
@@ -6403,8 +6461,10 @@ impl<'a> Lower<'a> {
         // `CLANCY_FAST_FP`: a plain product where the program tests no float class and
         // neither factor is made by an operation that gives infinities (0 times an
         // infinity must stay 0: the water foam's `log2(0)` path); elsewhere as below.
+        // (That takes what is read from memory for finite: not in `super::whole_products`.)
         if super::fast_fp()
             && !self.has_class_check
+            && !super::whole_products()
             && !self.s.m.may_be_non_finite(a, 3)
             && !self.s.m.may_be_non_finite(b, 3)
         {
@@ -7966,7 +8026,12 @@ impl<'a> Lower<'a> {
             return first;
         }
         let c = self.cur;
-        let helper = self.s.op(c, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]);
+        let once = KILLS_GO_ON.get() && HELPER_AT_ENTRY.get();
+        let helper = match self.helper.filter(|_| once) {
+            Some(asked) => asked,
+            None => self.s.op(if once { self.s.entry } else { c }, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]),
+        };
+        self.helper = Some(helper);
         self.s.m.select(c, helper, own, first)
     }
 
@@ -8857,7 +8922,7 @@ impl<'a> Lower<'a> {
             self.lds_meeting();
         }
         // (Where the halves of a wave meet before each access, the fence is in the meeting.)
-        if self.group_fence
+        if (self.group_fence || self.x.native.stage == HwStage::Cs && super::lds_fence())
             && !self.split_lds
             && self.s.lds_dwords > 0
             && matches!(inst.fields, Fields::Ds { .. })
@@ -10923,7 +10988,8 @@ impl<'a> Lower<'a> {
             && !LANE_PAIRS.get()
             && !LOCAL_WAVES.get()
             && whole.is_some();
-        if !widenable || SPLIT_JOINS.get() {
+        // (on an AMD card each lane's own from the start: [`super::joins_apart`])
+        if !widenable || SPLIT_JOINS.get() || super::joins_apart() {
             return Ok(true);
         }
         let mut preds = Vec::new();
@@ -12091,7 +12157,7 @@ impl<'a> Lower<'a> {
                 let b = self.s.m.cast(c, Cast::ZExt, b, i64t);
                 let product = self.s.m.bin(c, Bin::Mul, a, b);
                 let r = self.s.m.bin(c, Bin::Add, product, x);
-                let carry = self.s.m.cmp(c, pred::IULT, r, x);
+                let carry = if super::dword_compares() { self.compare64("lt", false, r, x)? } else { self.s.m.cmp(c, pred::IULT, r, x) };
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a 64-bit result");
                 };
@@ -13422,6 +13488,40 @@ impl<'a> Lower<'a> {
         self.s.m.bin(c, Bin::Or, lo, hi)
     }
 
+    /// `a` `op` `b` for 64-bit integers, compared by their dwords
+    /// ([`super::dword_compares`]): the high ones decide, signed where the values are
+    /// (`signed`); where they are equal the low ones do, unsigned.
+    fn compare64(&mut self, op: &str, signed: bool, a: V, b: V) -> Result<V, Why> {
+        let c = self.cur;
+        let (a_lo, a_hi) = self.split64(a);
+        let (b_lo, b_hi) = self.split64(b);
+        let same_hi = self.s.m.cmp(c, pred::EQ, a_hi, b_hi);
+        let (high, low) = match (op, signed) {
+            ("eq" | "ne" | "lg", _) => {
+                let same_lo = self.s.m.cmp(c, pred::EQ, a_lo, b_lo);
+                let same = self.s.m.bin(c, Bin::And, same_hi, same_lo);
+                if op == "eq" {
+                    return Ok(same);
+                }
+                let yes = self.s.m.bool(true);
+                return Ok(self.s.m.bin(c, Bin::Xor, same, yes));
+            }
+            ("lt", true) => (pred::SLT, pred::IULT),
+            ("le", true) => (pred::SLT, pred::IULE),
+            ("gt", true) => (pred::SGT, pred::IUGT),
+            ("ge", true) => (pred::SGT, pred::IUGE),
+            ("lt", false) => (pred::IULT, pred::IULT),
+            ("le", false) => (pred::IULT, pred::IULE),
+            ("gt", false) => (pred::IUGT, pred::IUGT),
+            ("ge", false) => (pred::IUGT, pred::IUGE),
+            _ => return Err("a 64-bit compare"),
+        };
+        let high = self.s.m.cmp(c, high, a_hi, b_hi);
+        let low = self.s.m.cmp(c, low, a_lo, b_lo);
+        let low = self.s.m.bin(c, Bin::And, same_hi, low);
+        Ok(self.s.m.bin(c, Bin::Or, high, low))
+    }
+
     /// The low and high dwords of an i64.
     fn split64(&mut self, x: V) -> (V, V) {
         let c = self.cur;
@@ -14479,6 +14579,10 @@ impl<'a> Lower<'a> {
                     self.s.m.cmp(c, p, a, b)
                 }
             }
+            "u64" | "i64" if super::dword_compares() => {
+                let (a, b) = (self.src64(inst, 0)?, self.src64(inst, 1)?);
+                self.compare64(op, ty == "i64", a, b)?
+            }
             "u64" | "i64" => {
                 let (a, b) = (self.src64(inst, 0)?, self.src64(inst, 1)?);
                 let signed = ty == "i64";
@@ -14986,6 +15090,11 @@ impl<'a> Lower<'a> {
         })
     }
 
+    /// Whether a parameter may be read at the triangle's corners: a card without barycentrics has none of that either, and refuses the program.
+    fn corners() -> Result<(), Why> {
+        if super::may_ask_for_barycentrics() { Ok(()) } else { Err("reckoned weights, for a card without barycentrics") }
+    }
+
     /// Channel `ch` of input row `row` evaluated as `eval` says, as raw bits.
     fn eval_channel(&mut self, row: u8, ch: u8, eval: Eval) -> Result<V, Why> {
         let (id, col) = self
@@ -15006,6 +15115,7 @@ impl<'a> Lower<'a> {
                 _ => Err("an input"),
             };
         };
+        Self::corners()?;
         let v0 = self.vertex_input(id, col, 0);
         let c = self.cur;
         let mut acc = p0.then_some(v0);
@@ -16229,6 +16339,10 @@ impl<'a> Lower<'a> {
     /// `coords`, in the current block: the value the memory held.
     fn buffer_atomic(&mut self, op: u32, h: V, coords: [V; 3], vals: &[V]) -> V {
         let i32t = self.s.t.i32;
+        if self.adds_together && op == joined_adds::ADD {
+            self.cur = joined_adds::add_together(&mut self.s, self.cur, h, coords, vals[0]);
+            return self.s.m.i32(0);
+        }
         if op == u32::MAX {
             let mut args = vec![h];
             args.extend(coords);
@@ -16567,8 +16681,11 @@ impl<'a> Lower<'a> {
             // is a typed one at the element, the byte over 4; through any
             // other it stays raw.
             // (A table's view the program also reaches by its format is
-            // such a typed one too: [`with_typed_counts`].)
-            let table_word = if heap_stride.is_none() && TYPED_COUNTS.get() && self.reached_by_format(src) {
+            // such a typed one too: [`with_typed_counts`]. On an Intel card
+            // every buffer the title declares with a format is, in every
+            // program: [`super::typed_counts`].)
+            let declared = super::typed_counts::on() && used.is_some_and(super::typed_counts::declared);
+            let table_word = if heap_stride.is_none() && (declared || TYPED_COUNTS.get() && self.reached_by_format(src)) {
                 self.word_of_slot(src)?
             } else {
                 None
@@ -16592,6 +16709,8 @@ impl<'a> Lower<'a> {
                 _ => None,
             };
             let at = self.begin_guarded(guard);
+            // (What the memory held is nobody's to ask then. In lane pairs a lane is no lane of the host's.)
+            self.adds_together = !returns && self.s.threads.is_some() && !LANE_PAIRS.get() && super::joins_additions(super::by_hash::current_hash());
             let r = match typed_view {
                 None => self.buffer_atomic(op, h, coords, &vals),
                 Some((typed, signed, element)) => {
@@ -18161,7 +18280,7 @@ mod rcp_tests {
 }
 
 #[cfg(test)]
-mod int_image_load_tests {
+pub(crate) mod int_image_load_tests {
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
@@ -18610,7 +18729,7 @@ mod int_image_load_tests {
 
     /// Extract symbol and named-struct strings from a DXIL bitcode stream
     /// ([`dxil_records`]).
-    fn dxil_names(dxil: &[u8]) -> Vec<String> {
+    pub(crate) fn dxil_names(dxil: &[u8]) -> Vec<String> {
         let mut names = Vec::new();
         dxil_records(dxil, |blk, code, ops| {
             if blk == Some(14) && code == 1 && ops.len() > 1 {

@@ -739,7 +739,7 @@ impl Textures {
                 && t.twins[1].is_none();
             flat && t.bytes >= RESTS && t.title.drawn() && t.in_place.is_none()
         };
-        let over = stale::over_with(&lies(&all), now);
+        let over = over_with(&lies(&all), stale::OLD_PICTURE, now);
         all.into_iter()
             .zip(over)
             .filter(|((_, t), over)| *over && fits(t))
@@ -1208,19 +1208,30 @@ impl Textures {
     /// What is no part of the picture any more counts least when the card is full ([`stale`]).
     fn put_behind(&self, now: u32) {
         let all = self.all();
-        let over = stale::over_with(&lies(&all), now);
-        let these: Vec<&Arc<Tex>> = all.iter().zip(&over).filter(|((_, t), over)| **over && t.used.goes_first()).map(|((_, t), _)| t).collect();
-        stale::count(&these.iter().flat_map(|t| t.memory()).collect::<Vec<_>>(), true);
+        let lies = lies(&all);
+        let over = over_with(&lies, stale::OLD_TURN, now);
+        let these = all.iter().zip(&lies).zip(&over).filter(|(_, over)| **over).map(|(((_, t), l), _)| (&**t, l.last));
+        Self::count_least(these);
         super::limit::set_behind(all.iter().filter(|(_, t)| t.used.is_least()).map(|(_, t)| t.bytes).sum());
-        // (Something may have been done with one just now, before it counted least.)
-        these.iter().filter(|t| now.saturating_sub(t.used.last()) < stale::OLD_PICTURE).for_each(|t| t.touch());
+    }
+
+    /// These count least from here on, each of them written last in the frame beside it.
+    fn count_least<'a>(these: impl Iterator<Item = (&'a Tex, u32)>) {
+        let these: Vec<(&Tex, u32)> = these.filter(|(t, _)| t.used.goes_first()).collect();
+        stale::count(&these.iter().flat_map(|(t, _)| t.memory()).collect::<Vec<_>>(), true);
+        // (Something may have been done with one just now, before it counted least. To touch any other would make it the last that was written on its
+        // pages, and take the turn from the one that has it.)
+        for (t, _) in these.iter().filter(|(t, last)| t.used.last() != *last) {
+            t.used.again();
+            stale::count(&t.memory(), false);
+        }
     }
 
     /// Those nobody wrote for long, for the log: which sizes have most of it, and how much is surely no part of the picture any more ([`stale`]).
     fn old_ones(&self) -> String {
         let all = self.all();
         let now = all.iter().map(|(_, t)| t.used.last()).max().unwrap_or(0);
-        let over_with = stale::over_with(&lies(&all), now);
+        let over_with = over_with(&lies(&all), stale::OLD_TURN, now);
         let mut kinds: Vec<([u64; 4], u64, u64)> = Vec::new();
         let (mut old, mut over, mut least) = ([0; 2], [0; 2], 0);
         for ((_, t), over_with) in all.iter().zip(over_with) {
@@ -1298,6 +1309,26 @@ pub(crate) fn as_desc<T, const N: usize>(words: &[u32; N]) -> T {
     assert!(size_of::<T>() <= size_of::<[u32; N]>());
     // SAFETY: the D3D12 view descriptions are plain words in this order (`decode`'s test holds the layout to it).
     unsafe { words.as_ptr().cast::<T>().read_unaligned() }
+}
+
+/// Which of these are no part of the picture any more, those whose turn on the pages of the engine's pool is over for `turn` frames among them
+/// ([`stale::turns_over`]; `CLANCY_NATIVE_PICTURE_TURNS=0`: that is not looked at).
+fn over_with(these: &[stale::Lies], turn: u32, now: u32) -> Vec<bool> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let mut over = stale::over_with(these, now);
+    if *ON.get_or_init(|| super::stays_on("CLANCY_NATIVE_PICTURE_TURNS")) {
+        let (mut pages, mut of) = (Vec::new(), Vec::with_capacity(these.len()));
+        for l in these {
+            let from = pages.len();
+            if l.at != 0 {
+                crate::system::memory::pool_pages(l.at, l.bytes, &mut pages);
+            }
+            of.push(from..pages.len());
+        }
+        let turns = stale::turns_over(these, |n| &pages[of[n].clone()], turn, now);
+        over.iter_mut().zip(turns).for_each(|(over, turn)| *over |= turn);
+    }
+    over
 }
 
 /// Where these lie in the engine's memory, how large they are, and when each was last written.
@@ -1402,6 +1433,12 @@ mod tests {
         all.put_behind(now + 1);
         assert_eq!([&old, &depth].map(|t| t.used.is_least()), [false, true]);
         assert!(all.line().contains("; 1 with "));
+        // One whose turn is over counts least though it was written not long ago, and is not taken for written by that; one that was written meanwhile
+        // counts as before.
+        map.used.was(now - stale::OLD_TURN);
+        Textures::count_least([(&*map, now - stale::OLD_TURN), (&*old, now - 1)].into_iter());
+        assert_eq!([&map, &old].map(|t| t.used.is_least()), [true, false]);
+        assert_eq!(map.used.last(), now - stale::OLD_TURN);
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
     }

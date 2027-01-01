@@ -1013,7 +1013,7 @@ unsafe fn interface(block: Block, output: (u32, u32)) {
     const HEIGHT: usize = 0x640;
     // SAFETY: by contract; read in the engine's code.
     unsafe {
-        if output == (3840, 2160) {
+        if !engine::budget::apart(output) {
             block.put(OWN, Kind::Bool, 0.0);
         } else {
             block.put(OWN, Kind::Bool, 1.0);
@@ -1559,12 +1559,12 @@ mod tests {
             assert_eq!(b.get(height_at, Kind::U32), 1080.0);
             super::interface(b, (5120, 1440));
             assert_eq!([0x638, 0x63C, 0x640].map(|at| b.get(at, if at == 0x638 { Kind::Bool } else { Kind::U32 })), [1.0, 7680.0, 2160.0]);
-            // As large as the interface's picture: it needs none.
+            // As large as the interface's picture: one of its own all the same, where the card has room (`engine::budget::apart`).
             let mut s = State { path: PathBuf::new(), unread: None, turned_off: None, opts: opts(""), output: None, changed: Vec::new(), applied_lod: None };
             b.put(width_at, Kind::U32, 3840.0);
             b.put(height_at, Kind::U32, 2160.0);
             assert!(applying(&mut s, b).unwrap().ends_with("the picture is 3840x2160"));
-            assert_eq!(b.get(0x638, Kind::Bool), 0.0);
+            assert_eq!(b.get(0x638, Kind::Bool) == 1.0, engine::budget::apart((3840, 2160)));
         }
         // One the player chose stays; another shape and a larger picture come out of the options together.
         let of = |text: &str| chosen(&opts(text)).map(|(shape, _)| (shape.output, shape.smaller));

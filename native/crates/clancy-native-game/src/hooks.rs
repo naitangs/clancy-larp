@@ -1473,6 +1473,9 @@ pub struct Hooks {
     /// cause upscaler/FG ghosting and character breakup. NOPed so fast turns keep accurate motion
     /// vectors.
     pub turn_limit: Option<Load>,
+    /// The jump past where the console's profile limits the layers the sun's shadows have (to three of the four that the hour and the weather
+    /// ask for): always taken, they have all of them.
+    pub sun_shadow_layers: Option<Load>,
     /// Where a record set is kept from passing its 16-bit capacity.
     pub record_set_guard: Option<RecordSetGuard>,
     /// Where the pool of 48-byte records gets more room.
@@ -2371,6 +2374,8 @@ const HOOKS: &[Hooks] = &[Hooks {
     }),
     // ja +326h becomes nops (fast mouse turns keep full motion vectors).
     turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
+    // `cmp byte ptr [rcx+18Dh], 1` stands before: jne +1Eh becomes jmp +1Eh.
+    sun_shadow_layers: Some(Load { rva: 0x98_0666, old: &[0x75, 0x1E], new: &[0xEB, 0x1E] }),
     weather: Some(Weather {
         // `mov r8b, 1` -> `mov r8b, bl` inside SET_WEATHER_TYPE (honors bPersist=0 on overtime transitions).
         overtime_persist_patch: Load {
@@ -2876,6 +2881,14 @@ mod tests {
             .expect("b99f876b turn_limit entry");
         assert_eq!(l.rva, 0x87_52D4);
         assert_eq!(l.old, [0x0F, 0x87, 0x26, 0x03, 0x00, 0x00]);
+    }
+
+    /// The way without the profile's own number is taken always, and goes where it went.
+    #[test]
+    fn the_sun_shadow_layers_jne_becomes_a_jmp_to_the_same_place() {
+        let l = retail().sun_shadow_layers.expect("b99f876b sun_shadow_layers entry");
+        assert_eq!(l.rva, 0x98_0666);
+        assert_eq!((l.old, l.new), (&[0x75, 0x1E][..], &[0xEB, 0x1E][..]));
     }
 
     #[test]

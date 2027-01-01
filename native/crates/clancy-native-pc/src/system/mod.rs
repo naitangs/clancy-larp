@@ -228,12 +228,21 @@ fn small_card(bytes: u64) -> Option<u64> {
     (bytes != 0 && bytes < 10 << 30).then_some(bytes / 3)
 }
 
-/// The same, less where other programs have much of the card already.
+/// What other programs had of a small card past the usual when the game began.
+static TAKEN: OnceLock<u64> = OnceLock::new();
+
+/// The same; nothing: nobody asked, or nobody knows.
+pub(crate) fn taken_by_others() -> Option<u64> {
+    TAKEN.get().copied()
+}
+
+/// [`small_card`], less where other programs have much of the card already.
 fn small_card_beside_others(bytes: u64) -> Option<u64> {
     let start = small_card(bytes)?;
     let Some(all) = crate::render::card_number().and_then(neighbours::whole_card) else { return Some(start) };
     let others = all.saturating_sub(crate::render::card_memory_ours());
     tracing::info!("the card's memory: other programs have {} MiB of it", others >> 20);
+    let _ = TAKEN.set(neighbours::past_the_usual(others));
     Some(neighbours::beside(start, others, bytes))
 }
 

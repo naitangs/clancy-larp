@@ -374,7 +374,7 @@ fn start_choosable(key: &str) -> bool {
     extra::start(key).is_some_and(|i| !extra::fixed(i) && !crate::panels::f1::lighting::locked(key))
 }
 fn rays_choosable() -> bool {
-    false
+    start_choosable("ray_tracing")
 }
 /// DLSS 5 needs DLSS as the upscaler, which the run must be able to set.
 fn dlss5_choosable(s: &State) -> bool {
@@ -395,8 +395,8 @@ fn choices_now(s: &State) -> (bool, bool, Option<usize>, bool) {
 /// The plan's ray tracing to begin with: what the player runs now (the row's kept value, else
 /// the card's default: off on AMD RX 6000 and 8 GB cards).
 fn rays_now(s: &State) -> bool {
-    match menu::value(s, "ray_tracing").as_deref() {
-        Some(v) => v != "off",
+    match extra::start("ray_tracing").and_then(|i| extra::STARTS[i].values.get(extra::current(s, i))).map(|v| v.0) {
+        Some(v) => v == "hardware",
         None => !crate::panels::f1::base::gpu::ray_tracing_off(),
     }
 }

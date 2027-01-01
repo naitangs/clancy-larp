@@ -244,7 +244,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     // the rows changed this session (`tabs`).
     (
         QUICK,
-        &[("look.section.quick", &["+picture_preset", "resolution", "frame_rate", "upscaler", "upscaler_mode", "frame_generation", "frame_generator", "reflex", "antilag2"])],
+        &[("look.section.quick", &["+picture_preset", "resolution", "frame_rate", "upscaler", "upscaler_mode", "frame_generation", "frame_generator", "+ray_tracing", "reflex", "antilag2"])],
     ),
     // Clancy's F1 order: picture, screen effects, lighting, memory, frame
     // generation, display and info, stats panel, controls, tools.
@@ -263,7 +263,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.upscaler", &["upscaler", "upscaler_mode", "scaling_mode", "+dlss_preset", "fsr4_model", "upscaler_sharpening", "+sharpener"]),
             ("look.section.detail", &["+mip_bias", "+aniso", "taa", "draw_distance", "car_detail_distance"]),
             ("look.section.world", &["crowd_density", "traffic_density"]),
-            ("look.section.ray_tracing", &["+ray_reconstruction", "+rr_preset", "+rr_raw", "fsr_ray_regen", "+water_filter", "reflection_quality", "full_reflections", "reflection_sparkles", "+hw_rt_host", "+hw_rt_positions", "+hw_rt_compact"]),
+            ("look.section.ray_tracing", &["+ray_tracing", "+ray_reconstruction", "+rr_preset", "+rr_raw", "fsr_ray_regen", "+water_filter", "reflection_quality", "full_reflections", "reflection_sparkles", "+hw_rt_host", "+hw_rt_positions", "+hw_rt_compact"]),
         ],
     ),
     (

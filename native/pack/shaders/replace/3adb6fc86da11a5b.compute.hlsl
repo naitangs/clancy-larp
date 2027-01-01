@@ -75,6 +75,7 @@ static bool _13229;
 
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
+#include "heap_atomics.hlsli"
 cbuffer _44_46 : register(b0, space0)
 {
     float4 _46_m0[4] : packoffset(c0);
@@ -2807,7 +2808,7 @@ void comp_main()
                     uint _12095 = asuint(asfloat(view_shifts.Load<uint>((min((min(_12087, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
                     uint _12096 = _12082 + _12095;
                     uint _12104;
-                    heap_RWByteAddressBuffer(min(_12087, NULL_SLOT)).InterlockedAdd((min(((_12096 < _12095) ? _12082 : _12096), 2147483584u) >> 2u) * 4 + 0, _12070, _12104);
+                    HEAP_ATOMICS(heap_RWByteAddressBuffer, min(_12087, NULL_SLOT)).InterlockedAdd((min(((_12096 < _12095) ? _12082 : _12096), 2147483584u) >> 2u) * 4 + 0, _12070, _12104);
                 }
             }
             _12062 = 1u ^ uint(_12065);

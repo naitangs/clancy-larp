@@ -48,10 +48,11 @@ pub(super) const REPAINTED: &[(&str, &str)] =
 pub(super) const MIRROR_LIGHT: &[(&str, &str)] =
     &[("", "look.start.mirror_light.default"), ("0", "menu.choice.off"), ("2", "2"), ("4", "4")];
 
-/// Ray tracing (`CLANCY_MENU_RT`): hardware only; disabling RT is no longer offered in the menu.
+/// Ray tracing (setting `rays`): by the card's cores, by estimates of ordinary programs, or none.
 pub(super) const RAY_TRACING: &[(&str, &str)] = &[
     ("hardware", "look.start.ray_tracing.hardware"),
     ("software", "look.start.ray_tracing.software"),
+    ("off", "menu.choice.off"),
 ];
 
 /// RT build: this build's structures are always built in place, in the title's memory.
@@ -81,7 +82,9 @@ const RAYS_OFF_ONLY: &[&str] =
 /// Whether `key` is dimmed for `ray_tracing`, the Ray tracing row's value. Light estimate
 /// stays open with `CLANCY_AMBIENT_RT` (`band`), which keeps it at work with rays too.
 fn needs_rays_off(key: &str, ray_tracing: &str, band: bool) -> bool {
-    RAYS_OFF_ONLY.contains(&key) && ray_tracing != "off" && !(band && key == "light_estimate")
+    // (By software reflections are always estimated.)
+    let acts = ray_tracing == "off" || (ray_tracing == "software" && key != "reflection_estimate");
+    RAYS_OFF_ONLY.contains(&key) && !acts && !(band && key == "light_estimate")
 }
 
 /// The note of a row that does nothing with the ray tracing the menu shows now, if it is one.

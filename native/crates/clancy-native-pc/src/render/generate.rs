@@ -81,6 +81,11 @@ pub fn ask(count: u32) {
     ASKED.store(count.min(MOST), Relaxed);
 }
 
+/// Whether the player asks for any at all.
+pub(crate) fn asked_for() -> bool {
+    ASKED.load(Relaxed) != 0
+}
+
 pub fn ask_generator(who: Option<u32>) {
     WHO.store(who.unwrap_or(0), Relaxed);
 }

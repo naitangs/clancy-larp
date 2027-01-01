@@ -112,10 +112,12 @@ impl Room {
 
         let scene = d.layout(127, &[(4, 80), (4, 125), (6, 0), (8, 1), (10, 2)], &[], &[]);
         let written = d.layout(23, &[], &[(2, 22), (4, 2), (6, 13), (8, 4), (10, 3)], &[]);
+        // (What resolves the light has the camera beside it.)
+        let lit = d.layout(28, &[], &[(2, 22)], &[(4, 27)]);
         let programs = (1..=count)
             .map(|object| {
                 let p = d.m.take(0x130);
-                put(p + 0xe8, [scene, written]);
+                put(p + 0xe8, [scene, if object == 2 { lit } else { written }]);
                 put(p + 0x108, [SCENE, WRITTEN, 0xff, 0xff]);
                 put(p + 0x112, [4u8, 1]);
                 put(p + 0x120, object);
@@ -128,6 +130,8 @@ impl Room {
         for (slot, record) in [(2, 41), (4, 43), (6, 45), (8, 47), (10, 60)] {
             d.bind(1, slot, d.record(record));
         }
+        d.write(CAMERA, &camera_words());
+        d.constants(4, CAMERA, 480);
         d.set(Pipe::Compute.values().3, RESULTS);
         // All of the picture at one depth: 0.02 of it, five metres away.
         let tracker = d.m.take(0x200);
@@ -235,16 +239,28 @@ fn mirrored(room: &mut Room, colour: u32) -> Vec<u32> {
     (0..8).map(|x| std::array::from_fn::<_, 4, _>(|c| ((f32::from_bits(all[16 * (3 * 8 + x) + 4 + c]) * 255.0).round() as u32) << (8 * c)).iter().sum()).collect()
 }
 
+/// The engine's constants of a camera at the world's middle that looks along -z.
+const CAMERA: u64 = HIGH + 0x400;
+fn camera_words() -> [u32; 120] {
+    let mut words = [0f32; 120];
+    for at in [0, 32] {
+        (0..4).for_each(|i| words[at + 5 * i] = 1.0);
+    }
+    // (Its near plane at 0.1, and depths that begin at 1 there.)
+    (words[16], words[21], words[27], words[30]) = (1.0, 1.0, -1.0, 0.1);
+    words.map(f32::to_bits)
+}
+
 /// The light in R9G9B9E5.
 fn unpacked(v: u32) -> [f32; 3] {
     let by = ((v >> 27) as f32 - 24.0).exp2();
     [0, 9, 18].map(|at| (v >> at & 511) as f32 * by)
 }
 
-const USUAL: Wanted = Wanted { share: 0.8, neutral: 0.0, reflections: 0.0, air: 1.0, mirror: 1.0 };
+const USUAL: Wanted = Wanted { share: 0.8, neutral: 0.0, reflections: 0.0, air: 1.0, mirror: 1.0, probes: true };
 
 fn choose(w: Wanted) {
-    let of = [(Light::Estimate, w.share), (Light::Neutral, w.neutral), (Light::Reflections, w.reflections), (Light::Air, w.air), (Light::Mirror, w.mirror)];
+    let of = [(Light::Estimate, w.share), (Light::Neutral, w.neutral), (Light::Reflections, w.reflections), (Light::Air, w.air), (Light::Mirror, w.mirror), (Light::Probes, f32::from(u8::from(w.probes)))];
     of.into_iter().for_each(|(l, v)| set(l, Some(v.into())));
 }
 
@@ -291,6 +307,15 @@ fn what_rays_would_find_is_estimated() {
         assert!((half(measured[at]) / want - 1.0).abs() < 0.01 && (half(measured[at] >> 16) / want - 0.5).abs() < 0.01, "{:x?}", &measured[at..at + 2]);
     }
     assert_eq!(measured[28..], [0; 14], "a third nobody measured");
+
+    // Without the light by probes their rays are left alone, and the estimate is over the picture as ever.
+    assert!(USUAL.follows(Role::Probes) && !Wanted { probes: false, ..USUAL }.follows(Role::Probes));
+    assert!(!Wanted { share: 0.0, ..USUAL }.follows(Role::Probes));
+    choose(Wanted { probes: false, ..USUAL });
+    assert!(!Wanted::now().probes);
+    (0..5).for_each(|p| room.run(p, 0));
+    let over = unpacked(room.shows(KEPT).0);
+    assert!(over.iter().zip(light).all(|(a, b)| (a / b - 1.0).abs() < 0.05), "{over:?} for {light:?}");
 
     // Half of the light around in the air, and more light with another share.
     choose(Wanted { share: 0.4, air: 0.5, ..USUAL });

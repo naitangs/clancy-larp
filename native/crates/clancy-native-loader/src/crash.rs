@@ -132,6 +132,16 @@ pub fn before_a_crash_ends_it(last: fn(usize)) {
     let _ = LAST.set(last);
 }
 
+/// The registers and the calls of the crash that ends the process: numbers and places in code, nothing of what is in memory.
+static CALLS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+/// So many calls are kept there.
+const CALLS_KEPT: usize = 14;
+
+/// What was in the registers and who called whom, when the process ends in a crash. (The whole report is in the file, which a player need not send.)
+pub fn calls_of_the_crash() -> Option<String> {
+    CALLS.try_lock().ok().filter(|calls| !calls.is_empty()).map(|calls| calls.clone())
+}
+
 /// What runs before a crash that ends the process is written down.
 static FIRST: std::sync::OnceLock<fn(usize)> = std::sync::OnceLock::new();
 
@@ -786,6 +796,7 @@ unsafe fn report_in(what: &str, info: *const EXCEPTION_POINTERS, file: Option<&s
         context.R14,
         context.R15
     ));
+    let mut calls = text.lines().skip(1).map(str::trim).collect::<Vec<_>>().join(" ");
     // On disk before the stack of a crashed thread is walked and what it
     // worked on is read: a fault of our own while that is done ends the
     // process, and this much is known by then.
@@ -795,7 +806,15 @@ unsafe fn report_in(what: &str, info: *const EXCEPTION_POINTERS, file: Option<&s
     }
     let mut line = |l: String| report_line(&mut stderr, &mut text, &l);
     for (i, pc) in unwind(*context).into_iter().enumerate() {
-        line(format!("  #{i:<2} {}", locate(pc as usize)));
+        let place = locate(pc as usize);
+        if i < CALLS_KEPT {
+            calls.push_str(if i == 0 { "; the calls, the last first: " } else { " < " });
+            calls.push_str(&place);
+        }
+        line(format!("  #{i:<2} {place}"));
+    }
+    if all && let Ok(mut kept) = CALLS.try_lock() {
+        *kept = calls;
     }
     if code == EXCEPTION_BREAKPOINT && let Some(index) = crate::tls::title_tls_index() {
         let array: usize;
@@ -1400,6 +1419,13 @@ mod report_tests {
             // What another handler may still take is not written there.
             report_in("first-chance exception", &info, None, false, |_| Vec::new());
         }
+        // The registers and the calls are there for the log too, and not what is in memory. (The second crash had no calls.)
+        let calls = calls_of_the_crash().unwrap();
+        assert!(calls.starts_with("rax 0x0 rbx ") && calls.ends_with(" r14 0xabcd r15 0x0"), "{calls}");
+        // SAFETY: as above.
+        unsafe { report_in("unhandled exception", &info, None, true, |_| (0..20).map(|n| 0x10 + n).collect()) };
+        let calls = calls_of_the_crash().unwrap();
+        assert!(calls.contains(" r15 0x0; the calls, the last first: 0x10 < 0x11 < ") && calls.ends_with(" < 0x1d"), "{calls}");
         let first = first.into_inner();
         assert!(first.starts_with("unix time ") && first.contains(&format!(", process {}, build v{}\nclancy: unhandled exception 0xc0000005 at 0x0 (read 0x248: ", std::process::id(), env!("CARGO_PKG_VERSION"))), "{first}");
         assert!(first.contains(" r14 0xabcd ") && first.ends_with('\n') && !first.contains("  #0"), "{first}");

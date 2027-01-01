@@ -241,9 +241,11 @@ impl App {
                 {
                     if has_new {
                         self.page = SETTINGS;
+                        self.subs[SETTINGS] = PART_SETTINGS_LAUNCHER;
                     } else if self.task.is_none() && !matches!(self.check, Check::Dev | Check::Checking { .. }) {
                         self.start_check(true);
                         self.page = SETTINGS;
+                        self.subs[SETTINGS] = PART_SETTINGS_LAUNCHER;
                     }
                 }
                 ui.add_space(4.0);

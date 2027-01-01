@@ -1185,7 +1185,7 @@
     "look.start.ram_trim.label": "RAM trim",
     "look.start.ray_reconstruction.about": "On: DLSS Ray Reconstruction cleans up ray-traced reflections and lighting. NVIDIA RTX cards with DLSS upscaling and ray tracing on. Default off. Takes effect at the next start.",
     "look.start.ray_reconstruction.label": "Ray Reconstruction (DLSS)",
-    "look.start.ray_tracing.about": "The title's light, shadows and reflections. Hardware: on the card's ray tracing cores. Software: in this build the same as hardware. Off: no scene structures are built, for weaker cards; the light estimate, reflection estimate and mirror light stand in. Takes effect at the next start.",
+    "look.start.ray_tracing.about": "Light, shadows and reflections as real rays of light make them. Hardware: by the card's ray tracing cores, the full picture. Software: no rays; light and reflections are estimated from what is on the screen. It saves card memory and looks simpler. Off: the lightest choice; only the light is estimated, reflections are the simplest. Takes effect at the next start.",
     "look.start.ray_tracing.hardware": "hardware",
     "look.start.ray_tracing.label": "Ray tracing",
     "look.start.ray_tracing.software": "software",

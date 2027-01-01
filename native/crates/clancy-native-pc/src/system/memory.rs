@@ -4,7 +4,7 @@
 //! range is a range: the heaps have memory at once, in pieces the card can be shown ([`pieces`]), what is streamed gets it as it comes
 //! ([`super::streamed`]), the heap both processors use as it is handed out, and the pool of the render targets has none: each of those is a
 //! texture on the card, and its address no more than a name.
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock, PoisonError, RwLock};
@@ -320,7 +320,25 @@ pub(crate) extern "system" fn pool_range(bytes: usize) -> usize {
 pub(crate) fn in_pool(at: u64) -> bool {
     POOL_RANGES.read().unwrap_or_else(PoisonError::into_inner).iter().any(|[from, to]| (*from as u64..*to as u64).contains(&at))
 }
-extern "system" fn pool_page(_at: usize, _number: u64) {}
+
+/// Which page of the pool the engine lays behind each address of 64 KiB, by the pages' numbers.
+static POOL_LAID: RwLock<BTreeMap<usize, u32>> = RwLock::new(BTreeMap::new());
+
+extern "system" fn pool_page(at: usize, number: u64) {
+    let mut laid = POOL_LAID.write().unwrap_or_else(PoisonError::into_inner);
+    match u32::try_from(number) {
+        // (Nought takes the page away.)
+        Ok(number) if (1..=POOL_PAGES as u32).contains(&number) => laid.insert(at / PAGE, number),
+        _ => laid.remove(&(at / PAGE)),
+    };
+}
+
+/// The numbers of the pool's pages behind so many bytes at `at`, one behind the other in `to`. What lies on a page with another thing of the pool's has
+/// it by turns with that: on the console the one that is written has the page, and what the other had there is gone.
+pub(crate) fn pool_pages(at: u64, bytes: u64, to: &mut Vec<u32>) {
+    let (first, end) = (at as usize / PAGE, (at + bytes).div_ceil(PAGE as u64) as usize);
+    to.extend(POOL_LAID.read().unwrap_or_else(PoisonError::into_inner).range(first..end.max(first)).map(|(_, &number)| number));
+}
 
 // ---- The block of the frames' data ---------------------------------------------------------------------------------------------------------
 
@@ -612,6 +630,23 @@ mod tests {
             assert!(is_there(at) && at.is_multiple_of(2 << 20));
             assert_eq!(pieces::around(at).map(|p| (p.from, p.to)), piece.then_some((at, at + 0x30_0000)));
         }
+    }
+
+    #[test]
+    fn a_picture_of_the_pool_is_known_by_the_pages_behind_it() {
+        let at = 0x7f_1230_0000u64;
+        let pages = |at: u64, bytes: u64| {
+            let mut to = Vec::new();
+            pool_pages(at, bytes, &mut to);
+            to
+        };
+        (0..4).for_each(|n| pool_page(at as usize + n * PAGE, 100 + n as u64));
+        assert_eq!(pages(at, 4 * PAGE as u64), [100, 101, 102, 103]);
+        assert_eq!(pages(at + 1, PAGE as u64), [100, 101], "a part of a page is on it");
+        // One is taken away, and another has a number no page has.
+        pool_page(at as usize + PAGE, 0);
+        pool_page(at as usize + 2 * PAGE, 1 + POOL_PAGES as u64);
+        assert_eq!((pages(at, 4 * PAGE as u64), pages(at, 0), pages(at - 4096, 4096)), (vec![100, 103], vec![], vec![]));
     }
 
     #[test]

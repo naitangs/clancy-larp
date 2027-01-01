@@ -291,6 +291,18 @@ impl App {
     }
 
 
+    /// How the native engine makes light and reflections: the card's ray tracing cores, estimates, or the least (the row Ray tracing of F10, in the
+    /// same file).
+    pub(super) fn rays_row(&mut self, ui: &mut egui::Ui) {
+        if !self.native_wanted() {
+            return;
+        }
+        let Ok((_, files)) = self.options_ready(ui) else { return };
+        let opt = options::rays([self.t("rays_hardware"), self.t("rays_software"), self.t("rays_off")]);
+        let note = (self.t("rays_note"), self.more_of("rays_note"));
+        self.option_row(ui, &files, &opt, Some(self.t("rays")), Some(note));
+    }
+
     /// The global illumination after ultra, under the ultra quality: F10's row, with the launcher's
     /// title and note; nothing where this clancy.exe's catalogue has no such row.
     pub(super) fn gi_after_ultra(&mut self, ui: &mut egui::Ui) {

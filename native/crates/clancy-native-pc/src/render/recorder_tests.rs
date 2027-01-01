@@ -56,7 +56,7 @@ impl Lists for AtOnce {
             let list: ID3D12GraphicsCommandList = self.gpu.device.CreateCommandList(0, kind, &a, None).unwrap();
             let number = self.next.fetch_add(1, Relaxed);
             self.open.lock().unwrap().insert(number, (a, Instant::now()));
-            Ok(Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new() })
+            Ok(Open { list: list.cast().unwrap(), number, name: 0, marks: Vec::new(), crumbs: Vec::new(), stood: Default::default() })
         }
     }
     fn send(&self, open: Open, token: usize) {
@@ -1633,4 +1633,23 @@ fn program_cache_handles_two_way_conflicts_and_mru_eviction() {
     cache.clear();
     assert_eq!(cache.get(a), None);
     assert_eq!(cache.get(c), None);
+}
+
+/// Where the converter sends an offset out of all bounds there are noughts too on Intel's cards: the card copies them from there. Every other has memory there.
+#[test]
+fn what_nobody_bound_is_nought_wherever_a_program_looks_on_intels_cards() {
+    use crate::render::card::{self, Intel, TEST_INTEL};
+    let Some(gpu) = Gpu::get() else { return };
+    if card::intel().is_none() {
+        let nothing = super::nothing(&gpu.device).expect("a buffer");
+        assert_eq!((nothing.bytes, nothing.cpu != 0), (super::NOTHING, true));
+    }
+    TEST_INTEL.set(Some(Intel::Other));
+    let nothing = super::nothing(&gpu.device).expect("a buffer");
+    TEST_INTEL.set(None);
+    assert_eq!((nothing.bytes, nothing.va != 0), (super::REACH, true));
+    for at in [0, 0x0fff_fffc, 0x7fff_ffc0, 0xffff_fff0] {
+        assert_eq!(gpu.read_buffer(&nothing.resource, at, 16), [0; 16], "{at:#x}");
+    }
+    assert_eq!(gpu.complaints(), Vec::<String>::new());
 }

@@ -1184,7 +1184,7 @@
     "look.start.ram_trim.label": "Uvolňování RAM",
     "look.start.ray_reconstruction.about": "Zapnuto: DLSS Ray Reconstruction vyčistí odrazy a osvětlení s ray tracingem. Karty NVIDIA RTX se zapnutým upscalingem DLSS a ray tracingem. Výchozí stav je vypnuto. Projeví se při příštím spuštění.",
     "look.start.ray_reconstruction.label": "Ray Reconstruction (DLSS)",
-    "look.start.ray_tracing.about": "Ray tracing hry počítá osvětlení, stíny a odrazy. Hardwarový režim využívá vyhrazená jádra GPU. Softwarový režim v tomto sestavení funguje stejně jako hardwarový. Pro slabší karty lze ray tracing vypnout. Struktury scény se pak nevytvářejí a použije se náhradní osvětlení, náhradní odrazy a osvětlení v zrcadlech. Projeví se při příštím spuštění.",
+    "look.start.ray_tracing.about": "Světlo, stíny a odrazy ze skutečných paprsků. Hardwarově: jádry ray tracingu karty, plný obraz. Softwarově: bez paprsků; světlo a odrazy se odhadují z obsahu obrazovky. Šetří paměť karty, obraz je jednodušší. Vypnuto: nejlehčí volba; odhaduje se jen světlo, odrazy jsou nejjednodušší. Platí od příštího spuštění.",
     "look.start.ray_tracing.hardware": "hardwarový",
     "look.start.ray_tracing.label": "Ray tracing",
     "look.start.ray_tracing.software": "softwarový",

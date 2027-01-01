@@ -1188,7 +1188,7 @@
     "look.start.ram_trim.label": "内存修剪",
     "look.start.ray_reconstruction.about": "开启：DLSS 光线重建可清理光线追踪的反射和光照。需 NVIDIA RTX 显卡，并开启 DLSS 超分辨率和光线追踪。默认关闭。下次启动时生效。",
     "look.start.ray_reconstruction.label": "光线重建 (DLSS)",
-    "look.start.ray_tracing.about": "作品的光照、阴影和反射。硬件：使用显卡的光线追踪核心。软件：在此版本中与硬件相同。关：不构建场景结构，适合较弱的显卡；由光照估算、反射估算和镜面光照代替。下次启动时生效。",
+    "look.start.ray_tracing.about": "用真实光线计算的光照、阴影和反射。硬件：使用显卡的光线追踪核心，画面完整。软件：不追踪光线，根据屏幕内容估算光照和反射，节省显存，画面更简单。关闭：最省资源，只估算光照，反射最简单。下次启动时生效。",
     "look.start.ray_tracing.hardware": "硬件",
     "look.start.ray_tracing.label": "光线追踪",
     "look.start.ray_tracing.software": "软件",

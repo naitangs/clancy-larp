@@ -1186,7 +1186,7 @@
     "look.start.ram_trim.label": "Recorte de RAM",
     "look.start.ray_reconstruction.about": "Activado: DLSS Ray Reconstruction limpia los reflejos y la luz con trazado de rayos. Tarjetas NVIDIA RTX con escalado DLSS y trazado de rayos activados. Desactivado por defecto. Se aplica en el próximo inicio.",
     "look.start.ray_reconstruction.label": "Ray Reconstruction (DLSS)",
-    "look.start.ray_tracing.about": "La luz, sombras y reflejos del título. Hardware: en los núcleos de trazado de rayos de la tarjeta. Software: en esta versión igual que hardware. Desactivado: no se construyen estructuras de escena, para tarjetas más débiles; la estimación de luz, la de reflejos y la luz de espejos los sustituyen. Se aplica en el próximo inicio.",
+    "look.start.ray_tracing.about": "Luz, sombras y reflejos hechos con rayos de luz. Hardware: con los núcleos de ray tracing de la tarjeta, imagen completa. Software: sin rayos; la luz y los reflejos se estiman con lo que hay en pantalla. Ahorra memoria de la tarjeta y la imagen es más simple. Desactivado: lo más ligero; solo se estima la luz y los reflejos son los más simples. Se aplica al volver a abrir el juego.",
     "look.start.ray_tracing.hardware": "hardware",
     "look.start.ray_tracing.label": "Trazado de rayos",
     "look.start.ray_tracing.software": "software",

@@ -777,6 +777,79 @@ pub(super) mod gpu {
         }
     }
 
+    /// `CLANCY_NATIVE_SHADER_DWORD_COMPARES`: every 64-bit compare, and the carry of `v_mad_u64_u32`, gives
+    /// on the host what it gives here, with the form an AMD card has and without, where the
+    /// two sides share a dword too.
+    #[test]
+    fn dword_compares_of_64_bit_integers_are_exact() {
+        let edges = [0, 1, 2, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFE, 0xFFFF_FFFF];
+        let mut cases = Vec::new();
+        for a in edges {
+            for b in edges {
+                for c in edges {
+                    cases.push([a, b, c, 5]);
+                    cases.push([a, b, c, a]);
+                }
+            }
+        }
+        let wide = |lo: u32, hi: u32| u64::from(hi) << 32 | u64::from(lo);
+        let vop3 = |op: u32, dst: u32, carry: u32, src: [u16; 3]| {
+            [0x35 << 26 | op << 16 | carry << 8 | dst, u32::from(src[2]) << 18 | u32::from(src[1]) << 9 | u32::from(src[0])]
+        };
+        // v_cndmask_b32_e64 v0, 0, 1, s[20:21]'s low half: the compare's result as a number.
+        let as_number = vop3(0x101, 0, 0, [128, 129, 20]);
+        type Holds = fn(u64, u64) -> bool;
+        let compares: [(u32, Holds); 12] = [
+            (0xA1, |a, b| (a as i64) < b as i64),
+            (0xA2, |a, b| a == b),
+            (0xA3, |a, b| a as i64 <= b as i64),
+            (0xA4, |a, b| a as i64 > b as i64),
+            (0xA5, |a, b| a != b),
+            (0xA6, |a, b| a as i64 >= b as i64),
+            (0xE1, |a, b| a < b),
+            (0xE2, |a, b| a == b),
+            (0xE3, |a, b| a <= b),
+            (0xE4, |a, b| a > b),
+            (0xE5, |a, b| a != b),
+            (0xE6, |a, b| a >= b),
+        ];
+        let mut wrong = 0;
+        for amd in [false, true] {
+            crate::emit::TEST_RADEON.set(amd.then_some(crate::emit::Radeon::Later));
+            // v[1:2] against v[2:3]: v2 is the high dword of one and the low one of the other.
+            let built = compares.map(|(op, holds)| {
+                let mut body = vop3(op, 20, 0, [vgpr(1), vgpr(2), 0]).to_vec();
+                body.extend(as_number);
+                (op, holds, build_valu_cs(&body))
+            });
+            // v[6:7] = v1 * v2 + v[2:3], its carry in s20: the addend shares v2.
+            let mut body = vop3(0x176, 6, 20, [vgpr(1), vgpr(2), vgpr(2)]).to_vec();
+            body.extend(as_number);
+            let carry = build_valu_cs(&body);
+            crate::emit::TEST_RADEON.set(None);
+            for (op, holds, shader) in &built {
+                run_cases(shader, &cases, |label, [a, b, c, d], got| {
+                    let want = u32::from(holds(wide(a, b), wide(b, c)));
+                    if !amd && label == "hardware" {
+                        // (A Radeon's own compiler gives wrong ones here: an RX 7800 XT did.)
+                        wrong += u32::from(got != want);
+                        return;
+                    }
+                    assert_eq!(got, want, "{label}, AMD {amd}, op {op:#x}, {:#x?}", [a, b, c, d]);
+                });
+            }
+            run_cases(&carry, &cases, |label, [a, b, c, d], got| {
+                let want = (u64::from(a) * u64::from(b)).overflowing_add(wide(b, c)).1;
+                if !amd && label == "hardware" {
+                    wrong += u32::from(got != u32::from(want));
+                    return;
+                }
+                assert_eq!(got, u32::from(want), "{label}, AMD {amd}, carry, {:#x?}", [a, b, c, d]);
+            });
+        }
+        println!("{wrong} wrong answers of this PC's card without the care for AMD's");
+    }
+
     /// d16 data through a typed view the program picks from the view heap,
     /// as the face network keeps its tensors (`R16G16B16A16_UINT`): stored
     /// (`buffer_store_format_d16_xyzw` at element 0 of the unordered view at
@@ -2783,6 +2856,29 @@ pub(super) mod gpu {
         let (handles, widened) = lower::with_split_joins(|| handles_of(&per_lane_skip()));
         assert_eq!(widened, 0, "{handles:?}");
         assert!(all_non_uniform(&handles), "{handles:?}");
+    }
+
+    /// On an AMD card (`CLANCY_NATIVE_SHADER_SPLIT_JOINS`) the skip is each lane's own from the start, the handle
+    /// non-uniform, and the program is still translated. No other card's answer moves.
+    #[test]
+    fn a_descriptor_joined_after_a_skip_is_each_lanes_own_on_an_amd_card() {
+        use crate::emit::{Radeon, TEST_RADEON};
+        let on = |card: Option<Radeon>| {
+            TEST_RADEON.set(card);
+            let got = [translated(&per_lane_skip(), 32, false, true), translated(&per_lane_skip64(), 64, true, false)];
+            TEST_RADEON.set(None);
+            got
+        };
+        for card in [Radeon::Rdna2, Radeon::Rdna3, Radeon::Later] {
+            for (handles, widened) in on(Some(card)) {
+                assert_eq!(widened, 0, "{card:?}: {handles:?}");
+                assert!(!handles.is_empty() && all_non_uniform(&handles), "{card:?}: {handles:?}");
+            }
+        }
+        for (handles, widened) in on(None) {
+            assert_eq!(widened, 1, "{handles:?}");
+            assert!(!handles.is_empty() && all_uniform(&handles), "{handles:?}");
+        }
     }
 
     /// The same join after a branch on SCC of a scalar compare: the whole wave goes one way;

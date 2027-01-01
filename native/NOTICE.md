@@ -894,3 +894,59 @@ switches are those of today).
 
 `crates/clancy-native-loader/src/title_faults.rs` (`gone`, `junction`), `crates/clancy-native-pc/src/engine/wheel_contacts.rs` and `drawn_beside.rs`:
 - From Mandy by OreoFR (GPL-3.0-or-later; `d12057681`, `29c90f52c`, `ac613d16b`), which has them after Tequila by recompdev (GPL-3.0-or-later; `2bbae26c` by Elinchi, `eee046ad` and `173a6399` by napfkuchen1, `340a3b4c` by r3d).
+
+
+`pack/crates/clancy-native-shader/src/emit/bitcode/opt/quad_gradients.rs` with its tests, `emit/mod.rs` (`layer_gradients`) and `pack/crates/clancy-native-pack/src/lib.rs` (`read_at_the_quads_level_now`) with `tests/levels.rs`: on NVIDIA's cards a texture behind a branch is read at the level of the whole quad:
+- From Mandy by OreoFR (GPL-3.0-or-later; `a494b699c`).
+
+`crates/clancy-native-loader/src/crash.rs` (`calls_of_the_crash`) with `crates/clancy-native-pc/src/system/ending.rs`: the log has the registers and the calls of a crash:
+- From Mandy by OreoFR (GPL-3.0-or-later; `9e4ad8b40`).
+
+`crates/clancy-native-pc/src/render/rays/room.rs` (`bytes`): cards of 8 GB with memory to spare get the larger console's room for ray-tracing structures:
+- After Mandy by OreoFR (GPL-3.0-or-later; `941c3a354`).
+
+`pack/crates/clancy-native-shader/src/emit/by_hash/no_weights.rs`, `src/io.rs` (`Halves::met`), `src/emit/mod.rs` (`without_barycentrics`), and `pack/crates/clancy-native-pack` (`Card::barycentrics`): programs without barycentrics for a card that has none (Intel's Arc A series):
+- From Mandy by OreoFR (GPL-3.0-or-later; `90210681b`).
+
+`pack/crates/clancy-native-shader/src/emit/bitcode/fastfp.rs` (`keep_products_whole`), `src/emit/mod.rs` (`whole_products`) and `src/emit/bitcode/opt/lean.rs`: 25 programs behind the reflections keep the console's rule for a ray of endless light on NVIDIA's cards:
+- From Mandy by OreoFR (GPL-3.0-or-later; `67c977d15`).
+
+`pack/crates/clancy-native-shader/src/emit/mod.rs` (`set_intel`, `no_live_quads`, `bytes_apart`, `lds_fence`), `src/emit/lower.rs`, `src/emit/lower/perm.rs`, `src/emit/typed_counts.rs`, `pack/shaders/replace/heap_atomics.hlsli` and the programs that include it: what the compiler and driver of Intel's cards want otherwise:
+- From Mandy by OreoFR (GPL-3.0-or-later; `90210681b` and before, `f01546813`), after `cnf-larp-arc-b580` by MaxiMaster3557 (GPL-3.0-or-later; `0fbca5ac`, `4222c580`).
+
+`crates/clancy-native-pc/src/render/recorder.rs` (`nothing`, `only_addresses`): what nobody bound is addresses without memory, on Intel's cards alone:
+- From Mandy by OreoFR (GPL-3.0-or-later; `1e7783731`), after Suspect 3.2.1 by DKSus17 (`1076cd5`, GPL-3.0) and Xiaohu Native 4.1.2 by larpxiaohu (GPL-3.0-or-later).
+
+`crates/clancy-native-pc/src/engine/waits.rs` and the count of the workers in `src/engine/jobs.rs`: where a frame waits, and a main thread that looks before it sleeps:
+- From Mandy by OreoFR (GPL-3.0-or-later; `2c09f07d8`, `40cae7e61`).
+
+`crates/clancy-native-pc/src/render/estimate.rs`, `estimate_light_tests.rs`, `shaders/estimate.hlsl` (`view`, `remember`, `surround`, `answer`), `src/engine/small.rs` (`sun_layers`): without rays the engine's probes and reflections find the light last seen where they go, and the sun's shadows reach 160 metres:
+- From TrustNo1/Darner, by Avngr001 and trustno1-coder (GPL-3.0-or-later; `2ecab05c`, `6abf3f3a`, `ee044498`, `7628c111`, `4bb7a86e`, `d3d39780`).
+
+`pack/crates/clancy-native-shader/src/emit/mod.rs` (`helper_at_entry`, `asks_in_rounds`, `joins_apart`, `dword_compares`, `ray_sound`), `emit/lower.rs` (`with_helper_at_entry`,
+`compare64`), `emit/rounds_tests.rs`, the test of the compares in `emit/buffer_tests.rs`, and `pack/shaders/replace/sound_rays.hlsli`:
+
+- From Mandy by OreoFR and underlight3d (GPL-3.0-or-later; `06c1c00a0`, `9ac7a159e`, `82f7a2ec0`, `d9844f9d0`, `271c2fbd1`. The question asked once is hombx's, by way of VODKA (`1ccd338a`,
+  GPL-3.0-or-later); the descriptors of each lane are VGLALALA's vodka-rdna's (`e48536b`, GPL-3.0-or-later), by way of Palmline (`47b8ec9`).
+  Which rays the card is not given: after WingVIn 0.1.17 (`246e034a`, GPL-3.0-or-later); the ends of a ray after larp (`d6aba2a66`, `e3f65345c`, gamingwithhomie,
+  GPL-3.0-or-later), which has it from KittenSX's guard in his version of RADV (Mesa, MIT).
+
+`crates/clancy-native-loader/src/detour.rs` (`hooked_at`), `crates/clancy-native-input/src/engine.rs` (a mod's hook that was there first) and `frame.rs` (`confirms_there`):
+
+- From TrustNo1/Darner (GPL-3.0-or-later; `25cf2a44`, `9363238d`).
+
+`pack/shaders/replace/fog_tiles.hlsli`, `fog_tiles_burst.hlsli` and the fifteen programs that include them (`alone` in their `.tabled` files):
+
+- From recompdev/tequila v1.0.0 (GPL-3.0-or-later; `4132e909`, `f5398173`), by way of Mandy by OreoFR (GPL-3.0-or-later; `eeb0c7c04`, `e27ee3c74`).
+
+`crates/clancy-native-pc/src/render/stood.rs` (the card notes how far it is, for the report on a lost one):
+
+- From Mandy by OreoFR and underlight3d (GPL-3.0-or-later; `56a1d0429`, `d000b244f`, `70c3203c4`), written anew for this recorder.
+
+`crates/clancy-native-pc/src/render/stale.rs` (`turns_over`) and `src/system/memory.rs` (`pool_pages`):
+
+- From Shiraz by 2archiver (GPL-3.0-or-later; `3c7b6ac`), after Tequila (`2e1260be`, GPL-3.0-or-later), by way of Visix.
+
+`crates/clancy-native-pc/src/render/carry.rs` (`Books::take`, `make_room`, `land`):
+
+- From Suspect 3.3.0 by DKSus17 (GPL-3.0-or-later; `12b1eae`), by way of Mandy by OreoFR (GPL-3.0-or-later; `7109cc75d`).

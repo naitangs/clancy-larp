@@ -111,6 +111,8 @@ pub struct Made {
     /// How often the driver refused it so far, and when it may be asked again, by [`clock`] ([`AGAIN`]).
     tries: AtomicU8,
     again: AtomicU64,
+    /// What the card notes when a list goes on with it ([`super::stood`]).
+    marked: OnceLock<u32>,
 }
 
 thread_local! {
@@ -303,6 +305,12 @@ impl Made {
         BEING_SET.set(std::ptr::null());
     }
 
+    /// The number the card notes when a list goes on with it; `open` is about to.
+    #[inline]
+    pub(super) fn marked(&self, open: &super::recorder::Open) -> u32 {
+        *self.marked.get_or_init(|| super::stood::number(open, || self.recipe.as_ref().map(|r| r.programs.to_string()).unwrap_or_default()))
+    }
+
     /// The programs, and what became of the state so far.
     pub(super) fn past(&self) -> String {
         let programs = self.recipe.as_ref().map(|r| r.programs.to_string()).unwrap_or_default();
@@ -420,6 +428,7 @@ impl Made {
             since: AtomicU64::new(0),
             tries: AtomicU8::new(0),
             again: AtomicU64::new(0),
+            marked: OnceLock::new(),
         }
     }
 }

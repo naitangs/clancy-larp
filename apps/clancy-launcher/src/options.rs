@@ -379,6 +379,23 @@ pub const DISTANCES: [&str; 3] = ["object_detail_distance", "grass_lod", "textur
 /// The layer's crowd and traffic options, shown on the Graphics page beside the distances.
 pub const POPULATION: [&str; 2] = ["crowd_density", "traffic_density"];
 
+/// The native engine's way with rays (`settings.ini`), which the catalogue, the normal engine's, does not have: shown on the Graphics page.
+pub const RAYS: [&str; 3] = ["hardware", "software", "off"];
+
+/// [`RAYS`]'s option, with these words for its values.
+pub fn rays(words: [&str; 3]) -> Opt {
+    Opt {
+        store: Store::Settings,
+        key: "rays".to_owned(),
+        when: When::Start,
+        default: RAYS[0].to_owned(),
+        name: String::new(),
+        help: String::new(),
+        values: RAYS.iter().zip(words).map(|(v, w)| ((*v).to_owned(), w.to_owned())).collect(),
+        costs: Vec::new(),
+    }
+}
+
 /// The layer's global illumination after ultra (off by default): the probes of the level chosen put
 /// back, and the reflections' squares gone, after the game was played at ultra. Shown on the Graphics
 /// page under the ultra quality, not among F10's rows.
@@ -638,7 +655,8 @@ impl Values {
             .map(|st| (st, std::fs::read(files.path(st)).map(|b| decode(&b)).unwrap_or_default()))
             .collect();
         let mut values = Vec::new();
-        for opt in cat.tabs.iter().flat_map(|t| &t.sections).flat_map(|s| &s.opts) {
+        let own = rays(RAYS);
+        for opt in cat.tabs.iter().flat_map(|t| &t.sections).flat_map(|s| &s.opts).chain([&own]) {
             let of = |store: Store| texts.iter().find(|(st, _)| *st == store).expect("every store").1.as_str();
             // (The native engine's own line first.)
             let own = (files.native && opt.store == Store::Menu && NATIVE_IN_SETTINGS.contains(&opt.key.as_str()))

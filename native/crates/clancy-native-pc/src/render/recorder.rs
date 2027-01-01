@@ -45,6 +45,7 @@ use super::records::{Says, Words};
 use super::resources::{self, Name, What};
 use super::slow;
 use super::space::{Space, Wants};
+use super::stood;
 use super::targets::Targets;
 use super::textures::{Shape, Tex, Textures};
 use super::work;
@@ -59,12 +60,39 @@ const PIECE: u64 = 64 << 10;
 const MOST_WORDS: u32 = (PIECE / 4) as u32;
 /// Zeros that stand for constants and raw bytes nobody bound.
 const NOTHING: u64 = 1 << 20;
+/// All that 32 bits reach from an address on.
+const REACH: u64 = 4 << 30;
 /// No slot, no place, no value.
 const NONE: u32 = u32::MAX;
 /// Bytes that are written down of what a program that is looked at reads.
 const LOOKED: u64 = 4096;
 /// Entries of a table whose layout does not say how many it has.
 const UNSAID: u32 = 64;
+
+/// What stands for constants and raw bytes nobody bound: on Intel's cards addresses for all that 32 bits reach, and no memory, as in the windows
+/// ([`super::space`]) where nothing lies. What is read there is nought, and what is written is lost. A view by an address alone has no end for the card, and the
+/// converter takes an offset out of all bounds for one just below 2 GiB: behind a buffer of [`NOTHING`] that is somebody else's memory, or none at all, and
+/// the card is lost. (Every other card has real noughts, as before: Radeons are reported to have stopped with addresses alone.)
+fn nothing(device: &ID3D12Device) -> Result<Mapped, String> {
+    if super::card::intel().is_none() {
+        return Mapped::new(device, NOTHING);
+    }
+    only_addresses(device, REACH).or_else(|| {
+        tracing::warn!("PC renderer: no {} GiB of addresses for what nobody bound; it has {} KiB of noughts", REACH >> 30, NOTHING >> 10);
+        None
+    }).map_or_else(|| Mapped::new(device, NOTHING), Ok)
+}
+
+/// A buffer of so many bytes that has addresses and no memory.
+fn only_addresses(device: &ID3D12Device, bytes: u64) -> Option<Mapped> {
+    let desc = super::space::buffer_desc(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: a plain creation.
+    unsafe { device.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) }.ok()?;
+    let resource = made?;
+    // SAFETY: a plain query. (Nobody writes it in place: it has no address for the processor.)
+    Some(Mapped { va: unsafe { resource.GetGPUVirtualAddress() }, resource, cpu: 0, bytes, short: 0 })
+}
 
 /// A list of ours that is being recorded.
 pub(crate) struct Open {
@@ -77,6 +105,8 @@ pub(crate) struct Open {
     pub(crate) marks: Vec<u64>,
     /// What its markers stand for, while the runtime keeps its commands ([`crash`]).
     pub(crate) crumbs: Vec<crash::Crumb>,
+    /// What the card notes of how far it is in it ([`stood`]).
+    pub(crate) stood: stood::Stood,
 }
 
 /// What the engine says of textures' states and of memory.
@@ -305,7 +335,7 @@ impl Renderer {
                 signature(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH, 12)?,
             ],
             pieces: Blocks::new((views.tables.bytes - WORDS) / PIECE),
-            nothing: Mapped::new(device, NOTHING)?,
+            nothing: nothing(device)?,
             kept: Kept::new(space.clone()),
             rays: Rays::new(device, space.mapper())?,
             estimate: Estimate::default(),
@@ -866,10 +896,23 @@ impl Recorder {
     #[inline]
     pub(super) fn mark(&mut self, kind: u64, name: impl Fn() -> String) {
         self.crumb(&name);
+        if let Some(open) = &mut self.open {
+            stood::goes_on_with_ours(open, kind);
+        }
         if let Some(clock) = clock::running()
             && let Some(open) = &mut self.open
         {
             clock.mark(open, kind, name);
+        }
+    }
+
+    /// Puts the barriers that wait into the list, and behind them has the card note that `made` is next.
+    #[inline]
+    fn emit_for(&mut self, list: &ID3D12GraphicsCommandList7, made: &Made) {
+        let waited = self.tracker.waits_for_all();
+        self.tracker.emit(list);
+        if let Some(open) = &mut self.open {
+            stood::goes_on(open, made.marked(open), waited);
         }
     }
 
@@ -970,6 +1013,7 @@ impl Recorder {
                 open.name = self.number;
                 // SAFETY: a fresh list of ours; heaps that live as long as we do.
                 unsafe { open.list.SetDescriptorHeaps(&r.views.heaps()) };
+                stood::begins(&mut open);
                 work::begins(&open);
                 self.open = Some(open);
             }
@@ -1036,6 +1080,7 @@ impl Recorder {
             }
             clock::closes(&mut open);
             work::ends(&open);
+            stood::ends(&open);
             // SAFETY: a list of ours, recorded on this thread.
             if let Err(e) = unsafe { open.list.Close() } {
                 r.why(&format!("a list that does not close: {e}"));
@@ -1044,6 +1089,7 @@ impl Recorder {
             }
             self.tally.lists += 1;
             crash::sent(&mut open);
+            stood::sent(&mut open);
             r.lists.send(open, self.token);
         } else {
             self.tracker.forget();
@@ -1258,7 +1304,7 @@ impl Recorder {
                 // (The record of a lost card copies an indirect draw's numbers in front of it.)
                 self.no_draw_next();
             }
-            self.tracker.emit(&list);
+            self.emit_for(&list, made);
             let counted = if listing::on() { listing::count(&list) } else { None };
             let mut drawn = true;
             if let Work::Indirect { .. } = work {
@@ -1417,7 +1463,7 @@ impl Recorder {
             if indirect.is_none() {
                 self.mark_depth_full_overwrite(pipe, groups);
             }
-            self.tracker.emit(&list);
+            self.emit_for(&list, made);
             let role = self.role();
             if role == Some(Role::Misses) && self.misses_nothing(pipe) {
                 self.reflect_nothing(&list, pipe);

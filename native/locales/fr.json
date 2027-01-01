@@ -1188,7 +1188,7 @@
     "look.start.ram_trim.label": "Allègement de la RAM",
     "look.start.ray_reconstruction.about": "Activé : DLSS Ray Reconstruction nettoie les reflets et l'éclairage en ray tracing. Cartes NVIDIA RTX avec la mise à l'échelle DLSS et le ray tracing activés. Désactivé par défaut. Prend effet au prochain démarrage.",
     "look.start.ray_reconstruction.label": "Ray Reconstruction (DLSS)",
-    "look.start.ray_tracing.about": "La lumière, les ombres et les reflets du titre. Matériel : sur les cœurs de lancer de rayons de la carte. Logiciel : dans cette version, identique au matériel. Désactivé : aucune structure de scène n’est construite, pour les cartes plus faibles ; l’estimation de lumière, celle des reflets et la lumière des miroirs prennent le relais. Prend effet au prochain démarrage.",
+    "look.start.ray_tracing.about": "Lumière, ombres et reflets calculés par de vrais rayons. Matériel : par les cœurs de ray tracing de la carte, image complète. Logiciel : sans rayons ; la lumière et les reflets sont estimés d'après l'écran. Économise la mémoire de la carte, image plus simple. Désactivé : le plus léger ; seule la lumière est estimée, reflets les plus simples. Prend effet au prochain démarrage.",
     "look.start.ray_tracing.hardware": "matériel",
     "look.start.ray_tracing.label": "Lancer de rayons",
     "look.start.ray_tracing.software": "logiciel",

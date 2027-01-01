@@ -568,7 +568,7 @@ impl Module {
     /// reader, or its predecessor for a phi), every phi names each predecessor once, and every
     /// instruction stands in one block. The rewrite's own check: a module that fails it is
     /// not written.
-    fn well_formed(&self) -> Result<(), Why> {
+    pub(in crate::emit::bitcode) fn well_formed(&self) -> Result<(), Why> {
         let (rpo, preds, idom) = self.analyze();
         let mut place: Vec<Option<(usize, usize)>> = vec![None; self.insts.len()];
         for &b in &rpo {

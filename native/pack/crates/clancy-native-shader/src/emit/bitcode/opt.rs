@@ -149,6 +149,7 @@ pub const DEFAULT: u32 = ALL & !MORE & !LICM & !GUARDS;
 mod guards;
 mod lean;
 mod more;
+mod quad_gradients;
 
 /// `CLANCY_LICM_CBUF`: which loop-invariant reads leave loops from blocks that run
 /// conditionally ([`Module::can_hoist`]): 1 (the default) constant buffer rows at constant
@@ -1862,7 +1863,7 @@ impl Module {
     fn heap_index_kinds(&self) -> Vec<u8> {
         let mut kinds = vec![0u8; self.insts.len()];
         // (Only that compiler wants it: other cards' programs stay as they are.)
-        if crate::emit::radeon() != Some(crate::emit::Radeon::Later) {
+        if !matches!(crate::emit::radeon(), Some(crate::emit::Radeon::Rdna3 | crate::emit::Radeon::Later)) {
             return kinds;
         }
         for inst in &self.insts {

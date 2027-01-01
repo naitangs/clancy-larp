@@ -26,6 +26,7 @@ mod page_display;
 mod page_quality;
 mod page_performance;
 mod page_bench;
+mod key_board;
 mod page_controls;
 mod page_options;
 mod page_saves;
@@ -83,6 +84,8 @@ const PART_GAMEPAD: usize = 2;
 const PART_INSTALLED: usize = 0;
 const PART_CATALOG: usize = 1;
 const PART_EXTRAS: usize = 2;
+const PART_SETTINGS_LAUNCHER: usize = 0;
+const PART_SETTINGS_GAME: usize = 1;
 
 /// The names (text keys) of a page's sub-tabs, in order; none for a page without.
 fn parts_of(page: usize) -> &'static [&'static str] {
@@ -90,6 +93,7 @@ fn parts_of(page: usize) -> &'static [&'static str] {
         GRAPHICS => &["part_image", "part_upscaling", "part_quality", "part_f10"],
         CONTROLS => &["part_general", "part_keys", "part_gamepad"],
         MODS => &["part_installed", "part_catalog", "part_extras"],
+        SETTINGS => &["grp_launcher", "grp_game"],
         _ => &[],
     }
 }
@@ -540,6 +544,8 @@ struct KeysView {
     rx: Option<(Lang, Receiver<KeysAnswer>)>,
     /// A read again was asked for while one was under way: it is started once that one ends.
     again_after: bool,
+    /// The key of the drawing the list is kept to ([`key_board`]).
+    shown: Option<usize>,
     /// A modifier pressed while waiting for a key, taken only at its release ([`controls::capture`]).
     pending: Option<egui::Key>,
     /// The data folder and the game folder the catalogue was read for: read again where they change.
@@ -4325,6 +4331,7 @@ impl App {
     /// picture).
     pub fn open_versions(&mut self) {
         self.page = SETTINGS;
+        self.subs[SETTINGS] = PART_SETTINGS_LAUNCHER;
         self.versions.open = true;
     }
 

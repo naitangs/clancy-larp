@@ -208,6 +208,11 @@ pub(super) fn stops() {
     GONE.store(true, Relaxed);
 }
 
+/// Whether it is.
+pub(super) fn gone() -> bool {
+    GONE.load(Relaxed)
+}
+
 fn keep(list: usize, crumbs: Vec<Crumb>) {
     if !GONE.load(Relaxed) {
         lists().insert(list, crumbs);
@@ -264,7 +269,7 @@ fn to_blame(known: &str) -> &'static [&'static str] {
 
 /// What the runtime kept, as far as it was to.
 fn known(device: &ID3D12Device) -> String {
-    let mut text = String::new();
+    let mut text = super::stood::told();
     if watched() {
         text += &fault(device);
     }

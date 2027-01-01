@@ -93,6 +93,7 @@ static const uint _138[1194] = { 1065353216u, 0u, 0u, 0u, 1065353216u, 0u, 0u, 0
 
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
+#include "heap_atomics.hlsli"
 // The host top level of structure view 0 (table at root parameter 1, dword 32, console +0x80: sites 1, 2).
 RaytracingAccelerationStructure scene0 : register(t248, space1);
 // The host top level of structure view 1 (table at root parameter 1, dword 56, console +0xE0: site 3).
@@ -6061,7 +6062,7 @@ void comp_main()
                     uint _18532 = asuint(asfloat(view_shifts.Load<uint>((min((min(_18524, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
                     uint _18533 = _18519 + _18532;
                     uint _18541;
-                    heap_RWByteAddressBuffer(min(_18524, NULL_SLOT)).InterlockedAdd((min(((_18533 < _18532) ? _18519 : _18533), 2147483584u) >> 2u) * 4 + 0, _18507, _18541);
+                    HEAP_ATOMICS(heap_RWByteAddressBuffer, min(_18524, NULL_SLOT)).InterlockedAdd((min(((_18533 < _18532) ? _18519 : _18533), 2147483584u) >> 2u) * 4 + 0, _18507, _18541);
                 }
             }
             _18498 = 1u ^ uint(_18502);
@@ -6106,7 +6107,7 @@ void comp_main()
                     uint _18593 = asuint(asfloat(view_shifts.Load<uint>((min((min(_18585, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
                     uint _18594 = _18580 + _18593;
                     uint _18602;
-                    heap_RWByteAddressBuffer(min(_18585, NULL_SLOT)).InterlockedAdd((min(((_18594 < _18593) ? _18580 : _18594), 2147483584u) >> 2u) * 4 + 0, _18568, _18602);
+                    HEAP_ATOMICS(heap_RWByteAddressBuffer, min(_18585, NULL_SLOT)).InterlockedAdd((min(((_18594 < _18593) ? _18580 : _18594), 2147483584u) >> 2u) * 4 + 0, _18568, _18602);
                 }
             }
             _18559 = 1u ^ uint(_18563);

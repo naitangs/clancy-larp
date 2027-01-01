@@ -1643,6 +1643,10 @@ That copies of a character's decorations have to be cut to the level they go int
 (render/transfer.rs; written here): found by edsuuu, VI-BR-PORT 7377418, by way
 of hanpa111's leonida-meshcompute.
 
+The launcher's keyboard with each key tinted by what it does (apps/clancy-launcher/
+src/ui/key_board.rs; drawn and written here): an idea seen in PengVIn
+(rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b, by PengVIn, GPL-3.0-or-later).
+
 Changes in this tree were made with Claude Code (https://claude.com/claude-code).
 
 This repository contains no game files, code or assets, and it is not

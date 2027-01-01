@@ -77,6 +77,7 @@ mod vehicle_pool;
 pub mod view_angle;
 pub mod water_clock;
 pub mod water_order;
+pub(crate) mod waits;
 mod weather;
 mod weathers;
 pub mod wide_interface;
@@ -181,7 +182,11 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         joinwake::install(crate::title::BUILD, base);
         jobs::install(base)?;
         job_share::install(base);
-        order::install(base, hooks)?;
+        waits::install(base)?;
+        // (The lighting in parts comes with an order of its own.)
+        if !split::active() {
+            order::install(base, hooks)?;
+        }
         effects::install(base)?;
         first_person::install(base, hooks)?;
         view_angle::install(base)?;

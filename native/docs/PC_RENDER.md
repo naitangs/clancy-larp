@@ -775,7 +775,7 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
   comes out of the same view (`Source::Address`).
 
 A program names a structure by a view in a table; it is bound as a root view (`t248` and on). `rt_pack.py` of the notes puts these rows into the
-binding data. The setting `ray_tracing` = off (`CLANCY_RAY_TRACING`; `CLANCY_NATIVE_RENDER_RAYS=0` does the same) builds nothing: every structure is an empty one,
+binding data. The setting `rays` = off or software (`CLANCY_RAY_TRACING`; `CLANCY_NATIVE_RENDER_RAYS=0` does the same) builds nothing: every structure is an empty one,
 and the engine is told that one of geometry takes no memory, so it keeps none for them. It counts from the start of the program.
 
 **Programs written by hand take a table's word as a view's number** wherever they do not read constants with it. The binding data has to
@@ -798,7 +798,7 @@ A left-out draw counts as `left out` in the log's line of counts.
 
 ## Light without rays
 
-`estimate.rs`, `shaders/estimate.hlsl` (from Clancy's `ambient.rs`, `mirror.rs` and `light_records.rs`). With `ray_tracing` off the engine's rays find
+`estimate.rs`, `shaders/estimate.hlsl` (from Clancy's `ambient.rs`, `mirror.rs` and `light_records.rs`). With `rays` at off or software the engine's rays find
 nothing, and its programs leave the sky's light or none where walls, floors and lamps should give some. Programs are known by the sums of their code, and
 passes of ours follow right behind them in the same list; with rays on none of this runs.
 
@@ -809,8 +809,30 @@ passes of ours follow right behind them in the same list; with rays on none of t
 | the same | writes one grey light everywhere instead | `neutral_probe` (off) |
 | lights the air, and the layer one sees through | no brighter than a multiple of the light around | `fog_cap` (1; for the second always 1) |
 | gives reflections without a hit the sky | the sky is left out; with the setting, the gathered light along the reflected ray | `reflection_estimate` (off) |
+| gives the rays of its probes the sky's light | what was seen where each goes; then nothing is put over the light of surfaces | `light_estimate` (0.8) |
 | measures light at places (a phone's screen has its light from there) | no less than three times the light around | |
 | makes a mirror's mask, then draws the sky into the mirror's view | the light around on the colours of what the mirror shows | `mirror_light` (1) |
+
+The light of surfaces is the engine's own work: its probes on the screen send out rays, and all it does with what those find (into the probes, over the
+picture and the frames, into cloth and what is thin) runs without rays too, where every ray finds the sky. So the pass of ours goes behind the program that
+gives those rays the sky's light, and gives each the light of what is where it goes. That is known from 32x32 directions of the world around the
+camera, which keep the light that was seen there and how far off it was: a ray goes on until it is behind that. Past all of it is the sky, which stays as
+the engine has it. Where nobody has looked yet it is as beside that, but half as bright and no brighter than the light around, as a guess with a window in
+it lights a whole room. What stands alone before the camera, as the player does, is left out for what is beside it. When the camera has gone 0.2 metres all
+of it is looked at anew from its new place, or the road seen from below would stand before the sky for a camera that went up. A ray that goes behind
+something, as behind the wall beside a door, does not end there but gets the light of the room it goes into. Reflections find in the same directions what is
+where they go. The camera for this is in the constants of the engine's programs.
+
+Where that program did not run for 60 frames, or something it reads is not what we know, the light is put over the picture instead, as before. `CLANCY_AMBIENT_PROBES=0`
+does that everywhere, to compare the two. A frame or a few without answers change nothing: the lists are recorded by several threads, so the one
+that resolves the light may come first, and what no lamp lights went dark at night for as long as that was so. The line of counts says how often it was.
+
+The gathering is the dear part: each of the 160x90 points goes through all cells, and so do up to three other surfaces beside each. Those three
+(`gather_more`) are for the light over the picture alone, so they are only gathered in front of it. The points' own surfaces are always gathered: the air,
+what one sees through, reflections and mirrors read them.
+
+`rays` at software is the same with reflections estimated whatever `reflection_estimate` says. (The setting was `ray_tracing` before; an `off` that presets of earlier
+versions left there does not count.)
 
 The settings count from the next frame on; their variables are `CLANCY_AMBIENT`, `CLANCY_PROBE_NEUTRAL`, `CLANCY_AMBIENT_AIR`, `CLANCY_AMBIENT_SPECULAR` and
 `CLANCY_MIRROR_AMBIENT`, with any number. Water keeps the sky it reflects. The log says once for each program
@@ -1126,6 +1148,14 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `CLANCY_MESH_REST=1` | no mesh pipeline stays bound in front of work that is no draw, to try it on a card that stops; off by itself |
 | `CLANCY_D3D12_DRED=1` | when the card is lost: which command of which list it was at, by name, and of what size an indirect draw or dispatch was; every instance of a ray list is looked at (slow) |
 | `CLANCY_NATIVE_RENDER_SWAP=<folder>` | `<hash>.<stage>.dxil` in it run in the place of the pack's |
+| `CLANCY_NATIVE_SHADER_FOG_BURSTS=0` | on NVIDIA's cards the march through the fog is the translation for all of its 32 kinds of tile, as on every other card; by itself it is ours for fifteen of them, which asks for what a step reads in a few bursts |
+| `CLANCY_NATIVE_SHADER_HELPER_AT_ENTRY=0` | on RX 7000 cards the pixel programs that take their lanes apart in loops ask in each round whether a pixel is a helper, where such cards stop; without it they ask once, as they begin. The pack is made again only with another number of it |
+| `CLANCY_NATIVE_SHADER_SPLIT_JOINS=0` | on AMD's cards the whole wave takes a branch behind which a descriptor of either side goes on; without it each lane keeps its own |
+| `CLANCY_NATIVE_SHADER_DWORD_COMPARES=0` | on AMD's cards 64-bit whole numbers are compared as they are, which their driver gets wrong where both sides share a dword |
+| `CLANCY_NATIVE_SHADER_RAY_SOUND=0` | on AMD's cards a ray that comes from or goes to infinity, or goes nowhere, reaches the card |
+| `CLANCY_NATIVE_CARD_MARKS=0` | the card does not note how far it is in our lists; by itself it does, on every card, and when it is lost the failure line names the programs it had begun and not finished, and which of them were new (`stood.rs`) |
+| `CLANCY_NATIVE_PICTURE_TURNS=0` | a picture of the engine's pool whose memory another one was written over since stays on a full card as long as any other; by itself it counts least after 120 frames, and on a small card it goes beside the card after 1200 |
+| `CLANCY_NATIVE_COPY_ROOM_SHARED=0` | by copies (a PC without Resizable BAR), each list of them has pieces of memory of its own for the bytes that wait, made while others wait for it (`carry.rs`) |
 | `CLANCY_NATIVE_KILL_BY_DEPTH=<0 or 1>` | RX 7000 cards: which pixel programs behind a mesh program leave pixels out by a depth of 0 and not by `discard`, where such cards stop; without it those players' cards stopped in, `1` all that can, `0` none |
 | `CLANCY_NATIVE_RENDER_EVERY=<frames>` | how often the counts are logged |
 | `CLANCY_NATIVE_RENDER_LATE_FILES=<ms>` | every texture of the files comes so much later (to find work that does not wait for one) |

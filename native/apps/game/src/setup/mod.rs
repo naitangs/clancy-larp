@@ -18,10 +18,11 @@ const LIBRARY: &str = "clancy_native.dll";
 const PACK: &str = "render.pack";
 const PACK_TAG: &[u8; 8] = b"CLNPACK2";
 /// Another number, and every player's pack is made again; what comes out the same is taken from the one before.
-/// (9: the power cables and their shadows; on AMD's RX 6000 and RX 7000 kinds every program, which came out shorter.)
-const PACK_VERSION: u32 = 9;
-/// That of AMD's RX 7000 kind: wider cables. The others keep their packs.
-const PACK_VERSION_RDNA3: u32 = 10;
+/// (10: on NVIDIA's cards textures behind a branch at the level of the whole quad and endless light in reflections, on Intel's what their compiler wants
+/// otherwise, and on AMD's what kept cards from being lost: descriptors that are each lane's own, compares by dwords, and no ray without a place or a way.)
+const PACK_VERSION: u32 = 10;
+/// That of AMD's RX 7000 kind, which had number 10 for its wider cables, and in which a program asks once whether a pixel is a helper.
+const PACK_VERSION_RDNA3: u32 = 11;
 /// The oldest version anything is taken from. (With the fourth most programs for NVIDIA's cards came out otherwise, and two thousand for AMD's:
 /// packs from before it are of no use, whatever `clancy_native_pack` has in its lists.)
 const TAKEN_SINCE: u32 = 4;
@@ -266,7 +267,8 @@ fn version_for(card: clancy_native_pack::Card) -> u32 {
 
 /// The oldest version of the pack for a kind of card that programs are taken from.
 fn taken_since(card: clancy_native_pack::Card) -> u32 {
-    if card.rdna2 || card.rdna3 { 9 } else { TAKEN_SINCE }
+    // (Intel's: every program anew.)
+    if !card.amd && !card.nvidia { PACK_VERSION } else if card.rdna2 || card.rdna3 { 9 } else { TAKEN_SINCE }
 }
 
 fn pack(folder: &Path, game: &Path, kind: &str, far: &Far) -> Result<(), Refusal> {
@@ -296,7 +298,10 @@ fn pack(folder: &Path, game: &Path, kind: &str, far: &Far) -> Result<(), Refusal
     let all = containers.len() as u64;
     let out = folder.join("render.pack.part");
     let before = folder.join(PACK);
-    let before = fits(folder, kind, taken_since(card)..=version - 1).then_some(before.as_path());
+    // (A card without barycentrics also goes on from its maker's usual pack, of this version too: what the card would refuse is made anew.)
+    let usual = kind.replace(clancy_native_pack::NO_BARYCENTRICS, "");
+    let from_usual = usual != kind && fits(folder, &usual, taken_since(card)..=version);
+    let before = (from_usual || fits(folder, kind, taken_since(card)..=version - 1)).then_some(before.as_path());
     let tell = |done: u64, of: u64| far.say("compiling", (u128::from(done) * u128::from(all) / u128::from(of.max(1))) as u64, all);
     let went = clancy_native_pack::make(&containers, card, before, &work, &out, threads, &|_| Ok(()), &tell).map_err(other)?;
     let made: usize = went.made.iter().sum();

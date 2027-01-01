@@ -36,6 +36,11 @@ pub(crate) struct Ours {
     raw: [Option<&'static [u8]>; 2],
     /// Of one that traces, the same with every ray a miss, for a card that refuses the other (`shaders/replace/no_rays.hlsli`).
     no_rays: Option<&'static [u8]>,
+    /// Likewise with sound rays alone given to the card, for a Radeon (`shaders/replace/sound_rays.hlsli`, `emit::ray_sound`).
+    sound: Option<&'static [u8]>,
+    /// Of one that counts in the title's buffers of a format, `code` and `no_rays` with those counts through typed views, for an Intel card
+    /// (`emit::typed_counts`).
+    typed: [Option<&'static [u8]>; 2],
 }
 
 /// Programs of which the ready pack has the plain translation, its views in the root signature, where our replacement opens each view through
@@ -95,9 +100,10 @@ const RAY_WALKS: [u64; 7] = [
     0xf607_780a_a8e5_02d0,
 ];
 
-/// Whether one of ours stands for program `hash` in this card's pack.
+/// Whether one of ours stands for program `hash` in this card's pack. (One that is there with its views at registers alone was written for the registers
+/// of NVIDIA's cards: [`Ours::alone`].)
 pub(crate) fn has(hash: u64) -> bool {
-    OURS.iter().any(|o| o.hash == hash) && !(emit::lean() && TRANSLATED.contains(&hash)) && !(emit::host_amd() && RAY_WALKS.contains(&hash))
+    OURS.iter().any(|o| o.hash == hash && (!o.alone() || emit::fog_bursts())) && !(emit::lean() && TRANSLATED.contains(&hash)) && !(emit::host_amd() && RAY_WALKS.contains(&hash))
 }
 
 /// Whether a compiled program asks for a card that traces rays out of it.
@@ -112,6 +118,14 @@ pub(crate) fn traces(code: &[u8]) -> bool {
 /// Whether one of ours for program `hash` has a raw form.
 pub(crate) fn has_raw(hash: u64) -> bool {
     OURS.iter().any(|o| o.hash == hash && o.raw[0].is_some())
+}
+
+/// The programs whose only form has its views at registers, in the order of their numbers.
+#[cfg(test)]
+pub(crate) fn alone() -> Vec<u64> {
+    let mut all: Vec<u64> = OURS.iter().filter(|o| o.alone()).map(|o| o.hash).collect();
+    all.sort_unstable();
+    all
 }
 
 /// Whether both raw forms of ours for `hash` are there and other code than the usual ones.
@@ -151,6 +165,11 @@ fn declared(code: &[u8]) -> Result<Vec<(u32, u8)>, String> {
 }
 
 impl Ours {
+    /// Whether it has the form with its views at registers alone.
+    fn alone(&self) -> bool {
+        self.registers.is_some_and(|text| lines(text).any(|line| line == ["alone"]))
+    }
+
     /// The same with the code of its raw form; `None` where it has none.
     pub(crate) fn raw(&self) -> Option<Self> {
         let [code, tabled] = self.raw;
@@ -159,7 +178,9 @@ impl Ours {
 
     /// Its code for this card.
     fn code(&self) -> &'static [u8] {
-        self.no_rays.filter(|_| !emit::host_ray_queries()).unwrap_or(self.code)
+        let rays = emit::host_ray_queries();
+        let [typed, typed_no_rays] = self.typed.map(|code| code.filter(|_| emit::typed_counts::on()));
+        self.no_rays.filter(|_| !rays).map(|usual| typed_no_rays.unwrap_or(usual)).unwrap_or_else(|| typed.or(self.sound.filter(|_| emit::ray_sound())).unwrap_or(self.code))
     }
 
     /// The structures its code for this card traces: none where every ray is a miss.
@@ -226,6 +247,7 @@ impl Ours {
             let n = |at: usize| line.get(at).ok_or_else(|| format!("a register's line: {line:?}")).and_then(|w| number::<u32>(w));
             let b = |at: usize| n(at).and_then(|v| u8::try_from(v).map_err(|e| e.to_string()));
             let there = match line[0] {
+                "alone" | "fast" => true,
                 "user" => {
                     let at = n(1)?;
                     host.user_data.iter().any(|u| {

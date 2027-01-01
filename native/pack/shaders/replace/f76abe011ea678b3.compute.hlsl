@@ -64,6 +64,7 @@ static uint _737;
 
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
+#include "heap_atomics.hlsli"
 // The host top level of structure view 0 (the table at root parameter 1, +0x20: site 1).
 RaytracingAccelerationStructure scene0 : register(t248, space1);
 // The host top level of structure view 1 (the table at root parameter 1, +0x80: sites 2 and 3).
@@ -3388,7 +3389,7 @@ void comp_main()
             uint _11438 = asuint(asfloat(view_shifts.Load<uint>((min((min(_11430, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
             uint _11439 = _11425 + _11438;
             uint _11447;
-            heap_RWByteAddressBuffer(min(_11430, NULL_SLOT)).InterlockedAdd((min(((_11439 < _11438) ? _11425 : _11439), 2147483584u) >> 2u) * 4 + 0, _11390, _11447);
+            HEAP_ATOMICS(heap_RWByteAddressBuffer, min(_11430, NULL_SLOT)).InterlockedAdd((min(((_11439 < _11438) ? _11425 : _11439), 2147483584u) >> 2u) * 4 + 0, _11390, _11447);
             _11448 = _11390;
         }
         _11357 = _11358 ? (1u ^ (_11358 ? uint(_11358 && _11383) : _11448)) : _11448;

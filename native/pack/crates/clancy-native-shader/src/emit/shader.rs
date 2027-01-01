@@ -1095,6 +1095,10 @@ impl Shader {
             if self.pixel && super::radeon().is_some() {
                 self.m.views_of_the_first_lane(VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed));
             }
+            // (Behind all other passes too, which know nothing of where a quad's changes are to be taken.)
+            if self.pixel && super::layer_gradients() {
+                self.m.layer_gradients();
+            }
             let used = self.m.usage();
             // (A skip is a wave operation the lowering knew nothing of.)
             if used.wave_ops {

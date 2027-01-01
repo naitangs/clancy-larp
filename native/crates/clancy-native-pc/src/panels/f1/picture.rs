@@ -104,7 +104,6 @@ impl Preset {
             Set::Opt("resolution", resolution),
             Set::Opt("upscaler_mode", mode),
             Set::Opt("texture_detail", detail),
-            Set::Start("CLANCY_MENU_RT", self.rt),
             Set::Start("CLANCY_AMBIENT", self.ambient),
             Set::Start("CLANCY_AMBIENT_SPECULAR", self.specular),
             Set::Start("CLANCY_AMBIENT_AIR", self.air),

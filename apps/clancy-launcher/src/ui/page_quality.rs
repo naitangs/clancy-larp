@@ -348,6 +348,7 @@ impl App {
     /// The ray tracing's one choice of the launcher.
     pub(super) fn ray_tracing(&mut self, ui: &mut egui::Ui) {
         head(ui, self.t("grp_rt"), false);
+        self.rays_row(ui);
         // A card the layer uses no micromaps on: the switch grey and off, saying why; what was
         // chosen stays saved. Not told without the Agility SDK, whose runtime reports the tier.
         if self.not_in_native(ui, "rt_omm") {

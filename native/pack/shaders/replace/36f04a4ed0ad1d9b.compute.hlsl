@@ -156,6 +156,8 @@ static uint _291;
 ByteAddressBuffer table_lists : register(t252, space1);
 ByteAddressBuffer view_shifts : register(t253, space1);
 ByteAddressBuffer view_strides : register(t255, space1);
+#define HEAP_ATOMICS_STRIDES view_strides
+#include "heap_atomics.hlsli"
 cbuffer _57_59 : register(b0, space0)
 {
     float4 _59_m0[5] : packoffset(c0);
@@ -2930,7 +2932,7 @@ void comp_main()
                             uint _2987 = _2986 + shift_5_288;
                             uint _2993;
                             uint hslot_5_288 = min(slot_5_288, NULL_SLOT);
-                            RWByteAddressBuffer rwraw_5_288 = heap_RWByteAddressBuffer(hslot_5_288);
+                            HEAP_ATOMICS_VIEW rwraw_5_288 = HEAP_ATOMICS(heap_RWByteAddressBuffer, hslot_5_288);
                             rwraw_5_288.InterlockedAdd((_2987 >> 2u) * 4 + 0, 1u, _2993);
                         }
                         uint slot_5_320 = asuint(asfloat(table_lists.Load<uint>(((_96 + 320u) >> 5u) << 2u)));

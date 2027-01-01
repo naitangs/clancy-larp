@@ -260,6 +260,17 @@ fn hooked(begins: &[u8]) -> bool {
     matches!(begins, [0xE9, ..] | [0xFF, 0x25, ..] | [0x48, 0xB8, ..])
 }
 
+/// Whether another program's hook stands where a function should begin with
+/// `entry`, so that [`take`] would have it go.
+///
+/// # Safety
+/// As many bytes as `entry` has, and 16, are mapped at `target`.
+pub unsafe fn hooked_at(target: usize, entry: &[u8]) -> bool {
+    // SAFETY: by contract.
+    let (is, begins) = unsafe { (std::slice::from_raw_parts(target as *const u8, entry.len()), (target as *const [u8; 16]).read_unaligned()) };
+    is != entry && hooked(&begins)
+}
+
 /// [`replace`], for a hook that needs nothing of what was there: another
 /// program's hook that was there first goes, and what the function began
 /// with then comes back, for the log. Any other code is refused as there,
@@ -270,10 +281,12 @@ fn hooked(begins: &[u8]) -> bool {
 pub unsafe fn take(target: usize, entry: &[u8], hook: usize) -> Result<Option<[u8; 16]>, String> {
     // SAFETY: the function's beginning, in mapped code.
     let is: [u8; 16] = unsafe { (target as *const [u8; 16]).read_unaligned() };
-    let theirs = entry.len() <= is.len() && is[..entry.len()] != *entry && hooked(&is);
-    let begins = if theirs { &is[..entry.len()] } else { entry };
+    // SAFETY: as above, as long as `entry`.
+    let theirs = unsafe { hooked_at(target, entry) };
+    // SAFETY: as above.
+    let begins = if theirs { unsafe { std::slice::from_raw_parts(target as *const u8, entry.len()) }.to_vec() } else { entry.to_vec() };
     // SAFETY: as this function's contract; none of the title runs yet, so nobody is in the hook that goes.
-    unsafe { replace(target, begins, hook) }.map_err(|e| format!("{e} (it begins {is:02x?})"))?;
+    unsafe { replace(target, &begins, hook) }.map_err(|e| format!("{e} (it begins {is:02x?})"))?;
     Ok(theirs.then_some(is))
 }
 

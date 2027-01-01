@@ -12,7 +12,12 @@ const USUAL: u64 = 1280 << 20;
 
 /// What a small card of `card` bytes should begin with, by itself `start`, when other programs have `others` of it. A quarter of the card at the least.
 pub(super) fn beside(start: u64, others: u64, card: u64) -> u64 {
-    start.saturating_sub(others.saturating_sub(USUAL)).max((card / 4).min(start))
+    start.saturating_sub(past_the_usual(others)).max((card / 4).min(start))
+}
+
+/// What other programs have of a card past the usual, where they have `others` of it.
+pub(super) fn past_the_usual(others: u64) -> u64 {
+    others.saturating_sub(USUAL)
 }
 
 /// The bytes in use of the memory of the card with this number (its halves, the upper one first), by all programs. Takes some tenths of a second.

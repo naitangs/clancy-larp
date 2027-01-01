@@ -2,7 +2,7 @@
 //!
 //! It asks for one block, as large as a number it has for each kind of console says, cuts every back buffer out of it, and stops the program unless
 //! less than 2 MiB are left. So the number must fit the output of this run: two pictures of that size, and two for the interface, which has a plane
-//! of its own except at 3840x2160. Wide output keeps a separate plane even when both sizes match.
+//! of its own. At 3840x2160 the engine by itself draws the interface into the picture; here only a card with little memory has it so ([`apart`]).
 
 /// The default interface size.
 const INTERFACE: (u32, u32) = (3840, 2160);
@@ -103,12 +103,29 @@ pub(crate) fn interface_size(width: u32, height: u32) -> (u32, u32) {
     LAYOUT.get().copied().unwrap_or_else(|| Layout::from_menu(None, None)).plane(width, height)
 }
 
-fn bytes_for(width: u32, height: u32, ui: (u32, u32)) -> Option<u32> {
+/// Whether the interface has a plane of its own at this output. At 3840x2160 the engine would draw it into the picture, and what makes pictures between
+/// two frames then moves the map and the text along with the world behind them: they shake. Two more pictures are 64 MiB: a small card has them only if
+/// the game starts with such pictures switched on. `CLANCY_NATIVE_INTERFACE_APART=0` leaves it to the engine, `1` asks for it on any card.
+pub(crate) fn apart(output: (u32, u32)) -> bool {
+    static AT_4K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    output != INTERFACE || *AT_4K.get_or_init(|| match std::env::var("CLANCY_NATIVE_INTERFACE_APART").ok().as_deref().map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => has_room(crate::render::card_memory(), crate::render::generate::asked_for()),
+    })
+}
+
+/// `card`: its memory in bytes, nought if nobody knows.
+fn has_room(card: u64, generates: bool) -> bool {
+    generates || card == 0 || card >= 10 << 30
+}
+
+fn bytes_for(width: u32, height: u32, ui: (u32, u32), apart: bool) -> Option<u32> {
     if width == 0 || height == 0 {
         return None;
     }
     let picture = |(w, h): (u32, u32)| u64::from(w.div_ceil(SQUARE)) * u64::from(h.div_ceil(SQUARE)) * SQUARE_BYTES;
-    let interface = if (width, height) == INTERFACE { 0 } else { picture(ui) };
+    let interface = if apart { picture(ui) } else { 0 };
     u32::try_from((2 * (picture((width, height)) + interface)).next_multiple_of(STEP)).ok()
 }
 
@@ -122,7 +139,7 @@ static PUT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 pub unsafe fn fit(base: usize, width: u32, height: u32) -> Result<(), String> {
     let sites = super::known(super::places()?.capacities.as_ref(), "the back buffers' block")?.backbuffer_budget;
     let ui = interface_size(width, height);
-    let bytes = bytes_for(width, height, ui).ok_or_else(|| format!("no back buffers for an output of {width}x{height}"))?;
+    let bytes = bytes_for(width, height, ui, apart((width, height))).ok_or_else(|| format!("no back buffers for an output of {width}x{height}"))?;
     if ui != INTERFACE {
         tracing::info!("Ultrawide: planned interface {}x{} for {width}x{height}", ui.0, ui.1);
     }
@@ -151,7 +168,7 @@ mod tests {
     use super::*;
 
     fn bytes(w: u32, h: u32) -> Option<u32> {
-        bytes_for(w, h, INTERFACE)
+        bytes_for(w, h, INTERFACE, (w, h) != INTERFACE)
     }
 
     fn plane(w: u32, h: u32, mode: Mode) -> (u32, u32) {
@@ -180,7 +197,7 @@ mod tests {
         for (w, h, expected) in [(2560, 1600, (3840, 2400)), (1920, 1200, (3840, 2400)), (1920, 1440, (3840, 2880)), (1280, 1024, (3840, 3072))] {
             assert_eq!(plane(w, h, Mode::Enabled), expected);
             assert!([Mode::Auto, Mode::Disabled].iter().all(|&mode| plane(w, h, mode) == INTERFACE));
-            assert!(bytes_for(w, h, expected) > bytes(w, h));
+            assert!(bytes_for(w, h, expected, true) > bytes(w, h));
         }
         assert_eq!(Layout::from_menu(Some("enabled"), Some("80")).plane(2560, 1600), (4800, 3000));
         assert_eq!(Layout::from_menu(Some("enabled"), Some("120")).plane(2560, 1600), (3200, 2000));
@@ -196,12 +213,20 @@ mod tests {
         for (w, h, expected, mib) in [(5120, 1440, 7680, 188), (3440, 1440, 5160, 128), (2560, 1080, 5120, 108), (3840, 1600, 5184, 136)] {
             let ui = plane(w, h, Mode::Auto);
             assert_eq!(ui, (expected, 2160));
-            assert_eq!(bytes_for(w, h, ui), Some(mib << 20));
+            assert_eq!(bytes_for(w, h, ui, true), Some(mib << 20));
         }
         for (w, h) in [(3840, 2160), (1920, 1080), (1280, 1024)] {
             assert_eq!(plane(w, h, Mode::Auto), INTERFACE);
-            assert_eq!(bytes_for(w, h, plane(w, h, Mode::Auto)), bytes(w, h));
+            assert_eq!(bytes_for(w, h, plane(w, h, Mode::Auto), (w, h) != INTERFACE), bytes(w, h));
         }
+    }
+
+    #[test]
+    fn the_largest_picture_has_room_for_an_interface_apart() {
+        // Four pictures of 30 by 17 squares, 64 KiB each.
+        assert_eq!(bytes_for(3840, 2160, INTERFACE, true), Some(128 << 20));
+        assert!([(0, false), (16 << 30, false), (8 << 30, true), (10 << 30, false)].iter().all(|&(card, generates)| has_room(card, generates)));
+        assert!(!has_room(8 << 30, false));
     }
 
     #[test]

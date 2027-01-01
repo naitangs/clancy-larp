@@ -326,6 +326,50 @@ impl Module {
         }
     }
 
+    /// Puts in `strict` each product with a zero rule and all that its factors are made of, back to what is read, to a constant, and to a clamp to 0..1,
+    /// which makes a number of anything. An operation with `fast` says that neither what it takes nor what it gives is infinite: then `x == 0 ? 0 : x * y` is
+    /// `x * y`, and `1 / (1 + y)` is never nought, so a driver may take the rule out. What comes after the rule may keep the flag. (As the program is
+    /// written, behind all that joins products and sums: for finite numbers the same sums are asked for as before, but for the sign of a nought.)
+    ///
+    /// (A clamp right over a weight `1 / (1 + y)` with a sum of `fast` below it would be a factor that a driver could take for never nought. None was found in
+    /// the programs this is for, looked for through products, selects, joins, minimum and maximum.)
+    pub(super) fn keep_products_whole(&self, strict: &mut [bool]) {
+        let mut work: Vec<V> = Vec::new();
+        for &i in self.blocks.iter().flat_map(|blk| &blk.body) {
+            if let Some((a, b)) = self.guarded_factors(i)
+                && let Op::Select(_, _, V::Inst(product)) = self.insts[i as usize].op
+            {
+                strict[product as usize] = true;
+                work.extend([a, b]);
+            }
+        }
+        let mut seen = vec![false; self.insts.len()];
+        let mut shared = false;
+        while let Some(v) = work.pop() {
+            let V::Inst(i) = v else { continue };
+            if std::mem::replace(&mut seen[i as usize], true) {
+                continue;
+            }
+            match &self.insts[i as usize].op {
+                Op::Bin(_, a, b) => {
+                    strict[i as usize] |= self.is_float(i);
+                    work.extend([*a, *b]);
+                }
+                Op::Select(_, a, b) => work.extend([*a, *b]),
+                Op::Phi(arms) => work.extend(arms.iter().map(|&(v, _)| v)),
+                Op::Cast(_, x) => work.push(*x),
+                // (The group's memory: what any thread put there.)
+                Op::Load(..) if !shared => {
+                    shared = true;
+                    let stores = self.blocks.iter().flat_map(|blk| &blk.body).map(|&s| &self.insts[s as usize].op);
+                    work.extend(stores.filter_map(|op| if let Op::Store(_, v) = op { Some(*v) } else { None }));
+                }
+                Op::Call(f, args) if !self.is_clamp(i) && carries_a_number(&self.funcs[*f as usize].name) => work.extend(args.iter().skip(1)),
+                _ => {}
+            }
+        }
+    }
+
     /// Whether instruction `i` (a binary operation) is written with `fast`: an f32 add,
     /// subtraction, product or quotient, not in `strict`, and no negation (`0 - x`, a
     /// sign-bit flip that must stay exact).
@@ -336,6 +380,12 @@ impl Module {
             && !strict[i as usize]
             && !(op == Bin::Sub && self.f32_const(a) == Some(0.0))
     }
+}
+
+/// Whether what a function of this name gives is worked out of its arguments, or is another lane's: not read from a buffer or a picture.
+fn carries_a_number(name: &str) -> bool {
+    const THESE: [&str; 8] = ["unary", "binary", "tertiary", "dot", "legacyF", "bitcast", "wave", "quad"];
+    name.strip_prefix("dx.op.").is_some_and(|name| THESE.iter().any(|these| name.starts_with(these)))
 }
 
 /// What a value may be by the operations that make it, beside a finite number: +infinity,
@@ -866,6 +916,42 @@ mod tests {
         let strict = m.strict_fp_insts();
         assert!(strict[index(pos)]);
         assert!(!strict[index(colour)]);
+    }
+
+    /// What a factor of a product with the rule is made of loses the flag, however far back: through sums, selects, a function of the host's, bits and the
+    /// group's memory, up to what is read. Not what is before a clamp to 0..1, nor what is made of the product.
+    #[test]
+    fn what_a_guarded_factor_is_made_of_is_strict() {
+        let (mut m, b, x) = module();
+        let (y, z) = (input(&mut m, b, "y"), input(&mut m, b, "z"));
+        let (f32t, i32t) = (m.float(), m.int(32));
+        let (one, two) = (m.f32(1f32.to_bits()), m.f32(2f32.to_bits()));
+        let shared = m.global("kept", f32t, 3);
+        let stored = m.bin(b, Bin::Mul, z, two);
+        m.store(b, shared, stored);
+        let kept = m.load(b, shared);
+        let light = m.bin(b, Bin::Mul, x, y);
+        let larger = m.cmp(b, pred::OGT, x, two);
+        let chosen = m.select(b, larger, light, kept);
+        let root = unary(&mut m, b, 24, chosen);
+        let bits = m.cast(b, super::super::Cast::Bitcast, root, i32t);
+        let back = m.cast(b, super::super::Cast::Bitcast, bits, f32t);
+        let below = m.bin(b, Bin::Add, back, one);
+        let weight = m.bin(b, Bin::SDiv, one, below);
+        let before = m.bin(b, Bin::Add, x, y);
+        let clamped = unary(&mut m, b, 7, before);
+        let first = legacy(&mut m, b, light, weight);
+        let second = legacy(&mut m, b, z, clamped);
+        let after = m.bin(b, Bin::Add, first, second);
+        let mut strict = m.strict_fp_insts();
+        assert_eq!([light, stored, below, before, after].map(|v| strict[index(v)]), [false; 5], "all of these had the flag");
+        m.keep_products_whole(&mut strict);
+        assert_eq!([light, stored, below, weight].map(|v| strict[index(v)]), [true; 4]);
+        assert_eq!([before, after].map(|v| strict[index(v)]), [false; 2]);
+        for product in [first, second] {
+            let super::Op::Select(_, _, V::Inst(p)) = m.insts[index(product)].op else { panic!("no rule") };
+            assert!(strict[p as usize]);
+        }
     }
 
     /// A legacy product with its rule, as `legacy_mul` writes it.

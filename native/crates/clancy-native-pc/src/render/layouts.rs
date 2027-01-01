@@ -588,6 +588,11 @@ impl Tracker {
         self.memory || !self.pending.changes.is_empty()
     }
 
+    /// Whether what [`Self::emit`] puts into the list waits for everything before it, and not for the work on some textures alone.
+    pub(crate) fn waits_for_all(&self) -> bool {
+        self.memory
+    }
+
     /// Marks pending twin transitions for `tex` so planes overwritten in full skip copying from the depth resource.
     pub(crate) fn mark_full_overwrite(&mut self, tex: &Tex, planes: [bool; 2]) {
         if shape(tex)[..2] != [1, 1] {

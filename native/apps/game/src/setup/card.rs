@@ -114,8 +114,14 @@ fn kind_of(maker: u32, number: u32, device: &ID3D12Device, rays: bool) -> Card {
     let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
     // SAFETY: a structure of the size the query writes. Where the device does not know it, it stays at nought.
     let known = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut waves).cast(), size_of_val(&waves) as u32) }.is_ok();
+    let mut third = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+    // SAFETY: the same.
+    let said = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut third).cast(), size_of_val(&third) as u32) }.is_ok();
+    // (`CLANCY_NATIVE_BARYCENTRICS=0`: the programs for a card without any, to see on another what they draw.)
+    let left_out = std::env::var("CLANCY_NATIVE_BARYCENTRICS").is_ok_and(|v| v.trim() == "0");
+    let barycentrics = said && third.BarycentricsSupported.as_bool() && !left_out;
     let amd = maker == 0x1002;
-    Card { nvidia: maker == 0x10de, amd, rdna2: amd && clancy_native_pack::is_rdna2(number), rdna3: amd && clancy_native_pack::is_rdna3(number), lanes: if known { waves.WaveLaneCountMax } else { 32 }, rays }
+    Card { nvidia: maker == 0x10de, amd, rdna2: amd && clancy_native_pack::is_rdna2(number), rdna3: amd && clancy_native_pack::is_rdna3(number), lanes: if known { waves.WaveLaneCountMax } else { 32 }, rays, barycentrics }
 }
 
 fn read(said: &str) -> Option<Result<String, Why>> {

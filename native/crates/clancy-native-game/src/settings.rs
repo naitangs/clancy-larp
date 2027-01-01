@@ -372,7 +372,7 @@ pub enum ScreenEffect {
 /// What an option of [`Target::Light`] is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Light {
-    /// Whether rays find anything: 0 off, 1 by the card's ray tracing cores, 2 "software", which is the same here.
+    /// Whether rays find anything: 0 off, 1 by the card's ray tracing cores, 2 "software": off as well, with reflections estimated as the light is.
     Rays,
     /// How structures for rays are built, whether the triangles they hit are there, and when structures are made smaller: one way each.
     RaysBuild,
@@ -393,6 +393,8 @@ pub enum Light {
     Reflections,
     Air,
     Mirror,
+    /// Whether rays of its probes and reflections get the light last seen where they go: 0 off (the estimate is put over the picture), 1 on.
+    Probes,
 }
 
 impl Light {
@@ -400,7 +402,7 @@ impl Light {
         match self {
             Light::Rays => "hardware",
             Light::RaysBuild => "card",
-            Light::RaysTriangles | Light::DistantShadows | Light::Water => "on",
+            Light::RaysTriangles | Light::DistantShadows | Light::Water | Light::Probes => "on",
             Light::RaysCompaction => "title",
             Light::Passes => "run",
             Light::ShadowLift | Light::Neutral | Light::Reflections => "off",
@@ -1435,10 +1437,11 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("CLANCY_HEAT_HAZE"),
     },
     Setting {
-        key: "ray_tracing",
+        // (Not `ray_tracing`: presets of earlier versions left an `off` there that did nothing, on PCs of players who never chose it.)
+        key: "rays",
         page: Page::Picture,
         label: "Ray tracing",
-        about: "Off: nothing is built for rays and they find nothing, which is faster; rooms are darker. Software is the same as hardware here.",
+        about: "Hardware: by the cores for rays of the card. Software: no rays; light and reflections are estimated by ordinary programs. Off: the light alone is, which costs the least.",
         target: Target::Light(Light::Rays),
         choices: &[c("hardware", 1.0), c("software", 2.0), c("off", 0.0)],
         when: When::Start("the title takes memory for what rays find when it loads it"),

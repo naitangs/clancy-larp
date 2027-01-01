@@ -1,6 +1,6 @@
 # Clancy N.
 
-**Clancy N.** is a UX, stability, and performance fork built on **Clancy `v3.1.18`** (GPL-3.0-or-later). It is a compatibility layer that runs an Xbox Series title natively on Windows from files you supply. Where the original code came from is in [NOTICE](NOTICE).
+**Clancy N.** is a UX, stability, and performance fork built on **Clancy `v3.1.19`** (GPL-3.0-or-later). It is a compatibility layer that runs an Xbox Series title natively on Windows from files you supply. Where the original code came from is in [NOTICE](NOTICE).
 
 > 🇧🇷 **[Guia em português (instalar e jogar)](README.pt-BR.md)**
 
@@ -15,9 +15,10 @@
   <img src="docs/images/launcher-en-2.png" width="49%" alt="Clancy N. Launcher: Graphics">
 </p>
 
-## Clancy N. Exclusive Improvements (vs upstream Clancy 3.1.18)
+## Clancy N. Exclusive Improvements (vs upstream Clancy 3.1.19)
 
-- **Redesigned Clancy N. Launcher (`v3.1.22`):** unified borderless titlebar with integrated **Minimize / Maximize-Restore / Close** controls, drag-to-move, double-click-to-maximize, and 6 px edge resize handles; slate-and-crimson visual shell with vector skyline backdrop, compact top header bar (`Search (Ctrl+K)`, `Changed (N)` with **Copy list**, live playtime chip, version/update status with upstream **Clancy base `v3.1.18`** indicator in Home/Settings/header tooltip, and language selector), bottom 8-tab navigation bar with full-height **PLAY** button, responsive centered layout (up to 960 px) for maximized/fullscreen displays, and Home checks modal.
+- **Redesigned Clancy N. Launcher (`v3.1.23`):** unified borderless titlebar with integrated **Minimize / Maximize-Restore / Close** controls, drag-to-move, double-click-to-maximize, and 6 px edge resize handles; slate-and-crimson visual shell with vector skyline backdrop, compact top header bar (`Search (Ctrl+K)`, `Changed (N)` with **Copy list**, live playtime chip, version/update status with upstream **Clancy base `v3.1.19`** indicator in Home/Settings/header tooltip, and language selector), bottom 8-tab navigation bar with full-height **PLAY** button, responsive centered layout (up to 960 px) for maximized/fullscreen displays, Home checks modal, and **Settings → Game / This launcher** sub-tabs putting **Recommended settings**, **Console**, **Engine**, **Menu language**, **Button icons**, and **Skip intro** right inside Settings.
+- **Updated to upstream `v3.1.19`:** hardware/software/off ray tracing modes, Radeon shader fixes that avoid driver bugs, more room on 8 GB cards, improved worker wait tracking (`engine::waits`), shared staging copy telemetry (`render::carry`), and the keyboard & mouse visualizer in the launcher.
 - **Advanced Mod Manager (Isolated Folders, Local, Link, `.luau`, Failure Log & Live Updates):**
   - **Smart multi-platform release picker & failure report (`logs/mod-install.log`):** prefers Windows/Clancy `.zip` releases over shorter Linux/macOS/source archives (fixing multi-platform mods such as `brians-boatworks-marina`), clearly detects Linux-only `.so`/`.dylib` packages, and writes a privacy-safe diagnostic report to `logs/mod-install.log` with a one-click **Open log** button on any failure dialog so users can easily report unsupported mods.
   - **Per-mod isolated folders (`mods\packages\<id>\`):** new DLL/ASI mods install into their own version-independent subfolder (`mods\packages\<id>\`) so `mods\` stays clean and updates never create duplicate versioned folders. Both `clancy.exe` and `clancy-native.exe` scan `mods\` plus one level deep under `mods\packages\<id>\` (using `LOAD_WITH_ALTERED_SEARCH_PATH` and scoped per-package plugin hosts) without touching nested helper DLLs inside `vise\` or `vicex\`.

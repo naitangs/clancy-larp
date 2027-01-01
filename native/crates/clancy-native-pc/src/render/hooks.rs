@@ -1148,7 +1148,7 @@ impl State {
             25 => other(super::tick::line()),
             26 => other(super::warp::line()),
             27 => other(super::streamline::line()),
-            28 => crate::engine::jobs::lines().into_iter().for_each(|line| tracing::info!("{line}")),
+            28 => crate::engine::jobs::lines().into_iter().chain(crate::engine::waits::lines()).for_each(|line| tracing::info!("{line}")),
             29 => super::work::line().into_iter().for_each(ours),
             30 => clock::running().filter(|_| clock::wanted() > 0).into_iter().for_each(|clock| ours(clock.line())),
             31 => self.say_unsaid(),

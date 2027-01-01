@@ -273,6 +273,26 @@ fn another_program_is_not_touched() {
     }
 }
 
+/// A mod with a thread of its own may be quicker than we are.
+#[test]
+fn a_mods_hook_that_was_there_first_gives_way() {
+    if !crate::alone("clancy_native_input::engine::tests::a_mods_hook_that_was_there_first_gives_way", &[]) {
+        return;
+    }
+    const PAD_UPDATE: usize = 0x7A_4150;
+    for theirs in [&[0xE9, 0x10, 0x20, 0x30, 0x40][..], &[0xFF, 0x25, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]] {
+        let program = StandIn::empty();
+        program.put(PAD_UPDATE, theirs);
+        // SAFETY: nothing runs in it.
+        unsafe { install(program.base) }.unwrap();
+        for Replaced { rva, entry, .. } in replaced() {
+            let is = program.bytes(rva, entry.len());
+            assert!(is[0] == 0xE9 && is[5..].iter().all(|&b| b == 0xCC) && !is.starts_with(theirs), "+{rva:x}: {is:02x?}");
+        }
+        assert_eq!(program.bytes(UNUSED_CALL.0, 5), UNUSED_CALL.2);
+    }
+}
+
 #[test]
 fn the_book_begins_with_one_pad_and_listens_to_the_users() {
     let program = program();

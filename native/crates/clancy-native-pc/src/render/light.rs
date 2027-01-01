@@ -36,14 +36,19 @@ const PARTS: [(u64, u8); 9] = [
 static WITHOUT: AtomicU8 = AtomicU8::new(0);
 /// Whether he wants rays to find anything.
 static RAYS: AtomicBool = AtomicBool::new(true);
+/// Without rays: whether reflections are estimated whatever their own setting says ("software").
+static SOFTWARE: AtomicBool = AtomicBool::new(false);
 
 /// The player chooses (nothing: as it usually is).
 pub(crate) fn set(of: Light, value: Option<f64>) {
     let keep = value != Some(0.0);
     let part = match of {
-        Light::Rays => return,
+        Light::Rays => {
+            RAYS.store(value.is_none_or(|v| v == 1.0), Relaxed);
+            return SOFTWARE.store(value == Some(2.0), Relaxed);
+        }
         Light::ShadowLift => return super::laid::set_lift(value.unwrap_or(0.0) as f32),
-        Light::Estimate | Light::Neutral | Light::Reflections | Light::Air | Light::Mirror => return super::recorder::estimate::set(of, value),
+        Light::Estimate | Light::Neutral | Light::Reflections | Light::Air | Light::Mirror | Light::Probes => return super::recorder::estimate::set(of, value),
         Light::RaysBuild | Light::RaysTriangles | Light::RaysCompaction => return,
         Light::DistantShadows => DISTANT,
         Light::Water => WATER,
@@ -64,9 +69,18 @@ pub(super) fn rays() -> bool {
         if !on {
             tracing::info!("PC renderer: ray tracing is off: nothing is built for rays, and they find nothing");
             WITHOUT.fetch_or(GLASS, Relaxed);
+            if std::env::var("CLANCY_AMBIENT_PROBES").is_ok_and(|v| v.trim() == "0") {
+                super::recorder::estimate::set(Light::Probes, Some(0.0));
+            }
         }
         on
     })
+}
+
+/// Reflections are estimated as well in this run, as it was wanted when somebody first asked.
+pub(crate) fn software() -> bool {
+    static SAID: OnceLock<bool> = OnceLock::new();
+    *SAID.get_or_init(|| SOFTWARE.load(Relaxed) && !rays())
 }
 
 /// Which of the passes a pipeline belongs to.

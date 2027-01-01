@@ -1,7 +1,7 @@
 //! The small changes: one function, one jump, one number each.
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::*};
 
-use clancy_native_game::hooks::{Function, Hooks};
+use clancy_native_game::hooks::{Function, Hooks, Load};
 use clancy_native_game::settings::ScreenEffect;
 
 /// So many levels coarser than the engine asks for are the textures of the files.
@@ -150,16 +150,33 @@ mod probes {
     }
 }
 
+/// The sun's shadows are drawn in four layers around the camera, which end some 3, 11, 40 and 160 metres from it. The hour and the weather ask for all
+/// four, but the consoles' profiles (both) allow three. Buildings were not drawn into the last one then, and whatever was more than 40 metres away
+/// stood in the sun: the shadow of a tall building ended in a line across the road. Without rays there are all four now. (With rays, which can trace
+/// the sun's shadows instead, the profile's number stays.) Where a mod has changed the place, its change stays.
+///
+/// # Safety
+/// See [`super::install`].
+unsafe fn sun_layers(base: usize, profiles: &Load, rays: bool) -> Result<(), String> {
+    if rays {
+        return Ok(());
+    }
+    // SAFETY: by contract.
+    unsafe { super::mend(base, profiles.rva, profiles.old, profiles.new, "how far the sun's shadows reach") }
+}
+
 /// # Safety
 /// See [`super::install`].
 pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), String> {
     let band = super::known(hooks.stream_band, "the textures' levels")?;
+    let layers = super::known(hooks.sun_shadow_layers.as_ref(), "how far the sun's shadows reach")?;
     // SAFETY: by contract.
     unsafe {
         clancy_native_loader::replace(base + band.rva, band.entry, level as *const () as usize)
             .map_err(|e| format!("the engine: the textures' levels at +{:#x}: {e}", band.rva))?;
         super::change(base, nearest::AT, &nearest::HAS, &nearest::GETS, "the nearest textures' levels")?;
         // (The camera's turn between two frames, which the engine holds down to a few degrees, is [`super::picture_fixes`]'.)
+        sun_layers(base, layers, crate::render::rays())?;
         reflections(base)?;
         probes::install(base)?;
     }
@@ -222,6 +239,29 @@ mod tests {
         }
         // What the other qualities ask for stays.
         assert_eq!([[3840, 2160], [7680, 4320]].map(|sides| probes::apart([32, 4], sides)), [32; 2]);
+    }
+
+    #[test]
+    fn the_suns_shadows_have_all_their_layers_without_rays() {
+        // (A stand-in for the program, with the jump a little way in.)
+        let jump = Load { rva: 0x20, old: &[0x75, 0x1E], new: &[0xEB, 0x1E] };
+        let mut image = vec![0x90u8; 0x100];
+        image[0x20..0x22].copy_from_slice(jump.old);
+        let (before, base) = (image.clone(), image.as_mut_ptr() as usize);
+        // SAFETY: this test's own memory.
+        unsafe { sun_layers(base, &jump, true) }.unwrap();
+        assert!(image == before, "with rays the profile's number stays");
+        // SAFETY: as above.
+        unsafe { sun_layers(base, &jump, false) }.unwrap();
+        assert_eq!(image[0x20..0x22], *jump.new);
+        image[0x20..0x22].copy_from_slice(jump.old);
+        assert!(image == before, "nothing else changes");
+        // What a mod has put there stays, and the game starts.
+        image[0x21] ^= 1;
+        let changed = image.clone();
+        // SAFETY: as above.
+        unsafe { sun_layers(base, &jump, false) }.unwrap();
+        assert!(image == changed, "a mod's change stays");
     }
 
     #[test]

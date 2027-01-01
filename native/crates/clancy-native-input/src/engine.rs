@@ -450,7 +450,8 @@ pub(crate) fn replaced() -> [Replaced; 10] {
 /// The input's beginning calls for the library and does nothing with the answer: that call goes.
 pub(crate) const UNUSED_CALL: (usize, [u8; 5], [u8; 5]) = (0x43A_0EC4, [0xE8, 0xD7, 0x49, 0x58, 0x01], [0x0F, 0x1F, 0x44, 0x00, 0x00]);
 
-/// Puts ours in the place of the engine's: all of them, or none.
+/// Puts ours in the place of the engine's: all of them, or none. A mod's hook that was there first goes: ours needs nothing of what is there, and a mod
+/// whose thread was slower builds on ours as it would on the engine's.
 ///
 /// # Safety
 /// `base` is where the program is mapped, and nothing of it runs yet.
@@ -460,14 +461,18 @@ pub(crate) unsafe fn install(base: usize) -> Result<(), String> {
     let known = functions.iter().map(|f| (f.rva, f.entry)).chain([(unused, &call[..])]);
     for (rva, bytes) in known {
         // SAFETY: inside the mapped program.
-        if unsafe { std::slice::from_raw_parts((base + rva) as *const u8, bytes.len()) } != bytes {
-            return Err(format!("the program has other code at +{rva:x} than the input is made for"));
+        if unsafe { std::slice::from_raw_parts((base + rva) as *const u8, bytes.len()) } != bytes
+            && (rva == unused || !unsafe { clancy_native_loader::hooked_at(base + rva, bytes) })
+        {
+            return Err(format!("the game has other code for controllers and keyboards at +{rva:x}, most likely a mod's: start without mods, then put them back a few at a time"));
         }
     }
     BASE.store(base, Relaxed);
     for Replaced { rva, entry, ours } in functions {
         // SAFETY: a function's beginning, by the bytes just compared; ours has its signature, read in its disassembly.
-        unsafe { clancy_native_loader::replace(base + rva, entry, ours) }.map_err(|why| format!("+{rva:x}: {why}"))?;
+        if let Some(was) = unsafe { clancy_native_loader::take(base + rva, entry, ours) }.map_err(|why| format!("+{rva:x}: {why}"))? {
+            tracing::warn!("a mod's hook on the game's controllers and keyboards at +{rva:x} was there before ours and is gone ({was:02x?}): that mod may not see them");
+        }
     }
     // SAFETY: the call, by its bytes, becomes an instruction as long that does nothing.
     unsafe { clancy_native_loader::patch(base + unused, &call, &nothing) }.map_err(|why| format!("+{unused:x}: {why}"))

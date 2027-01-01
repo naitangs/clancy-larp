@@ -5,10 +5,14 @@
 //! pass of ours puts an estimate there: the light the surfaces on the screen sent out in the frame before, in 64x36 cells, gathered at 160x90 points
 //! by how much of what is around each they cover.
 //!
+//! What was seen in every direction of the world is remembered besides (`remember` in the shader). The rays of the engine's probes and of its
+//! reflections find in it what is where they go (`answer`, `reflect_light`), and with its probes' rays answered the engine makes the light of
+//! surfaces itself: then nothing is put over it. For that the camera is taken from the constants of the engine's programs.
+//!
 //! All of this, and where the programs have what is needed, is from Clancy's `ambient.rs`, `mirror.rs` and `light_records.rs` (GPL-3.0-or-later;
 //! that a stand-in can be put there is a find of one of its contributors).
 use std::sync::OnceLock;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, AtomicU64};
 
 use clancy_native_game::settings::Light;
 
@@ -16,12 +20,15 @@ use super::*;
 use crate::render::desc::Pipeline;
 use crate::render::decode::pc_format;
 use crate::render::rays::own_buffer;
+use crate::render::rr::{VIEW, View};
 
 /// What a program of the engine's does that something of ours follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Role {
     /// Has the light of surfaces that comes from others ready.
     Resolves,
+    /// The same, by programs that have all they write one entry further on.
+    ResolvesFurther,
     /// Keeps the light the visible surfaces send out.
     Keeps,
     /// Adds the lamps' light to what the air scatters.
@@ -30,6 +37,8 @@ pub(crate) enum Role {
     Transparent,
     /// Gives rays of reflections that found nothing the sky's light.
     Misses,
+    /// Gives rays of its probes that found nothing the sky's light.
+    Probes,
     /// Measures light at places of the engine's choosing.
     Measures,
     /// Makes the mask of a mirror's view from its colours.
@@ -39,17 +48,18 @@ pub(crate) enum Role {
 }
 
 /// By the sums of their programs ([`crate::render::created::hash`]).
-pub(super) const ROLES: [(u64, Role); 14] = [
+pub(super) const ROLES: [(u64, Role); 15] = [
     (0x2fc5_d11e_ce80_c884, Role::Resolves),
     (0x34fb_51b8_a031_2e82, Role::Resolves),
     (0x5053_352a_c437_0ca1, Role::Resolves),
     (0x2bed_88a0_3a2f_5558, Role::Resolves),
-    (0xcf76_6305_7382_2d04, Role::Resolves),
-    (0x3b4f_6eb5_edb7_9848, Role::Resolves),
+    (0xcf76_6305_7382_2d04, Role::ResolvesFurther),
+    (0x3b4f_6eb5_edb7_9848, Role::ResolvesFurther),
     (0xe6d8_226a_6870_f577, Role::Keeps),
     (0xb7de_1a80_5fbb_ac3c, Role::Air),
     (0x0b92_2bb7_5dab_88ed, Role::Transparent),
     (0x06bb_6e72_8c7c_99bf, Role::Misses),
+    (0xb48d_48f8_304e_5bd3, Role::Probes),
     (0xb957_ea3d_2463_8c72, Role::Measures),
     (0x12ac_f5ee_639f_2bd7, Role::MirrorColours),
     (0x61e9_8125_98bd_0254, Role::MirrorColours),
@@ -67,6 +77,7 @@ type Place = (u8, u32);
 fn written(role: Role) -> Place {
     (1, match role {
         Role::Resolves => 22,
+        Role::ResolvesFurther => 23,
         Role::Keeps => 2,
         Role::Air => 4,
         Role::Transparent | Role::Measures => 3,
@@ -75,12 +86,24 @@ fn written(role: Role) -> Place {
 }
 /// The picture's depth, for the program of [`Role::Misses`].
 const DEPTH_OF_MISSES: Place = (0, 125);
+/// The camera's constants, for some programs of [`Role::Resolves`] and for the others, for that of [`Role::Misses`] and for that of [`Role::Probes`].
+const CAMERA: [Place; 2] = [(1, 27), (1, 28)];
+const CAMERA_OF_MISSES: [Place; 1] = [(1, 15)];
+const CAMERA_OF_PROBES: [Place; 1] = [(1, 16)];
+/// The rays of the program of [`Role::Misses`], with the normals they are mirrored at.
+const RAYS: Place = (1, 11);
 /// What the first root constant of that program says its rays are from; from 2 on it is water, which keeps its sky.
 const OPAQUE: u32 = 0;
 const SEEN_THROUGH: u32 = 1;
 /// The bytes of one place's light, and by how much more than the light around it is lit: with less a phone's screen is dark.
 const MEASURED: u64 = 56;
 const MEASURED_TIMES: f32 = 3.0;
+
+/// For the program of [`Role::Probes`]: the constants that say, with the first root constant, which list of rays it goes through, and their word
+/// there; which list that is, how many rays each has, where each begins, the lists, the rays, the probes; and the light of the rays.
+const LISTS_OF_PROBES: (Place, u64) = ((1, 17), 76);
+const READ_OF_PROBES: [Place; 6] = [(1, 8), (1, 6), (1, 10), (1, 11), (0, 7), (1, 12)];
+const LIGHT_OF_RAYS: Place = (1, 14);
 
 /// The player's choices, as the bits of floats.
 struct Choices {
@@ -89,6 +112,7 @@ struct Choices {
     reflections: AtomicU32,
     air: AtomicU32,
     mirror: AtomicU32,
+    probes: AtomicU32,
 }
 static CHOICES: Choices = Choices {
     share: AtomicU32::new(0.8f32.to_bits()),
@@ -96,6 +120,7 @@ static CHOICES: Choices = Choices {
     reflections: AtomicU32::new(0),
     air: AtomicU32::new(1f32.to_bits()),
     mirror: AtomicU32::new(1f32.to_bits()),
+    probes: AtomicU32::new(1f32.to_bits()),
 };
 
 /// The player chooses (nothing: as it usually is). They count from the next frame on, and only without rays.
@@ -106,6 +131,7 @@ pub(crate) fn set(of: Light, value: Option<f64>) {
         Light::Reflections => (&CHOICES.reflections, 0.0, 1.0),
         Light::Air => (&CHOICES.air, 1.0, 16.0),
         Light::Mirror => (&CHOICES.mirror, 1.0, 16.0),
+        Light::Probes => (&CHOICES.probes, 1.0, 1.0),
         _ => return,
     };
     let value = value.filter(|v| v.is_finite()).map_or(usual, |v| v as f32).clamp(0.0, most);
@@ -120,19 +146,22 @@ pub(super) struct Wanted {
     pub(super) reflections: f32,
     pub(super) air: f32,
     pub(super) mirror: f32,
+    /// Rays get what was seen where they go.
+    pub(super) probes: bool,
 }
 
 impl Wanted {
     pub(super) fn now() -> Wanted {
         let of = |v: &AtomicU32| f32::from_bits(v.load(Relaxed));
         let c = &CHOICES;
-        Wanted { share: of(&c.share), neutral: of(&c.neutral), reflections: of(&c.reflections), air: of(&c.air), mirror: of(&c.mirror) }
+        Wanted { share: of(&c.share), neutral: of(&c.neutral), reflections: if super::super::light::software() { of(&c.reflections).max(1.0) } else { of(&c.reflections) }, air: of(&c.air), mirror: of(&c.mirror), probes: of(&c.probes) > 0.0 }
     }
 
     /// Whether anything of ours follows the engine's program.
-    fn follows(&self, role: Role) -> bool {
+    pub(super) fn follows(&self, role: Role) -> bool {
         match role {
-            Role::Resolves | Role::Transparent | Role::Measures => self.share > 0.0,
+            Role::Resolves | Role::ResolvesFurther | Role::Transparent | Role::Measures => self.share > 0.0,
+            Role::Probes => self.share > 0.0 && self.probes,
             Role::Keeps => self.share > 0.0 || self.reflections > 0.0,
             Role::Air => self.share > 0.0 && self.air > 0.0,
             Role::Misses => self.reflections > 0.0,
@@ -156,8 +185,11 @@ enum Part {
     Neutral,
     Nothing,
     Measured,
+    View,
+    Remember,
+    Surround,
 }
-const CODE: [&[u8]; 12] = [
+const CODE: [&[u8]; 15] = [
     include_bytes!("../../shaders/estimate_keep.dxil"),
     include_bytes!("../../shaders/estimate_mean.dxil"),
     include_bytes!("../../shaders/estimate_place.dxil"),
@@ -170,14 +202,95 @@ const CODE: [&[u8]; 12] = [
     include_bytes!("../../shaders/estimate_neutral.dxil"),
     include_bytes!("../../shaders/estimate_nothing.dxil"),
     include_bytes!("../../shaders/estimate_measured.dxil"),
+    include_bytes!("../../shaders/estimate_view.dxil"),
+    include_bytes!("../../shaders/estimate_remember.dxil"),
+    include_bytes!("../../shaders/estimate_surround.dxil"),
 ];
 const CORNER: &[u8] = include_bytes!("../../shaders/estimate_corner.dxil");
+const ANSWER: &[u8] = include_bytes!("../../shaders/estimate_answer.dxil");
 const MIRROR: &[u8] = include_bytes!("../../shaders/estimate_mirror.dxil");
 
 /// The bytes of what is kept from frame to frame, as `shaders/estimate.hlsl` has it: the cells and the points.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (79 * CELLS + 2) * 16;
+/// (Behind the cells: the camera, where it was, and the light from 32x32 directions and how far off it is, now and in the frame before.)
+const CELL_BYTES: u64 = (79 * CELLS + 2 + 5 + 4 * 32 * 32) * 16;
 const POINT_BYTES: u64 = (160 * 90 * 16 + 2) * 16;
+
+/// The words of the shader's `Set`.
+const WORDS: usize = 24;
+/// Of its `has`.
+const HAS_CAMERA: u32 = 1;
+const HAS_RAYS: u32 = 2;
+
+/// What our passes are given.
+#[derive(Clone, Copy)]
+struct Given {
+    level: f32,
+    other: f32,
+    /// Of the depth.
+    size: [u32; 2],
+    count: u32,
+    camera: Option<View>,
+    /// Without a camera, the one known before is not gone by any longer.
+    forgets: bool,
+    rays: bool,
+}
+
+impl Given {
+    fn new([level, other]: [f32; 2], size: [u32; 2]) -> Given {
+        Given { level, other, size, count: 0, camera: None, forgets: false, rays: false }
+    }
+
+    fn words(&self) -> [u32; WORDS] {
+        let mut words = [0; WORDS];
+        words[..5].copy_from_slice(&[self.level.to_bits(), self.other.to_bits(), self.size[0], self.size[1], self.count]);
+        words[6] = if self.camera.is_some() { HAS_CAMERA } else { 0 } | if self.rays { HAS_RAYS } else { 0 };
+        if let Some(v) = &self.camera {
+            let [near, half_x, half_y] = v.reach();
+            let rows = v.axes().into_iter().chain([v.eye()]).zip([near, half_x, half_y, 0.0]);
+            for (to, ([x, y, z], w)) in words[8..].chunks_exact_mut(4).zip(rows) {
+                to.copy_from_slice(&[x, y, z, w].map(f32::to_bits));
+            }
+        }
+        words
+    }
+}
+
+/// Where the card has what they read and write: the depth, the rays (the depth again if there are none), and the picture.
+#[derive(Clone, Copy)]
+struct Tables {
+    depth: D3D12_GPU_DESCRIPTOR_HANDLE,
+    rays: D3D12_GPU_DESCRIPTOR_HANDLE,
+    image: D3D12_GPU_DESCRIPTOR_HANDLE,
+}
+
+type Groups = (Part, [u32; 2], u32);
+
+const PLACE: Groups = (Part::Place, [8, 9], 1);
+const GATHER: Groups = (Part::Gather, [5, 90], 1);
+
+/// The engine makes the light itself in frame `now`, if the rays of its probes were `last` answered in that one or not long ago. (One frame without says
+/// nothing. Its lists are recorded by several threads, and the one that resolves the light may be the first; and the engine leans on the frames before.
+/// Whoever put the light over the picture for just those frames made all that no lamp lights dark at night, and bright again some frames later.)
+fn makes_its_own(last: u64, now: u64) -> bool {
+    const NOT_LONG: u64 = 60;
+    last != u64::MAX && now.saturating_sub(last) <= NOT_LONG
+}
+
+/// What follows where the engine resolves its light, over a picture of so many groups. `answered`: it has made that light itself, and nothing is put
+/// over it. Then the surfaces beside a point's own ([`Part::GatherMore`]) have no reader; the air, reflections and mirrors read the points' own.
+fn behind_the_light(groups: [u32; 2], answered: bool) -> Vec<Groups> {
+    let mut parts = vec![PLACE, GATHER];
+    if !answered {
+        parts.extend([(Part::GatherMore, [450, 1], 1), (Part::Raise, groups, 1)]);
+    }
+    parts
+}
+
+/// What follows where reflections find nothing. (They read a point's own surface, and none of those beside it.)
+fn behind_reflections(groups: [u32; 2]) -> [Groups; 3] {
+    [PLACE, GATHER, (Part::Reflect, groups, 1)]
+}
 
 struct Passes {
     signature: ID3D12RootSignature,
@@ -186,9 +299,11 @@ struct Passes {
     mirror: Mutex<Vec<(u32, Option<ID3D12PipelineState>)>>,
     cells: ID3D12Resource,
     points: ID3D12Resource,
+    /// The program that answers the rays of the engine's probes, which has a signature of its own.
+    answers: (ID3D12RootSignature, ID3D12PipelineState),
 }
 
-/// The colours of a mirror's view as its mask was made from them: the texture's object, its description, its number, the view, and the frame.
+/// The colours of a mirror's view as its mask was made from them, or the depth the light was resolved by: the texture's object, its description, its number, the view, and the frame.
 #[derive(Clone, Copy)]
 struct Colours {
     object: usize,
@@ -203,14 +318,20 @@ pub(super) struct Estimate {
     /// Nothing is built for rays in this run.
     pub(super) without_rays: AtomicBool,
     passes: OnceLock<Option<Passes>>,
+    /// The depth of the picture the engine last resolved light for.
+    depth: Mutex<Option<Colours>>,
     colours: Mutex<Option<Colours>>,
+    /// The frame the rays of the engine's probes last were answered in.
+    answered: AtomicU64,
+    /// The frame whose light was resolved last.
+    resolved: AtomicU64,
     /// The roles somebody followed already (for the log).
     said: AtomicU32,
 }
 
 impl Default for Estimate {
     fn default() -> Estimate {
-        Estimate { without_rays: AtomicBool::new(!crate::render::light::rays()), passes: OnceLock::new(), colours: Mutex::default(), said: AtomicU32::new(0) }
+        Estimate { without_rays: AtomicBool::new(!crate::render::light::rays()), passes: OnceLock::new(), colours: Mutex::default(), depth: Mutex::default(), answered: AtomicU64::new(u64::MAX), resolved: AtomicU64::new(u64::MAX), said: AtomicU32::new(0) }
     }
 }
 
@@ -226,19 +347,69 @@ fn code(bytes: &[u8]) -> D3D12_SHADER_BYTECODE {
 impl Passes {
     fn new(device: &ID3D12Device) -> Result<Passes, String> {
         // SAFETY: plain creations; programs of ours, whose root signature stands in each of them.
-        let (signature, parts) = unsafe {
+        let (signature, parts, answers) = unsafe {
             let signature: ID3D12RootSignature = device.CreateRootSignature(0, CODE[0]).map_err(err("the light estimate's root signature"))?;
-            let make = |bytes: &&[u8]| {
+            let own: ID3D12RootSignature = device.CreateRootSignature(0, ANSWER).map_err(err("the root signature for the rays of probes"))?;
+            let make = |signature: &ID3D12RootSignature, bytes: &[u8]| {
                 let mut desc =
                     D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: std::mem::ManuallyDrop::new(Some(signature.clone())), CS: code(bytes), ..Default::default() };
                 let made = device.CreateComputePipelineState::<ID3D12PipelineState>(&desc);
                 std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
                 made.map_err(err("a program of the light estimate"))
             };
-            (signature.clone(), CODE.iter().map(make).collect::<Result<Vec<_>, _>>()?)
+            let parts = CODE.iter().map(|c| make(&signature, c)).collect::<Result<Vec<_>, _>>()?;
+            let answer = make(&own, ANSWER)?;
+            (signature, parts, (own, answer))
         };
         // (New memory of the card's is nought: nothing is kept yet, which the programs ask first.)
-        Ok(Passes { signature, parts, mirror: Mutex::default(), cells: own_buffer(device, CELL_BYTES)?, points: own_buffer(device, POINT_BYTES)? })
+        Ok(Passes { signature, parts, mirror: Mutex::default(), cells: own_buffer(device, CELL_BYTES)?, points: own_buffer(device, POINT_BYTES)?, answers })
+    }
+
+    /// Records passes of ours. The list's state for dispatches is ours then.
+    ///
+    /// # Safety
+    /// An open list with the heap of the tables, which show what the parts read and write in the layouts they need.
+    unsafe fn record(&self, list: &ID3D12GraphicsCommandList7, given: &Given, at: Tables, parts: &[Groups]) {
+        let words = given.words();
+        // SAFETY: the caller's; buffers and programs that live as long as the renderer.
+        unsafe {
+            barrier(list, true);
+            list.SetComputeRootSignature(&self.signature);
+            list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
+            list.SetComputeRootDescriptorTable(1, at.depth);
+            list.SetComputeRootDescriptorTable(2, at.image);
+            list.SetComputeRootUnorderedAccessView(3, self.cells.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(4, self.points.GetGPUVirtualAddress());
+            list.SetComputeRootDescriptorTable(5, at.rays);
+            let camera: &[Groups] = if given.camera.is_some() || given.forgets { &[(Part::View, [1, 1], 1)] } else { &[] };
+            for &(part, [x, y], z) in camera.iter().chain(parts) {
+                list.SetPipelineState(&self.parts[part as usize]);
+                list.Dispatch(x, y, z);
+                barrier(list, false);
+            }
+        }
+    }
+
+    /// Gives the light of what was seen where they go to up to `most` rays, by the addresses of what [`READ_OF_PROBES`] and [`LIGHT_OF_RAYS`] name.
+    ///
+    /// # Safety
+    /// An open list; buffers of the sizes the engine's program takes them for, which the card may read, and write the last.
+    unsafe fn answer(&self, list: &ID3D12GraphicsCommandList7, given: &Given, at: [u64; 7], most: u32) {
+        let words = given.words();
+        // SAFETY: the caller's; a program of ours that lives as long as the renderer.
+        unsafe {
+            barrier(list, true);
+            list.SetComputeRootSignature(&self.answers.0);
+            list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
+            list.SetComputeRootUnorderedAccessView(1, self.cells.GetGPUVirtualAddress());
+            for (i, &at) in at[..6].iter().enumerate() {
+                list.SetComputeRootShaderResourceView(2 + i as u32, at);
+            }
+            list.SetComputeRootUnorderedAccessView(8, at[6]);
+            list.SetPipelineState(&self.answers.1);
+            list.Dispatch(most.div_ceil(32).min(65535), 1, 1);
+            barrier(list, false);
+        }
     }
 
     /// The pipeline that adds light into a target of `format`.
@@ -321,6 +492,14 @@ impl Seen {
     }
 }
 
+impl Seen {
+    /// A whole number a texel.
+    fn shows_words(&self) -> bool {
+        let t = &self.tex.title;
+        !t.volume() && t.samples == 1 && self.tex.view(self.words.as_ref(), false).is_some_and(|(w, _)| w[1] == 4 && w[0] == 42)
+    }
+}
+
 impl Recorder {
     /// What the program of the last draw or dispatch does that something of ours follows, while nothing is built for rays.
     #[inline]
@@ -398,34 +577,51 @@ impl Recorder {
             let Some(roots) = pipe.roots(self.ctx) else { return };
             let image = self.seen(1, &roots, written(Role::Misses));
             match image.filter(|i| pc_format(i.tex.title.format) == 26 && !i.tex.title.volume()) {
-                Some(image) => self.run_passes(list, &image, image.slot, [0.0; 2], [0; 2], &[(Part::Nothing, image.size().map(|s| s.div_ceil(8)), 1)]),
+                Some(image) => self.run_passes(list, &image, image.slot, None, Given::new([0.0; 2], [0; 2]), &[(Part::Nothing, image.size().map(|s| s.div_ceil(8)), 1)]),
                 None => self.r.why("reflections without rays: no picture to clear"),
             }
         }
     }
 
-    /// Passes of ours over `image`, with `depth` (a slot) and its size. The list's state for dispatches is ours then.
-    unsafe fn run_passes(&mut self, list: &ID3D12GraphicsCommandList7, image: &Seen, depth: u32, [level, other]: [f32; 2], size: [u32; 2], parts: &[(Part, [u32; 2], u32)]) {
+    /// Passes of ours over `image`, with `depth` and `rays` (slots). The list's state for dispatches is ours then.
+    unsafe fn run_passes(&mut self, list: &ID3D12GraphicsCommandList7, image: &Seen, depth: u32, rays: Option<&Seen>, given: Given, parts: &[Groups]) {
         let Some(p) = self.passes() else { return };
         let views = self.r.views.clone();
-        let words = [level.to_bits(), other.to_bits(), size[0], size[1], 0, 0];
-        // SAFETY: a list with the views' heap; the engine's program has just used what the two slots show, in the layouts they need; buffers and
-        // programs that live as long as the renderer.
-        unsafe {
-            barrier(list, true);
-            list.SetComputeRootSignature(&p.signature);
-            list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
-            list.SetComputeRootDescriptorTable(1, views.card(depth));
-            list.SetComputeRootDescriptorTable(2, views.card(image.slot));
-            list.SetComputeRootUnorderedAccessView(3, p.cells.GetGPUVirtualAddress());
-            list.SetComputeRootUnorderedAccessView(4, p.points.GetGPUVirtualAddress());
-            for &(part, [x, y], z) in parts {
-                list.SetPipelineState(&p.parts[part as usize]);
-                list.Dispatch(x, y, z);
-                barrier(list, false);
-            }
-        }
+        let at = Tables { depth: views.card(depth), rays: views.card(rays.map_or(depth, |r| r.slot)), image: views.card(image.slot) };
+        // SAFETY: a list with the views' heap; the engine's program has just used what the slots show, in the layouts they need.
+        unsafe { p.record(list, &Given { rays: rays.is_some(), ..given }, at, parts) };
         self.forget_state(1);
+    }
+
+    /// The camera the engine's program resolves light for.
+    ///
+    /// # Safety
+    /// As [`Self::follow`].
+    unsafe fn camera(&mut self, pipe: Pipe, places: &[Place]) -> Option<View> {
+        places.iter().find_map(|&(slot, entry)| {
+            // SAFETY: the caller's; so many bytes are read into as many of ours.
+            unsafe {
+                let Some(Says::Constant { address, size }) = self.says(pipe, slot, entry) else { return None };
+                let space = &self.r.space;
+                let mut bytes = [0u8; VIEW];
+                let read = size as usize >= VIEW && space.read(space.title_address(address), bytes.as_mut_ptr(), VIEW as u64);
+                if read { View::of(&bytes) } else { None }
+            }
+        })
+    }
+
+    /// The depth the engine last resolved light by, if it is of this frame's picture or the last one's and twice `size`, with a view of ours.
+    fn depth_of_scene(&mut self, size: [u32; 2]) -> Option<Seen> {
+        let r = self.shared();
+        let noted = *r.estimate.depth.lock().unwrap_or_else(|e| e.into_inner());
+        let d = noted.filter(|d| r.space.frames().wrapping_sub(d.frame) <= 2)?;
+        let tex = r.textures.get(d.object).filter(|t| t.id == d.id)?;
+        if tex.title.width.abs_diff(2 * u64::from(size[0])) > 1 || tex.title.height.abs_diff(2 * size[1]) > 1 {
+            return None;
+        }
+        let slot = self.ring_slots(1);
+        r.views.own(slot, d.object, &d.shape, d.words.as_ref(), false);
+        Some(Seen { slot, object: d.object, tex, words: d.words })
     }
 
     /// The pipeline and the arguments of one kind are set anew for the engine's next work.
@@ -446,7 +642,6 @@ impl Recorder {
     /// # Safety
     /// The dispatch was recorded just now, with [`Recorder::arguments`]; the context's thread.
     pub(super) unsafe fn follow(&mut self, list: &ID3D12GraphicsCommandList7, pipe: Pipe, plan: &Plan, role: Role) {
-        const GATHERED: [(Part, [u32; 2], u32); 3] = [(Part::Place, [8, 9], 1), (Part::Gather, [5, 90], 1), (Part::GatherMore, [450, 1], 1)];
         let wanted = Wanted::now();
         if !wanted.follows(role) || role == Role::Misses && ctx!(self, pipe.values().1, u32) > SEEN_THROUGH {
             return;
@@ -457,44 +652,87 @@ impl Recorder {
             if role == Role::Measures {
                 return self.light_measured(list, pipe, &roots, wanted.share);
             }
+            if role == Role::Probes {
+                return self.answer_rays(list, pipe, &roots, wanted.share);
+            }
             let volume = matches!(role, Role::Air | Role::Transparent);
-            let format = if role == Role::Resolves { 42 } else { 26 };
-            let image = self.seen(1, &roots, written(role));
+            let resolves = matches!(role, Role::Resolves | Role::ResolvesFurther);
+            let format = if resolves { 42 } else { 26 };
+            // (Without the light by probes all is as it was before there was any.)
+            let at = if role == Role::ResolvesFurther && !wanted.probes { Role::Resolves } else { role };
+            let image = self.seen(1, &roots, written(at));
             let Some(image) = image.filter(|i| pc_format(i.tex.title.format) == format && i.tex.title.volume() == volume) else {
                 return self.r.why(&format!("light estimate: not where the engine {role:?}: another picture"));
             };
             let size = image.size();
             let groups = size.map(|s| s.div_ceil(8));
             match role {
-                Role::Resolves if wanted.neutral > 0.0 => {
-                    self.run_passes(list, &image, image.slot, [wanted.neutral, 0.0], size, &[(Part::Neutral, groups, 1)]);
+                _ if resolves && wanted.neutral > 0.0 => {
+                    self.run_passes(list, &image, image.slot, None, Given::new([wanted.neutral, 0.0], size), &[(Part::Neutral, groups, 1)]);
                 }
-                Role::Resolves => {
+                Role::Resolves | Role::ResolvesFurther => {
                     let Some(depth) = self.read_by(1, &roots, plan, |s| s.shows_depth(false) && s.size() == size) else {
                         return self.r.why("light estimate: no depth of the picture's size where the engine resolves its light");
                     };
-                    let parts = [GATHERED[0], GATHERED[1], GATHERED[2], (Part::Raise, groups, 1)];
-                    self.run_passes(list, &image, depth.slot, [wanted.share, 0.0], size, &parts);
+                    if let Some(What::Texture { desc, .. }) = resources::what(depth.object) {
+                        let noted = Colours { object: depth.object, shape: desc, id: depth.tex.id, words: depth.words, frame: self.r.space.frames() };
+                        *self.r.estimate.depth.lock().unwrap_or_else(|e| e.into_inner()) = Some(noted);
+                    }
+                    // (With their rays answered the engine has made the light itself.)
+                    let now = self.r.space.frames();
+                    let last = self.r.estimate.answered.load(Relaxed);
+                    self.r.estimate.resolved.store(now, Relaxed);
+                    let answered = wanted.probes && makes_its_own(last, now);
+                    if answered && last != now {
+                        self.r.why("light estimate: the engine's light stayed in a frame whose rays were not answered before it");
+                    }
+                    let parts = &behind_the_light(groups, answered);
+                    let camera = if wanted.probes { self.camera(pipe, &CAMERA) } else { None };
+                    if camera.is_none() && wanted.probes {
+                        self.r.why("light estimate: no camera where the engine resolves its light");
+                    }
+                    self.run_passes(list, &image, depth.slot, None, Given { camera, forgets: !wanted.probes, ..Given::new([wanted.share, 0.0], size) }, parts);
                 }
-                Role::Keeps => self.run_passes(list, &image, image.slot, [wanted.share, 0.0], size, &[(Part::Keep, [64, 36], 1), (Part::Mean, [1, 1], 1)]),
+                Role::Keeps => {
+                    let parts = [(Part::Keep, [64, 36], 1), (Part::Mean, [1, 1], 1), (Part::Remember, [32, 1], 1), (Part::Surround, [32, 1], 1)];
+                    let parts = if wanted.probes { &parts[..] } else { &parts[..2] };
+                    self.run_passes(list, &image, image.slot, None, Given::new([wanted.share, 0.0], size), parts);
+                }
                 Role::Air | Role::Transparent => {
                     let most = if role == Role::Air { wanted.air } else { 1.0 };
                     let deep = image.tex.title.depth.div_ceil(2);
-                    self.run_passes(list, &image, image.slot, [wanted.share, most], size, &[(Part::Air, groups, deep)]);
+                    self.run_passes(list, &image, image.slot, None, Given::new([wanted.share, most], size), &[(Part::Air, groups, deep)]);
                 }
                 _ => {
                     // (Its picture is half the scene's.)
                     let twice = |s: &Seen| s.shows_depth(true) && (0..2).all(|i| s.size()[i].abs_diff(2 * size[i]) <= 1);
+                    let rays = if wanted.probes { self.seen(1, &roots, RAYS).filter(|r| r.shows_words() && r.size() == size) } else { None };
+                    let parts = behind_reflections(groups);
+                    // The depth among the program's own textures is that of water and glass, and empty where there are none: for all else it is
+                    // the one the light was last resolved by, which is drawn by now.
+                    if wanted.probes
+                        && ctx!(self, pipe.values().1, u32) == OPAQUE
+                        && let Some(d) = self.depth_of_scene(size)
+                    {
+                        let whole = [d.tex.title.width as u32, d.tex.title.height];
+                        let camera = self.camera(pipe, &CAMERA_OF_MISSES);
+                        self.tracker.visit(&d.tex, Range::whole(&d.tex));
+                        self.tracker.memory();
+                        self.tracker.emit(list);
+                        self.run_passes(list, &image, d.slot, rays.as_ref(), Given { camera, ..Given::new([wanted.reflections, 0.0], whole) }, &parts);
+                        self.tracker.after_visit(&d.tex, Range::whole(&d.tex));
+                        self.say_once(role, size, wanted.share);
+                        return;
+                    }
                     let depth = match self.seen(1, &roots, DEPTH_OF_MISSES).filter(&twice) {
                         None => self.read_by(1, &roots, plan, twice),
                         there => there,
                     };
                     match depth {
                         Some(depth) => {
-                            let parts = [GATHERED[0], GATHERED[1], GATHERED[2], (Part::Reflect, groups, 1)];
-                            self.run_passes(list, &image, depth.slot, [wanted.reflections, 0.0], depth.size(), &parts);
+                            self.run_passes(list, &image, depth.slot, rays.as_ref(), Given::new([wanted.reflections, 0.0], depth.size()), &parts);
                         }
-                        None => self.run_passes(list, &image, image.slot, [wanted.reflections, 0.0], size, &[(Part::Bound, groups, 1)]),
+                        None => self.run_passes(list, &image, image.slot, None, Given::new([wanted.reflections, 0.0], size), &[(Part::Bound, groups, 1)]),
                     }
                 }
             }
@@ -515,7 +753,7 @@ impl Recorder {
             let count = ctx!(self, pipe.values().1, u32).min(u32::try_from(bytes / MEASURED).unwrap_or(u32::MAX));
             let at = self.r.space.va(address);
             let Some(p) = self.passes().filter(|_| count != 0 && at != 0) else { return };
-            let words = [(share * MEASURED_TIMES).to_bits(), 0, 0, 0, count, 0];
+            let words = Given { count, ..Given::new([share * MEASURED_TIMES, 0.0], [0; 2]) }.words();
             barrier(list, true);
             list.SetComputeRootSignature(&p.signature);
             list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
@@ -526,6 +764,43 @@ impl Recorder {
             barrier(list, false);
             self.forget_state(1);
             self.say_once(Role::Measures, [count, 1], share);
+        }
+    }
+
+    /// Behind the program that gives rays of the engine's probes that found nothing the sky's light: that of what was seen where they go.
+    ///
+    /// # Safety
+    /// As [`Self::follow`].
+    unsafe fn answer_rays(&mut self, list: &ID3D12GraphicsCommandList7, pipe: Pipe, roots: &Roots, share: f32) {
+        // SAFETY: the caller's: the engine's program read and wrote all this just now, but for the camera and the constants, which are read here.
+        unsafe {
+            let Some(camera) = self.camera(pipe, &CAMERA_OF_PROBES) else { return self.r.why("light estimate: no camera where the engine's probes miss") };
+            let noted = *self.r.estimate.depth.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(scene) = noted.and_then(|d| self.r.textures.get(d.object).filter(|t| t.id == d.id)) else { return };
+            let mut shown = |(param, entry): Place| {
+                let record = self.cell(1, roots.table_at(param)?, entry).record;
+                let (address, bytes) = (record != 0).then(|| self.r.views.bytes_shown(record)).flatten()?;
+                Some((address, bytes, self.r.space.va(address))).filter(|s| s.2 != 0)
+            };
+            let ((constants, word), mut stride) = (LISTS_OF_PROBES, [0u8; 4]);
+            let (of, light, read) = (shown(constants), shown(LIGHT_OF_RAYS), READ_OF_PROBES.map(&mut shown));
+            let of = of.filter(|s| s.1 >= word + 4 && self.r.space.read(s.0 + word, stride.as_mut_ptr(), 4));
+            let (Some(_), Some(light), [Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)]) = (of, light, read) else {
+                return self.r.why("light estimate: not the buffers it knows where the engine's probes miss");
+            };
+            let which = u32::from_le_bytes(stride).wrapping_mul(ctx!(self, pipe.values().1, u32));
+            let Some(p) = self.passes().filter(|_| u64::from(which) * 2 + 2 <= a.1) else { return };
+            let size = [scene.title.width as u32, scene.title.height];
+            let given = Given { count: which, camera: Some(camera), ..Given::new([share, 0.0], size) };
+            // (As many as there may be; those past the list's end do nothing.)
+            p.answer(list, &given, [a, b, c, d, e, f, light].map(|s| s.2), (light.1 / 4) as u32);
+            self.forget_state(1);
+            let now = self.r.space.frames();
+            self.r.estimate.answered.store(now, Relaxed);
+            if self.r.estimate.resolved.load(Relaxed) == now {
+                self.r.why("light estimate: the rays of a frame were answered in a list recorded after the one that resolves its light");
+            }
+            self.say_once(Role::Probes, size, share);
         }
     }
 
@@ -585,7 +860,8 @@ impl Recorder {
         self.tracker.visit(&from, Range::whole(&from));
         self.tracker.memory();
         self.tracker.emit(list);
-        let words = [(wanted.share * wanted.mirror).to_bits(), 0, 0, 0, 0, decode.to_bits()];
+        let mut words = Given::new([wanted.share * wanted.mirror, 0.0], [0; 2]).words();
+        words[5] = decode.to_bits();
         // SAFETY: an open list with the views' heap; the colours are at home, the target is one; buffers and programs that live as long as the renderer.
         unsafe {
             list.SetGraphicsRootSignature(&p.signature);
@@ -606,3 +882,7 @@ impl Recorder {
         true
     }
 }
+
+#[cfg(test)]
+#[path = "estimate_light_tests.rs"]
+mod light_tests;

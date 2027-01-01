@@ -390,12 +390,17 @@ fn note_kbm_if_needed(pad: &PadState, keyboard: Keys, mouse: Keys, typed: &PadSt
     }
 }
 
-/// Enter or Space while the keyboard and the mouse are a mod's: `typed` has not them then. (Not the click: nobody here knows whether
-/// the mod's pointer is over that entry.)
+/// Enter, Space or the left button while the keyboard and the mouse are a mod's: `typed` has not them then. (Nobody here knows where the mod's pointer
+/// is. But whatever it is over has the highlight, and a press only counts while an entry of ours has that: a click on another entry is the game's.)
 fn confirms_for_a_mod(held: Keys) -> bool {
+    crate::library::controls_are_a_mods() && confirms_there(held)
+}
+
+fn confirms_there(held: Keys) -> bool {
     const ENTER: u8 = 0x0D;
     const SPACE: u8 = 0x20;
-    crate::library::controls_are_a_mods() && (held.has(ENTER) || held.has(SPACE))
+    const LEFT_BUTTON: u8 = 0x01;
+    held.has(ENTER) || held.has(SPACE) || held.has(LEFT_BUTTON)
 }
 
 /// This frame's input was for an entry of ours in the game's menu.
@@ -429,6 +434,14 @@ mod tests {
 
     fn frame(reader: &mut Reader, focused: bool, now: u64, reports: &[(u64, PadState)]) -> PadState {
         reader.pads(Mode::Auto, focused, now, |out| out.extend_from_slice(reports)).all
+    }
+
+    #[test]
+    fn a_mods_click_confirms_like_its_keys_do() {
+        let held = |keys: &[u8]| keys.iter().copied().collect::<Keys>();
+        assert!([0x0D, 0x20, 0x01].iter().all(|&key| confirms_there(held(&[key]))), "Enter, Space, the left button");
+        assert!([0x02, 0x04, b'E', 0x26, 0x1B].iter().all(|&key| !confirms_there(held(&[key]))) && !confirms_there(Keys::default()));
+        assert!(!confirms_for_a_mod(held(&[0x0D, 0x01])), "no mod has the controls here");
     }
 
     #[test]

@@ -283,11 +283,11 @@ pub(super) struct View {
     pub(super) projection: Matrix,
 }
 
-const VIEW: usize = 480;
+pub(super) const VIEW: usize = 480;
 
 impl View {
     /// `None`: they are no camera's.
-    fn of(bytes: &[u8; VIEW]) -> Option<View> {
+    pub(super) fn of(bytes: &[u8; VIEW]) -> Option<View> {
         let word = |i: usize| f32::from_le_bytes([bytes[4 * i], bytes[4 * i + 1], bytes[4 * i + 2], bytes[4 * i + 3]]);
         let block = |at: usize| -> Matrix { std::array::from_fn(|r| std::array::from_fn(|c| word(at + 4 * r + c))) };
         let (turned, mut projection, back) = (block(0), block(16), block(32));
@@ -303,6 +303,20 @@ impl View {
         let jitter = [projection[2][0], projection[2][1]];
         (projection[2][0], projection[2][1]) = (0.0, 0.0);
         Some(View { turned, back, eye: offset.map(|v| -v), jitter, projection })
+    }
+
+    /// Its axes in the world: right, up, and back from what it looks at.
+    pub(super) fn axes(&self) -> [[f32; 3]; 3] {
+        std::array::from_fn(|axis| std::array::from_fn(|i| self.turned[i][axis]))
+    }
+
+    pub(super) fn eye(&self) -> [f32; 3] {
+        self.eye
+    }
+
+    /// Its near plane, and half the picture's width and height at a distance of one.
+    pub(super) fn reach(&self) -> [f32; 3] {
+        [self.projection[3][2], self.projection[0][0].recip(), self.projection[1][1].recip()]
     }
 
     /// From the world to the camera, with where it is.

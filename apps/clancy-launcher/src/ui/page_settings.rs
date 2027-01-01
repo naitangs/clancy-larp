@@ -5,10 +5,15 @@ use super::*;
 
 impl App {
     pub(super) fn page_settings(&mut self, ui: &mut egui::Ui) {
-        // The version and its updates first: where a player comes to see which one this is, and
-        // to look for a newer one.
-        self.update_section(ui);
-        self.launcher_groups(ui);
+        match self.sub_tabs(ui, SETTINGS) {
+            PART_SETTINGS_GAME => self.page_game(ui),
+            _ => {
+                // The version and its updates first: where a player comes to see which one this is, and
+                // to look for a newer one.
+                self.update_section(ui);
+                self.launcher_groups(ui);
+            }
+        }
     }
 
     /// Settings' top: the version installed, what the last look for a newer one found and when,

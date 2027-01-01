@@ -143,6 +143,7 @@ pub(crate) mod space;
 mod stale;
 mod start;
 mod stock;
+mod stood;
 mod strangers;
 pub(crate) mod strayed;
 pub(crate) mod streamline;
@@ -247,6 +248,11 @@ pub(crate) fn card_memory_to_be() -> u64 {
 /// The card runs programs that trace rays (`true` while none is chosen).
 pub(crate) fn card_traces() -> bool {
     card::traces()
+}
+
+/// Rays find something in this run ([`light::rays`]; the settings and the card are there).
+pub(crate) fn rays() -> bool {
+    light::rays()
 }
 
 /// The graphics cards of this PC by name, the fastest first.

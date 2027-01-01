@@ -328,9 +328,42 @@ impl App {
         if changed && !captured && values.contains(&picked) && values.contains(&cat.current_profile) {
             self.pick_profile(&cat, &picked);
         }
+        ui.add_space(SP_MD);
+        let mut shown = self.keys.shown;
+        self.key_board(ui, &cat, &mut shown);
+        self.keys.shown = shown;
+        ui.add_space(SP_SM);
+        // Kept to one key: what is on it, and what waits for another meanwhile.
+        let of_key = shown.and_then(key_board::board_key);
+        if let Some(k) = of_key {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(fmt(self.t("ck_board_key"), &[&k.said(&cat)])).font(title_font()).color(c::TEXT));
+                if button(ui, self.t("ck_board_all"), false, 0.0, CTL_H_SM).clicked() {
+                    self.keys.shown = None;
+                }
+            });
+            let fixed = k.fixed(&cat);
+            if fixed.is_empty() && k.actions(&cat).is_empty() {
+                self.foot(ui, "ck_none");
+            }
+            for id in fixed {
+                let said = controls::fixed_text_key(id).map_or(id, |t| self.t(t));
+                ui.label(RichText::new(said).font(desc()).color(c::SUB));
+            }
+        } else {
+            self.foot(ui, "ck_board_note");
+        }
+        let waits = self.keys.wait.as_ref().map(|(key, _)| key.clone());
+        let listed: Option<Vec<String>> = of_key.map(|k| k.actions(&cat).iter().map(|b| b.key.clone()).chain(waits).collect());
         // The actions by the catalogue's sections, as F10 lists them.
         let mut act = None;
-        for (title, list) in cat.groups() {
+        for (title, mut list) in cat.groups() {
+            if let Some(listed) = &listed {
+                list.retain(|b| listed.contains(&b.key));
+                if list.is_empty() {
+                    continue;
+                }
+            }
             if !title.is_empty() {
                 ui.add_space(6.0);
                 ui.label(RichText::new(title.to_uppercase()).font(desc()).color(c::SUB));
@@ -1127,7 +1160,8 @@ pub(super) mod tests {
         for width in [900.0, 560.0, 420.0, 300.0] {
             let (_, words) = draw(&mut app, &ctx, width, Vec::new());
             let (name, note) = (nth(&words, "Crouch", 0), nth(&words, "Crouch or take cover.", 0));
-            let (cap, reset) = (nth(&words, "C", 0), nth(&words, app.t("ck_reset"), 1));
+            // (The first C is the one of the keyboard drawn above the rows.)
+            let (cap, reset) = (nth(&words, "C", 1), nth(&words, app.t("ck_reset"), 1));
             let side = cap.top() < note.bottom();
             if side {
                 assert!(name.right() <= cap.left() && note.right() <= cap.left(), "{width}: the words run under the keys");
@@ -1138,6 +1172,25 @@ pub(super) mod tests {
             beside.push(side);
         }
         assert_eq!(beside, [true, true, true, false]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A click on a key of the drawing keeps the list to what is on it; a second one shows all again.
+    #[test]
+    fn a_key_of_the_drawing_keeps_the_list_to_its_actions() {
+        let (dir, mut app) = folder("ck-board");
+        let ctx = context();
+        app.caps = Some(caps::Caps::parse("controls\t1\n"));
+        with_keys(&mut app);
+        let (_, words) = draw(&mut app, &ctx, 900.0, Vec::new());
+        assert!(has(&words, "Crouch") && has(&words, "Jump") && has(&words, app.t("ck_board_note")));
+        let c = nth(&words, "C", 0).center();
+        click(&mut app, &ctx, c);
+        let (_, words) = draw(&mut app, &ctx, 900.0, Vec::new());
+        assert!(has(&words, "Crouch") && !has(&words, "Jump") && has(&words, &fmt(app.t("ck_board_key"), &["C"])));
+        click(&mut app, &ctx, c);
+        let (_, words) = draw(&mut app, &ctx, 900.0, Vec::new());
+        assert!(has(&words, "Crouch") && has(&words, "Jump"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
