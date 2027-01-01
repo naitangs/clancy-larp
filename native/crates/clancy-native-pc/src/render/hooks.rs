@@ -150,6 +150,12 @@ pub(super) fn how_far() -> Option<String> {
     STATE.get().map(|s| s.lists.how_far())
 }
 
+/// Whether a list on its way may still need what nobody has made use of since then: for five seconds at the least, and until the card is through with every
+/// list that was begun before. (By the clock alone it went under a list that was begun and stood still for longer.)
+pub(crate) fn may_need(since: std::time::Instant) -> bool {
+    since.elapsed() < std::time::Duration::from_secs(5) || STATE.get().is_some_and(|s| !s.lists.through(since))
+}
+
 /// Draws, those left out until their pipeline is there, and pipelines made ([`super::figures`]).
 pub(super) fn drawn() -> Option<[u64; 3]> {
     STATE.get().map(|s| s.r.drawn())

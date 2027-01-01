@@ -950,3 +950,15 @@ switches are those of today).
 `crates/clancy-native-pc/src/render/carry.rs` (`Books::take`, `make_room`, `land`):
 
 - From Suspect 3.3.0 by DKSus17 (GPL-3.0-or-later; `12b1eae`), by way of Mandy by OreoFR (GPL-3.0-or-later; `7109cc75d`).
+
+
+`crates/clancy-native-pc/src/render/hooks.rs` (`may_need`: textures of an earlier size go only when the card is through with the lists before; written here):
+- After Mandy by OreoFR (GPL-3.0-or-later; `fb1f586af`).
+
+
+`crates/clancy-native-pc/src/system/saves.rs` (`goes_on`: what another PC put into a slot while the game runs is kept apart and never removed; written here):
+- After Mandy by OreoFR (GPL-3.0-or-later; `a29c671a7`).
+
+
+`crates/clancy-native-pc/src/engine/object_room.rs` (the pool of pieces of the lists of files: 200,000 places):
+- After Mandy by OreoFR (GPL-3.0-or-later; `1a83da88b`, by underlight3d, who found the pool and its limits).

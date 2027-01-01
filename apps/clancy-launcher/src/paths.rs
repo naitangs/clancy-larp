@@ -34,7 +34,7 @@ pub const GAME_EXE: &str = "game_scarlett_master.exe";
 /// is the game to [`game_processes_of`]).
 pub const LAUNCHER_EXE: &str = "Clancy Launcher.exe";
 /// Upstream Clancy release version this Clancy N. build is based on.
-pub const BASE_VERSION: &str = "3.1.19";
+pub const BASE_VERSION: &str = "3.1.20";
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()

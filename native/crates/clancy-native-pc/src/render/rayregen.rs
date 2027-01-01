@@ -14,7 +14,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -180,11 +180,12 @@ pub(crate) fn requested() -> bool {
 pub(crate) fn set(on: bool) {
     WANTED.store(if on { WANT_ON } else { WANT_OFF }, Relaxed);
     if !on {
+        TRACKED.store(false, Relaxed);
         release();
     }
 }
 
-/// Lets go of the denoiser context and textures (kept alive for [`GONE`] so in-flight GPU work finishes).
+/// Lets go of the denoiser context and textures (kept until the card is through with them: `hooks::may_need`).
 pub(crate) fn release() {
     let mut session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     if session.denoiser.is_some() || session.textures.is_some() {
@@ -251,10 +252,21 @@ pub(crate) fn unused() -> Option<Unused> {
     unused_why(rdna4, fsr, rdna4 && library_present(), REFUSED.get().is_some())
 }
 
-/// Whether the G-buffer passes are followed for it this frame.
+/// What [`settle`] found last.
+static TRACKED: AtomicBool = AtomicBool::new(false);
+
+/// Before each picture is upscaled: whether it has a part in it, which is said for every draw until the next. (To find out takes a look at the disk and
+/// a lock: some microseconds, which thousands of draws on many threads must not pay.)
+pub(super) fn settle(fsr: bool) -> bool {
+    let on = fsr && requested() && offered() && unused().is_none();
+    TRACKED.store(on, Relaxed);
+    on
+}
+
+/// Whether the G-buffer passes are followed for it: asked at every draw.
 #[inline]
 pub(super) fn tracking() -> bool {
-    requested() && offered() && unused().is_none()
+    TRACKED.load(Relaxed)
 }
 
 /// For the settings menu: why the row does nothing, or that it is waiting for an input.
@@ -288,7 +300,6 @@ pub(crate) const ALBEDO_LEAST: f32 = 0.01;
 const KEY_MAX_RADIANCE: u64 = 3;
 const KEY_RADIANCE_CLIP_STD_K: u64 = 4;
 pub(crate) const HALF_MOST: f32 = 65504.0;
-const GONE: Duration = Duration::from_secs(5);
 const FAILURES_MOST: u32 = 30;
 
 pub(crate) fn camera_position(view: &[[f32; 4]; 4]) -> [f32; 3] {
@@ -542,8 +553,8 @@ pub(super) fn run(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, i: &
     let passes_lock = passes(device)?;
 
     let mut session = SESSION.lock().unwrap_or_else(|e| e.into_inner());
-    session.left_denoiser.retain(|(since, _)| since.elapsed() < GONE);
-    session.left_textures.retain(|(since, _)| since.elapsed() < GONE);
+    session.left_denoiser.retain(|(since, _)| super::hooks::may_need(*since));
+    session.left_textures.retain(|(since, _)| super::hooks::may_need(*since));
 
     let fits = session.denoiser.as_ref().is_some_and(|d| d.max[0] >= i.render[0] && d.max[1] >= i.render[1]);
     if !fits {
@@ -751,6 +762,14 @@ mod tests {
         assert_eq!(unused_why(true, true, false, false), Some(Unused::Library));
         assert_eq!(unused_why(true, true, true, true), Some(Unused::Refused));
         assert_eq!(unused_why(true, true, true, false), None);
+    }
+
+    /// Every draw asks: the answer must be a word in memory, and never a look at the disk.
+    #[test]
+    fn what_every_draw_asks_is_settled_once_a_picture() {
+        TRACKED.store(true, Relaxed);
+        assert!(tracking());
+        assert!(!settle(false) && !tracking());
     }
 
     #[test]

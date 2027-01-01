@@ -201,6 +201,29 @@ fn room_for(to: ([u32; 3], u32), at: [u32; 2], from: ([u32; 3], u32), cut: Optio
     Some(if fits { cut } else { Some(D3D12_BOX { right, bottom, back, ..given }) })
 }
 
+/// `CLANCY_NATIVE_BLOCKS_TOLD=1`: the log has the first thousand copies of blocks that were made on the card (a character's tattoos, dirt and badges),
+/// what the engine asked for and what is copied of it.
+fn tell_of_blocks(to: &Spot, at: [u32; 2], from: &Spot, asked: Option<D3D12_BOX>, fits: &Option<Option<D3D12_BOX>>) {
+    static LEFT: OnceLock<std::sync::atomic::AtomicI32> = OnceLock::new();
+    let left = LEFT.get_or_init(|| std::sync::atomic::AtomicI32::new(if std::env::var("CLANCY_NATIVE_BLOCKS_TOLD").is_ok_and(|v| v.trim() == "1") { 1000 } else { 0 }));
+    if left.load(Relaxed) <= 0 {
+        return;
+    }
+    let (into, of) = (to.extent(), from.extent());
+    if into.1 == 1 || of.1 != 1 || left.fetch_sub(1, Relaxed) <= 0 {
+        return;
+    }
+    let plain = |b: &D3D12_BOX| [b.left, b.top, b.right, b.bottom];
+    // SAFETY: plain questions about live textures.
+    let what = |s: &Spot| unsafe { (s.resource.GetDesc(), s.resource.as_raw()) };
+    let ((t, t_at), (f, f_at)) = (what(to), what(from));
+    tracing::info!(
+        "PC renderer: blocks into {t_at:p} ({}x{} with {} levels, format {}) part {} of {:?} at {at:?}, from {f_at:p} ({}x{} with {} levels, format {}) part {}: asked for {:?}, copied {:?}",
+        t.Width, t.Height, t.MipLevels, t.Format.0, to.part, into.0, f.Width, f.Height, f.MipLevels, f.Format.0, from.part,
+        asked.as_ref().map(plain), fits.as_ref().map(|c| c.as_ref().map(plain)),
+    );
+}
+
 /// Places in the engine's description of one end of a copy.
 mod end {
     pub(super) const OBJECT: usize = 8;
@@ -728,6 +751,7 @@ impl Recorder {
             let list = self.visit(&sides);
             for (a, b) in &spots {
                 let fits = if whole_only || !cuts() { Some(cut) } else { room_for(a.extent(), [x, y], b.extent(), cut) };
+                tell_of_blocks(a, [x, y], b, cut, &fits);
                 let Some(cut) = fits else { continue };
                 list.CopyTextureRegion(&a.api(), x, y, 0, &b.api(), cut.as_ref().map(std::ptr::from_ref));
             }

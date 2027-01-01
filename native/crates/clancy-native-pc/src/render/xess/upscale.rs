@@ -306,7 +306,7 @@ impl Side {
 
     /// Whether nothing of it is on its way any more; what the card is through with goes.
     pub(in super::super) fn is_gone(&mut self) -> bool {
-        self.left.retain(|(since, _)| since.elapsed() < super::super::dlss::GONE);
+        self.left.retain(|(since, _)| crate::render::hooks::may_need(*since));
         self.context.is_none() && self.left.is_empty()
     }
 

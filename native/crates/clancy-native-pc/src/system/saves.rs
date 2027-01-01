@@ -333,13 +333,30 @@ enum Part<'a> {
 /// Of each slot this process has written to: the version there was before that.
 static AS_IT_BEGAN: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
 
+/// What this process knows of a slot: the version its game goes on from (written or read last), and all it has made.
+#[derive(Default)]
+struct Own {
+    goes_on: Option<u64>,
+    made: BTreeSet<u64>,
+}
+static OWN: Mutex<BTreeMap<PathBuf, Own>> = Mutex::new(BTreeMap::new());
+
+/// The version the game goes on from, if a newer one that it has neither made nor read came into the folder behind its back: a program that keeps folders
+/// alike on two PCs puts the other one's there. What the game does not write again would else be taken from that one, and two games be mixed.
+fn goes_on(slot: &Path, newest: &Saved) -> Io<Option<Saved>> {
+    let own = lock(&OWN).get(slot).and_then(|own| own.goes_on.filter(|&n| n < newest.number && !own.made.contains(&newest.number)));
+    let Some(number) = own else { return Ok(None) };
+    Ok(whole(&slot.join(format!("v{number}")))?.map(|saved| Saved { number, highest: newest.highest, ..saved }))
+}
+
 /// Writes a slot's next version beside the one there is, then puts it in its place. What stays is linked.
 fn write(root: &Path, name: &str, shown: Option<&str>, changes: &Changes) -> Result<(), HRESULT> {
     let (slot, patience) = (slot_folder(root, name), Patience::of(PATIENCE));
     let (before, highest) = match patience.with(|| latest(&slot)) {
         Ok(before) => {
             let highest = before.as_ref().map_or(0, |before| before.highest);
-            (before, highest)
+            let own = before.as_ref().map_or(Ok(None), |newest| patience.with(|| goes_on(&slot, newest))).map_err(|e| failed(name, &e))?;
+            (own.or(before), highest)
         }
         // (Or the slot could never be saved to again.)
         Err(e) if e.kind() == ErrorKind::InvalidData => (None, set_aside(&slot, &patience).map_err(|e| failed(name, &e))?),
@@ -383,8 +400,20 @@ fn write(root: &Path, name: &str, shown: Option<&str>, changes: &Changes) -> Res
     // to be of no use, whatever the reason, those of the evening before are still there. (One that cannot go yet goes with the next.)
     let last = before.map_or(0, |before| before.number);
     let began = *lock(&AS_IT_BEGAN).entry(slot.clone()).or_insert(last);
+    let made = {
+        let mut all = lock(&OWN);
+        let own = all.entry(slot.clone()).or_default();
+        own.goes_on = Some(number);
+        own.made.insert(number);
+        own.made.clone()
+    };
     for old in versions(&slot).unwrap_or_default().into_iter().filter(|&old| old < number && old != last && old != began) {
-        let _ = std::fs::remove_dir_all(slot.join(format!("v{old}")));
+        let folder = slot.join(format!("v{old}"));
+        if old < began || made.contains(&old) {
+            let _ = std::fs::remove_dir_all(folder);
+        } else if std::fs::rename(&folder, slot.join(format!("v{old}.other"))).is_ok() {
+            tracing::warn!("saves: {}: v{old} came from somewhere else while the game ran: it is kept as v{old}.other", slot.display());
+        }
     }
     Ok(())
 }
@@ -442,6 +471,7 @@ fn remove(root: &Path, name: &str) -> Result<(), HRESULT> {
     match moved {
         Ok(()) => {
             let _ = std::fs::remove_dir_all(&gone);
+            lock(&OWN).remove(&slot);
             Ok(())
         }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
@@ -476,7 +506,9 @@ fn read(root: &Path, name: &str, wanted: Option<Vec<String>>) -> Result<Vec<(Str
         }
         Ok((part.clone(), bytes))
     };
-    wanted.into_iter().map(|n| patience.with(|| read(n))).collect::<Io<_>>().map_err(failed)
+    let parts = wanted.into_iter().map(|n| patience.with(|| read(n))).collect::<Io<_>>().map_err(failed)?;
+    lock(&OWN).entry(slot.clone()).or_default().goes_on = Some(saved.number);
+    Ok(parts)
 }
 
 // ---- As the game asks for it -------------------------------------------------------------------------------------------------------------
@@ -925,6 +957,34 @@ mod tests {
         save(8);
         assert_eq!(versions(&slot).unwrap(), [8, 6, 3]);
         assert_eq!(listed(root)[0].bytes(), 1, "only the last one counts for the room there is");
+    }
+
+    #[test]
+    fn what_another_pc_put_there_is_neither_mixed_in_nor_removed() {
+        let folder = Folder::new();
+        let root = &folder.0;
+        let slot = slot_folder(root, "Player");
+        let save = |n: u8| write(root, "Player", None, &vec![new("one", &[n])]).unwrap();
+        let theirs = |number| {
+            let parts = [("one", Part::New(b"theirs")), ("two", Part::New(b"theirs"))];
+            commit(&slot, number, "Player", "", &parts, &Patience::of(PATIENCE)).unwrap();
+        };
+        let holds = |one: &[u8], two: &[u8]| assert_eq!(all(root, "Player"), [("one".into(), one.to_vec()), ("two".into(), two.to_vec())]);
+        let aside = |number: u64| slot.join(format!("v{number}.other")).join(MANIFEST).is_file();
+        write(root, "Player", None, &vec![new("one", &[1]), new("two", b"ours")]).unwrap();
+        // Between two saves: what is not written again is the game's own, and theirs stays beside it.
+        theirs(8);
+        save(2);
+        holds(&[2], b"ours");
+        assert!(aside(8));
+        assert_eq!(versions(&slot).unwrap(), [9, 1]);
+        // Read, it is what the game goes on from, and it stays all the same.
+        theirs(20);
+        holds(b"theirs", b"theirs");
+        [4, 5, 6].into_iter().for_each(save);
+        holds(&[6], b"theirs");
+        assert!(aside(20));
+        assert_eq!(versions(&slot).unwrap(), [23, 22]);
     }
 
     /// Somebody else has a file open: `others` says with what others may do meanwhile.

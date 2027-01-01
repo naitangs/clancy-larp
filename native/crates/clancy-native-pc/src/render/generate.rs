@@ -695,7 +695,7 @@ pub(super) fn take() -> Option<Inputs> {
 
 /// Copies left long ago go. (Once a frame.)
 pub(super) fn sweep() {
-    held(&LEFT).retain(|(since, _)| since.elapsed() < Duration::from_secs(5));
+    held(&LEFT).retain(|(since, _)| super::hooks::may_need(*since));
 }
 
 /// Nobody wants any more pictures.

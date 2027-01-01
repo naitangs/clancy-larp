@@ -2,7 +2,7 @@
 //! new and old differ in a pattern that comes again every four points. This evens it out (`shaders/fog_even.hlsl`) in the picture the engine goes
 //! on with, not in the one it keeps for the next frame: what is wrong for one frame stays out of the next.
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -69,7 +69,7 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, l
     let size = size(light);
     let mut kept = held(&KEPT);
     let kept = &mut *kept;
-    kept.left.retain(|(since, _)| since.elapsed() < Duration::from_secs(5));
+    kept.left.retain(|(since, _)| crate::render::hooks::may_need(*since));
     if kept.between.as_ref().is_some_and(|b| b.size != size) {
         kept.left.extend(kept.between.take().map(|b| (Instant::now(), b)));
     }

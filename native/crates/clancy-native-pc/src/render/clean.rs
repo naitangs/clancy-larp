@@ -7,7 +7,7 @@ use std::time::Instant;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-use super::dlss::{GONE, held};
+use super::dlss::held;
 use super::passes::{Is, Pass, plain, texture, turn};
 use super::textures::Tex;
 
@@ -46,7 +46,7 @@ static MADE: Mutex<Option<Made>> = Mutex::new(None);
 impl Made {
     /// One of the textures, of this kind; it lies at home. (One is enough: the queue runs a frame's lists behind those of the frame before.)
     fn texture(&mut self, device: &ID3D12Device, which: usize, kind: Kind) -> Result<ID3D12Resource, String> {
-        self.left.retain(|(since, _)| since.elapsed() < GONE);
+        self.left.retain(|(since, _)| super::hooks::may_need(*since));
         if let Some((_, there)) = self.textures[which].as_ref().filter(|(of, _)| *of == kind) {
             return Ok(there.clone());
         }

@@ -1,6 +1,6 @@
 # Clancy N. — guia em português
 
-**Clancy N.** é um fork focado em UX, estabilidade e desempenho baseado no **Clancy `v3.1.19`** (licença GPL-3.0-or-later). Ele roda o jogo de Xbox Series nativamente no Windows, usando a **sua própria cópia** do jogo.
+**Clancy N.** é um fork focado em UX, estabilidade e desempenho baseado no **Clancy `v3.1.20`** (licença GPL-3.0-or-later). Ele roda o jogo de Xbox Series nativamente no Windows, usando a **sua própria cópia** do jogo.
 
 > 🇺🇸 [Read in English](README.md)
 
@@ -15,9 +15,10 @@
   <img src="docs/images/launcher-pt-4.png" width="49%" alt="Clancy N. Launcher: Desempenho">
 </p>
 
-## Melhorias exclusivas do Clancy N. (vs Clancy 3.1.19 original)
+## Melhorias exclusivas do Clancy N. (vs Clancy 3.1.20 original)
 
-- **Novo Launcher Clancy N. (`v3.1.23`):** barra de título unificada sem borda nativa do Windows (botões próprios **Minimizar / Maximizar-Restaurar / Fechar**, arrastar pela barra, duplo clique para maximizar e redimensionamento de 6 px nas bordas), visual em ardósia e carmesim com skyline vetorial, barra superior compacta (Busca `Ctrl+K`, `Alteradas (N)` com botão **Copiar lista**, contador de tempo jogado, status de versão/atualização com indicador **Base Clancy `v3.1.19`** no Início, Configurações e tooltip do cabeçalho, e seletor de idioma), barra inferior com **8 abas** + botão **JOGAR** em destaque, layout centralizado responsivo (até 960 px) em tela cheia/maximizado, modal de verificações na tela inicial e sub-abas **Configurações → Jogo / Este launcher** reunindo **Configurações recomendadas**, **Console**, **Motor**, **Idioma dos menus**, **Ícones dos botões** e **Pular o vídeo de abertura**.
+- **Novo Launcher Clancy N. (`v3.1.24`):** barra de título unificada sem borda nativa do Windows (botões próprios **Minimizar / Maximizar-Restaurar / Fechar**, arrastar pela barra, duplo clique para maximizar e redimensionamento de 6 px nas bordas), visual em ardósia e carmesim com skyline vetorial, barra superior compacta (Busca `Ctrl+K`, `Alteradas (N)` com botão **Copiar lista**, contador de tempo jogado, status de versão/atualização com indicador **Base Clancy `v3.1.20`** no Início, Configurações e tooltip do cabeçalho, e seletor de idioma), barra inferior com **8 abas** + botão **JOGAR** em destaque, layout centralizado responsivo (até 960 px) em tela cheia/maximizado, modal de verificações na tela inicial e sub-abas **Configurações → Jogo / Este launcher** reunindo **Configurações recomendadas**, **Console**, **Motor**, **Idioma dos menus**, **Ícones dos botões** e **Pular o vídeo de abertura**.
+- **Base atualizada para `v3.1.20`:** Ray Regeneration não para mais o jogo a cada draw, mais espaço para listas de arquivos (`engine::object_room`), separação de saves entre dois PCs (`system::saves`) e controle aprimorado de vida útil de recursos na GPU (`hooks::may_need`).
 - **Base atualizada para `v3.1.19`:** ray tracing por hardware, software ou desligado, correções de shaders Radeon para evitar falhas do driver, mais folga de memória em placas de 8 GB, telemetria aprimorada de esperas (`engine::waits`) e cópias de staging (`render::carry`), e desenho de teclado e mouse no launcher.
 - **Gerenciador de Mods Avançado (Pastas Isoladas, Local, Link, `.luau`, Log de Falhas e Atualizações ao Vivo):**
   - **Seleção inteligente para Windows e log de falhas (`logs/mod-install.log`):** prioriza pacotes `.zip` de Windows/Clancy sobre arquivos mais curtos de Linux/macOS/código-fonte (corrigindo mods multiplataforma como o `brians-boatworks-marina`), identifica pacotes somente `.so`/`.dylib` e grava um relatório detalhado e sem caminhos pessoais em `logs/mod-install.log` com botão **Abrir log** nos erros para facilitar o reporte de mods ainda não suportados.

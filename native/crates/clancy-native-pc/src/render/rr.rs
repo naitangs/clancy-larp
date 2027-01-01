@@ -12,7 +12,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -428,7 +428,15 @@ impl Recorder {
             self.tell_of_glass(pipe);
             self.tell_of_hits(pipe);
             self.tell_of_water(pipe);
+            self.tell_of_the_camera(pipe);
         }
+    }
+
+    /// The camera's part of that, and where the traced light is: all that AMD's Ray Regeneration takes ([`super::rayregen`]).
+    ///
+    /// # Safety
+    /// As [`Recorder::draw`], right behind it.
+    pub(super) unsafe fn tell_of_the_camera(&mut self, pipe: Pipe) {
         let draw = pipe == Pipe::Graphics;
         let [compute, vertex, pixel] = self.hashes();
         // Where the camera's constants are, and where the rays' two textures are.
@@ -697,7 +705,7 @@ pub(super) struct Before<'a> {
 pub(super) fn guides(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, found: &Found, render: [u32; 2], before: &Before) -> Result<(Guides, Option<ID3D12Resource>), String> {
     let mut all = held(&MADE);
     let all = all.get_or_insert_default();
-    all.left.retain(|(since, _)| since.elapsed() < Duration::from_secs(5));
+    all.left.retain(|(since, _)| super::hooks::may_need(*since));
     if all.guides.as_ref().is_some_and(|g| g.0 != render) {
         let old = all.guides.take().into_iter().flat_map(|g| g.1).chain(all.reflector.take()).chain(all.motion.take()).collect();
         all.left.push((Instant::now(), old));
@@ -771,7 +779,7 @@ pub(super) fn unpack_surfaces(
 ) -> Result<[ID3D12Resource; 3], String> {
     let mut all = held(&MADE);
     let all = all.get_or_insert_default();
-    all.left.retain(|(since, _)| since.elapsed() < Duration::from_secs(5));
+    all.left.retain(|(since, _)| super::hooks::may_need(*since));
     if all.guides.as_ref().is_some_and(|g| g.0 != render) {
         let old = all.guides.take().into_iter().flat_map(|g| g.1).chain(all.reflector.take()).chain(all.motion.take()).collect();
         all.left.push((Instant::now(), old));

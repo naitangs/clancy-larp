@@ -4,7 +4,7 @@
 //!
 //! All it takes is in the table of the engine's step, right behind which it runs. Points that are no water keep what the engine wrote.
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -232,7 +232,7 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, w
     let of = size(w.lit);
     let mut kept = held(&KEPT);
     let kept = &mut *kept;
-    kept.left.retain(|(since, _)| since.elapsed() < Duration::from_secs(5));
+    kept.left.retain(|(since, _)| crate::render::hooks::may_need(*since));
     if kept.history.as_ref().is_some_and(|h| h.size != of) {
         kept.left.extend(kept.history.take().map(|h| (Instant::now(), h)));
     }

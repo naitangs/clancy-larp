@@ -55,7 +55,7 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, p
     let format = picture.view_format(0, false, 0).map(|f| plain(DXGI_FORMAT(f as i32))).ok_or("the picture cannot be read")?;
     let mut kept = held(&KEPT);
     let kept = &mut *kept;
-    kept.left.retain(|(since, _)| since.elapsed() < Duration::from_secs(5));
+    kept.left.retain(|(since, _)| crate::render::hooks::may_need(*since));
     if kept.skin.as_ref().is_some_and(|s| s.size != size) {
         if behind {
             return Err("the picture changed its size".into());

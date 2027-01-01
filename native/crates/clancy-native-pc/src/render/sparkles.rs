@@ -25,9 +25,6 @@ const VALID: u32 = 1;
 const INVERTED: u32 = 2;
 /// Longer ago than this, what was there before says nothing any more.
 const GAP: Duration = Duration::from_millis(250);
-/// The card is through with everything recorded so long ago.
-const GONE: Duration = Duration::from_secs(5);
-
 static ASKED: AtomicBool = AtomicBool::new(false);
 
 /// The player wants fewer of them.
@@ -89,7 +86,7 @@ pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, o
         return None;
     }
     let all = all.get_or_insert_default();
-    all.left.retain(|(since, _)| since.elapsed() < GONE);
+    all.left.retain(|(since, _)| super::hooks::may_need(*since));
     if !wanted || all.refused || of.vectors_at_output {
         all.left.extend(all.kept.take().map(|kept| (Instant::now(), kept)));
         return None;

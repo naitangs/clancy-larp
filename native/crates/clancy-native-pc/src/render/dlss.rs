@@ -349,7 +349,7 @@ pub(super) fn retire_idle() {
         }
         !guard.is_empty()
     };
-    let (fsr_done, fsr_left) = retire_from(&LEFT_FSR, |since, _| since.elapsed() >= GONE);
+    let (fsr_done, fsr_left) = retire_from(&LEFT_FSR, |since, _| !super::hooks::may_need(*since));
     if !xess_left && !fsr_left {
         HAS_RETIRED.store(false, Relaxed);
     }
@@ -360,9 +360,6 @@ pub(super) fn retire_idle() {
 pub(super) fn held<T>(lock: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     lock.lock().unwrap_or_else(|e| e.into_inner())
 }
-
-/// The card is through with everything recorded so long ago.
-pub(super) const GONE: Duration = Duration::from_secs(5);
 
 /// Whether the one with the rays has made all pictures for a while, so that the other can give its memory back. (By the clock too: a card that is
 /// full shows few pictures a second, and needs that memory most.)
@@ -379,7 +376,7 @@ fn leave(feature: Option<Feature>) {
 /// Lets go of features left long ago. The library is ours meanwhile.
 fn sweep(ngx: &Ngx) {
     held(&LEFT).retain(|&(since, handle, params)| {
-        let stays = since.elapsed() < GONE;
+        let stays = super::hooks::may_need(since);
         if !stays {
             // SAFETY: made by the library for us; the card is long through with what used them.
             unsafe {
@@ -724,7 +721,7 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     } else {
         None
     };
-    let regen = if asked.fsr.is_some() && super::rayregen::tracking() {
+    let regen = if super::rayregen::settle(asked.fsr.is_some()) {
         rr::find_surfaces_and_camera(&renderer, render, &depth, jitter)
     } else {
         None
@@ -1093,10 +1090,11 @@ mod tests {
         let dropped = Arc::new(AtomicBool::new(false));
         let kept_unlocked = Arc::new(AtomicBool::new(false));
         let kept_dropped = Arc::new(AtomicBool::new(false));
-        list.lock().unwrap().push((Instant::now() - GONE - Duration::from_secs(1), Probe { list: list.clone(), unlocked_on_drop: unlocked.clone(), dropped: dropped.clone() }));
+        let grace = Duration::from_secs(5);
+        list.lock().unwrap().push((Instant::now() - grace - Duration::from_secs(1), Probe { list: list.clone(), unlocked_on_drop: unlocked.clone(), dropped: dropped.clone() }));
         list.lock().unwrap().push((Instant::now(), Probe { list: list.clone(), unlocked_on_drop: kept_unlocked.clone(), dropped: kept_dropped.clone() }));
 
-        let (ready, remaining) = retire_from(&list, |since, _| since.elapsed() >= GONE);
+        let (ready, remaining) = retire_from(&list, |since, _| since.elapsed() >= grace);
         assert!(remaining);
         assert!(!dropped.load(Relaxed), "item waits for caller drop outside mutex");
         assert!(!kept_dropped.load(Relaxed));

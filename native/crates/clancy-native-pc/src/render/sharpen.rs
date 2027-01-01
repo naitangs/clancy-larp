@@ -3,7 +3,7 @@
 //! sharpening any more. It writes into a texture of ours then, and the program from that into the engine's. From Clancy (GPL-3.0-or-later).
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering::*};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -126,7 +126,7 @@ static ALL: Mutex<Option<All>> = Mutex::new(None);
 pub(super) fn between(device: &ID3D12Device, out: &Tex, size: [u32; 2]) -> Option<ID3D12Resource> {
     let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
     let all = all.get_or_insert_default();
-    all.left.retain(|(since, _)| since.elapsed() < Duration::from_secs(5));
+    all.left.retain(|(since, _)| super::hooks::may_need(*since));
     let wanted = strength() > 0.0 && !all.broken;
     let format = plain(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(out.format as i32));
     if all.between.as_ref().is_some_and(|b| !wanted || b.size != size || b.format != format.0) {

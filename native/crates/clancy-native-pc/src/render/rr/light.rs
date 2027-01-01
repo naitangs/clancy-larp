@@ -23,7 +23,7 @@ static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
 pub(super) fn record(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, color: Seen, mask: Option<Seen>, size: [u32; 2]) -> Result<[ID3D12Resource; 2], String> {
     let mut kept = held(&KEPT);
     let kept = kept.get_or_insert_default();
-    kept.left.retain(|(since, _)| since.elapsed() < Duration::from_secs(5));
+    kept.left.retain(|(since, _)| crate::render::hooks::may_need(*since));
     if kept.made.as_ref().is_some_and(|m| m.0 != size) {
         kept.left.extend(kept.made.take().map(|m| (Instant::now(), m.1)));
     }
