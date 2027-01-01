@@ -429,46 +429,142 @@ pub struct UrlPreview {
     pub catalog_match: bool,
 }
 
+/// Filename of the privacy-safe mod installation diagnostic log under `<home>\logs\`.
+pub const INSTALL_LOG: &str = "mod-install.log";
+
+/// Path to `<home>\logs\mod-install.log`.
+pub fn install_log_path(home: &Path) -> PathBuf {
+    home.join("logs").join(INSTALL_LOG)
+}
+
+#[derive(Clone, Debug, Default)]
+struct DiagReport {
+    action: &'static str,
+    source: String,
+    release_tag: Option<String>,
+    available_assets: Vec<String>,
+    selected_asset: Option<String>,
+    archive_entries: Vec<String>,
+    archive_total: usize,
+}
+
+impl DiagReport {
+    fn new(action: &'static str, source: String) -> Self {
+        Self { action, source, ..Self::default() }
+    }
+
+    fn set_release(&mut self, release: &Release) {
+        self.release_tag = Some(release.tag.clone());
+        self.available_assets = release
+            .assets
+            .iter()
+            .map(|a| format!("{} ({} bytes, sha256={})", a.name, a.size, if a.sha256.is_some() { "yes" } else { "no" }))
+            .collect();
+    }
+
+    fn set_members(&mut self, members: &[Member]) {
+        self.archive_total = members.len();
+        self.archive_entries = members.iter().take(40).map(|m| format!("{} ({} bytes)", m.name, m.size)).collect();
+    }
+}
+
+fn write_diag_log(home: &Path, report: &DiagReport, reason: &str) {
+    use std::io::Write;
+    let logs = home.join("logs");
+    let _ = std::fs::create_dir_all(&logs);
+    let path = logs.join(INSTALL_LOG);
+    let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) else {
+        return;
+    };
+    let mut text = format!(
+        "=== {} | mod-install failure ===\r\nlauncher: Clancy N. v{} (base Clancy v{})\r\naction: {}\r\nsource: {}\r\n",
+        crate::paths::stamp_now(),
+        env!("CARGO_PKG_VERSION"),
+        crate::paths::BASE_VERSION,
+        report.action,
+        report.source,
+    );
+    if let Some(tag) = &report.release_tag {
+        text.push_str(&format!("release_tag: {tag}\r\n"));
+    }
+    if !report.available_assets.is_empty() {
+        text.push_str("available_assets:\r\n");
+        for a in &report.available_assets {
+            text.push_str(&format!("  - {a}\r\n"));
+        }
+    }
+    if let Some(sel) = &report.selected_asset {
+        text.push_str(&format!("selected_asset: {sel}\r\n"));
+    }
+    if report.archive_total > 0 {
+        text.push_str(&format!("archive_entries (showing {} of {}):\r\n", report.archive_entries.len(), report.archive_total));
+        for e in &report.archive_entries {
+            text.push_str(&format!("  - {e}\r\n"));
+        }
+    }
+    text.push_str(&format!("reason: {reason}\r\n\r\n"));
+    let _ = f.write_all(text.as_bytes());
+}
+
 /// Inspects the latest release of a user-provided GitHub or Forgejo/Gitea repository link
 /// (verifying that an installable asset and a published SHA-256 exist) without downloading it.
 pub fn inspect_repo_url(repo_raw: &str, catalog: &[Entry]) -> Result<UrlPreview> {
-    let repo = parse_repo_input(repo_raw).context("invalid repository link")?;
-    let (id, name, repo, catalog_match) = match catalog.iter().find(|e| {
-        !e.incompatible
-            && !e.redundant
-            && (e.repo.eq_ignore_ascii_case(&repo)
-                || repo_page_url(&e.repo).as_deref().is_some_and(|u| u.eq_ignore_ascii_case(&repo)))
-    }) {
-        Some(e) => (e.id.clone(), e.name.clone(), e.repo.clone(), true),
-        None => {
-            let (_, slug) = split_forge(&repo).context("invalid repository link")?;
-            let repo_name = slug.rsplit('/').next().unwrap_or(&slug);
-            (slug_id(repo_name), display_title(repo_name), repo, false)
+    inspect_repo_url_inner(None, repo_raw, catalog)
+}
+
+/// Like [`inspect_repo_url`], appending a diagnostic report to `<home>\logs\mod-install.log` on failure.
+pub fn inspect_repo_url_logged(home: &Path, repo_raw: &str, catalog: &[Entry]) -> Result<UrlPreview> {
+    inspect_repo_url_inner(Some(home), repo_raw, catalog)
+}
+
+fn inspect_repo_url_inner(log_home: Option<&Path>, repo_raw: &str, catalog: &[Entry]) -> Result<UrlPreview> {
+    let mut report = DiagReport::new("url-inspect", repo_raw.trim().to_owned());
+    let res = (|| -> Result<UrlPreview> {
+        let repo = parse_repo_input(repo_raw).context("invalid repository link")?;
+        report.source = repo.clone();
+        let (id, name, repo, catalog_match) = match catalog.iter().find(|e| {
+            !e.incompatible
+                && !e.redundant
+                && (e.repo.eq_ignore_ascii_case(&repo)
+                    || repo_page_url(&e.repo).as_deref().is_some_and(|u| u.eq_ignore_ascii_case(&repo)))
+        }) {
+            Some(e) => (e.id.clone(), e.name.clone(), e.repo.clone(), true),
+            None => {
+                let (_, slug) = split_forge(&repo).context("invalid repository link")?;
+                let repo_name = slug.rsplit('/').next().unwrap_or(&slug);
+                (slug_id(repo_name), display_title(repo_name), repo, false)
+            }
+        };
+        let release_json = clancy_net::text(&release_url(&repo, None)).context("could not fetch latest release")?;
+        let release = read_release(&release_json, &repo).context("the release answer could not be read")?;
+        report.set_release(&release);
+        let asset = pick_asset(&release, None).context("the release has no file the launcher installs (a .zip, or a .asi or .dll)")?;
+        report.selected_asset = Some(asset.name.clone());
+        if asset.size > ASSET_MOST {
+            bail!("{} is {} MB, more than the launcher takes", asset.name, asset.size >> 20);
         }
-    };
-    let release_json = clancy_net::text(&release_url(&repo, None)).context("could not fetch latest release")?;
-    let release = read_release(&release_json, &repo).context("the release answer could not be read")?;
-    let asset = pick_asset(&release, None).context("the release has no file the launcher installs (a .zip, or a .asi or .dll)")?;
-    if asset.size > ASSET_MOST {
-        bail!("{} is {} MB, more than the launcher takes", asset.name, asset.size >> 20);
+        if !safe_rel(&asset.name) || asset.name.contains('/') {
+            bail!("a file name the launcher does not take: {}", asset.name);
+        }
+        if asset.sha256.is_none() {
+            let sums = sums_asset(&release).context("the release publishes no SHA-256 of its file: not installed")?;
+            let sums_text = clancy_net::text(&sums.url)?;
+            sum_of(&sums_text, &asset.name).context("the release's checksums do not name its file: not installed")?;
+        }
+        Ok(UrlPreview {
+            id,
+            name,
+            repo,
+            tag: release.tag.clone(),
+            asset_name: asset.name.clone(),
+            asset_size: asset.size,
+            catalog_match,
+        })
+    })();
+    if let (Err(e), Some(home)) = (&res, log_home) {
+        write_diag_log(home, &report, &format!("{e:#}"));
     }
-    if !safe_rel(&asset.name) || asset.name.contains('/') {
-        bail!("a file name the launcher does not take: {}", asset.name);
-    }
-    if asset.sha256.is_none() {
-        let sums = sums_asset(&release).context("the release publishes no SHA-256 of its file: not installed")?;
-        let sums_text = clancy_net::text(&sums.url)?;
-        sum_of(&sums_text, &asset.name).context("the release's checksums do not name its file: not installed")?;
-    }
-    Ok(UrlPreview {
-        id,
-        name,
-        repo,
-        tag: release.tag.clone(),
-        asset_name: asset.name.clone(),
-        asset_size: asset.size,
-        catalog_match,
-    })
+    res
 }
 
 /// Checks `<repo>/releases/latest` via HTTP redirect first (no API rate-limit cost), falling back
@@ -531,9 +627,30 @@ fn lower_ext(name: &str) -> String {
     Path::new(name).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
 }
 
+/// Ranks a release asset name for Windows/Clancy compatibility (lower tuple wins).
+fn asset_rank(name: &str) -> (u8, usize) {
+    let lower = name.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()).collect();
+    const WRONG_OS: &[&str] = &["linux", "pengvin", "steamos", "macos", "darwin", "osx", "ubuntu", "debian", "fedora", "arch", "arm64", "aarch64", "x86", "win32"];
+    const AUX: &[&str] = &["src", "source", "sources", "pdb", "pdbs", "symbols", "debug", "sdk", "docs"];
+    const WIN: &[&str] = &["windows", "win", "win64", "x64", "amd64"];
+    let tier = if tokens.iter().any(|t| WRONG_OS.contains(t)) {
+        4
+    } else if tokens.iter().any(|t| AUX.contains(t)) {
+        3
+    } else if tokens.contains(&"clancy") {
+        0
+    } else if tokens.iter().any(|t| WIN.contains(t)) {
+        1
+    } else {
+        2
+    };
+    (tier, name.len())
+}
+
 /// The file of a release to install: for a verified mod, the one of its SHA-256; else its best
-/// `.zip` (preferring one named for Clancy, else the shortest name so `Mod-1.0.zip` beats
-/// `Mod-1.0-other.zip`), or a `.asi`/`.dll` alone.
+/// `.zip` (preferring Windows/Clancy archives over Linux/macOS/source ones, then shortest name),
+/// or a `.asi`/`.dll`, then a `.luau` script.
 pub fn pick_asset<'a>(release: &'a Release, curated: Option<&Curated>) -> Option<&'a Asset> {
     if let Some(c) = curated {
         return release.assets.iter().find(|a| a.sha256.as_deref() == Some(c.sha256.as_str()));
@@ -542,11 +659,10 @@ pub fn pick_asset<'a>(release: &'a Release, curated: Option<&Curated>) -> Option
         let low = a.name.to_ascii_lowercase();
         !NEVER_NAMES.contains(&low.as_str()) && !low.starts_with("xinput")
     };
-    let zips = release.assets.iter().filter(|a| lower_ext(&a.name) == "zip").filter(allowed);
-    let best_zip = zips.min_by_key(|a| (!a.name.to_ascii_lowercase().contains("clancy"), a.name.len()));
+    let best_zip = release.assets.iter().filter(|a| lower_ext(&a.name) == "zip").filter(allowed).min_by_key(|a| asset_rank(&a.name));
     best_zip
-        .or_else(|| release.assets.iter().filter(|a| matches!(lower_ext(&a.name).as_str(), "asi" | "dll")).find(allowed))
-        .or_else(|| release.assets.iter().filter(|a| lower_ext(&a.name) == "luau").find(allowed))
+        .or_else(|| release.assets.iter().filter(|a| matches!(lower_ext(&a.name).as_str(), "asi" | "dll")).filter(allowed).min_by_key(|a| asset_rank(&a.name)))
+        .or_else(|| release.assets.iter().filter(|a| lower_ext(&a.name) == "luau").filter(allowed).min_by_key(|a| asset_rank(&a.name)))
 }
 
 /// A release's checksum file (`SHA256SUMS*`, `*.sha256`), for a file the release gives no digest of.
@@ -692,7 +808,13 @@ pub fn plan(members: &[Member]) -> Result<Plan, String> {
     let root = ["asi", "dll"]
         .iter()
         .find_map(|ext| files.iter().filter(|(_, n, _)| lower_ext(n) == *ext && !never_copied(n)).map(|(_, n, _)| n.as_str()).min_by_key(|n| depth(n)).map(folder))
-        .ok_or("the package has no .asi nor .dll to install")?;
+        .ok_or_else(|| {
+            if files.iter().any(|(_, n, _)| matches!(lower_ext(n).as_str(), "so" | "dylib")) {
+                "the package only contains Linux/macOS binaries (.so/.dylib), not a Windows .dll, .asi, or .luau"
+            } else {
+                "the package has no .asi nor .dll to install"
+            }
+        })?;
     let mut out = Vec::new();
     let mut bytes = 0u64;
     for (kept, name, size) in &files {
@@ -751,7 +873,13 @@ pub fn plan_local(members: &[Member]) -> Result<Plan, String> {
                 .map(|(_, n, _)| n.as_str())
                 .min_by_key(|n| depth(n))
                 .map(folder)
-                .ok_or("the package has no .asi, .dll, nor .luau to install")?;
+                .ok_or_else(|| {
+                    if files.iter().any(|(_, n, _)| matches!(lower_ext(n).as_str(), "so" | "dylib")) {
+                        "the package only contains Linux/macOS binaries (.so/.dylib), not a Windows .dll, .asi, or .luau"
+                    } else {
+                        "the package has no .asi, .dll, nor .luau to install"
+                    }
+                })?;
             (luau_root, true)
         }
     };
@@ -869,20 +997,22 @@ fn display_title(raw: &str) -> String {
     }
 }
 
-fn inspect_local_inner(home: &Path, mods: &Path, source: &Path, target_id: Option<&str>) -> Result<(LocalPreview, Plan, Vec<(String, u64)>)> {
+fn inspect_local_inner(home: &Path, mods: &Path, source: &Path, target_id: Option<&str>, report: &mut DiagReport) -> Result<(LocalPreview, Plan, Vec<(String, u64)>)> {
     if !source.is_file() {
-        bail!("file not found: {}", source.display());
+        bail!("file not found: {}", file_name(source));
     }
     let src_name = file_name(source);
+    report.source = src_name.clone();
     let ext = lower_ext(&src_name);
-    let meta = std::fs::metadata(source).with_context(|| format!("reading {}", source.display()))?;
+    let meta = std::fs::metadata(source).with_context(|| format!("reading {src_name}"))?;
     if meta.len() > LOCAL_ARCHIVE_MOST {
         bail!("{} is {} MB, more than the launcher takes", src_name, meta.len() >> 20);
     }
     let mut declared: Vec<(String, u64)> = Vec::new();
     let (mut plan, skipped_count, mut version) = if ext == "zip" {
-        let bytes = std::fs::read(source).with_context(|| format!("reading {}", source.display()))?;
+        let bytes = std::fs::read(source).with_context(|| format!("reading {src_name}"))?;
         let members = zip_members_at_most(&bytes, FILES_MOST).context("the package is not a zip the launcher reads (or has a link or too many files)")?;
+        report.set_members(&members);
         declared = members.iter().map(|m| (m.name.clone(), m.size)).collect();
         let file_members = members.iter().filter(|m| !m.name.ends_with('/') && !m.name.ends_with('\\')).count();
         let plan = plan_local(&members).map_err(anyhow::Error::msg)?;
@@ -994,13 +1124,27 @@ fn inspect_local_inner(home: &Path, mods: &Path, source: &Path, target_id: Optio
 
 /// Inspects a local `.zip`, `.dll`, or `.asi` without extracting or modifying `mods\`.
 pub fn inspect_local(home: &Path, mods: &Path, source: &Path, target_id: Option<&str>) -> Result<LocalPreview> {
-    inspect_local_inner(home, mods, source, target_id).map(|(p, _, _)| p)
+    let mut report = DiagReport::new("local-inspect", file_name(source));
+    let res = inspect_local_inner(home, mods, source, target_id, &mut report).map(|(p, _, _)| p);
+    if let Err(e) = &res {
+        write_diag_log(home, &report, &format!("{e:#}"));
+    }
+    res
 }
 
 /// Installs or updates a local `.zip`, `.dll`, or `.asi` mod into `mods\` and records it under
 /// `<home>\mods-installed\<id>.txt`.
 pub fn install_local(home: &Path, mods: &Path, source: &Path, target_id: Option<&str>, progress: &Progress) -> Result<Installed> {
-    let (mut preview, plan, declared) = inspect_local_inner(home, mods, source, target_id)?;
+    let mut report = DiagReport::new("local-install", file_name(source));
+    let res = install_local_inner(home, mods, source, target_id, progress, &mut report);
+    if let Err(e) = &res {
+        write_diag_log(home, &report, &format!("{e:#}"));
+    }
+    res
+}
+
+fn install_local_inner(home: &Path, mods: &Path, source: &Path, target_id: Option<&str>, progress: &Progress, report: &mut DiagReport) -> Result<Installed> {
+    let (mut preview, plan, declared) = inspect_local_inner(home, mods, source, target_id, report)?;
     let record = record_path(home, &preview.id).context("a mod id the launcher does not take")?;
     let src_name = file_name(source);
     let ext = lower_ext(&src_name);
@@ -1480,6 +1624,15 @@ pub fn prepare(home: &Path, mods: &Path, entry: &Entry, progress: &Progress) -> 
 /// (when `use_latest` is true and [`can_update_past_curated`] permits it) and optionally
 /// allowing untracked files already in `mods\` (for custom-linked external mods).
 pub fn prepare_with(home: &Path, mods: &Path, entry: &Entry, use_latest: bool, allow_untracked: bool, progress: &Progress) -> Result<Prepared> {
+    let mut report = DiagReport::new(if allow_untracked { "url-install" } else { "catalog-install" }, entry.repo.clone());
+    let res = prepare_with_inner(home, mods, entry, use_latest, allow_untracked, progress, &mut report);
+    if let Err(e) = &res {
+        write_diag_log(home, &report, &format!("{e:#}"));
+    }
+    res
+}
+
+fn prepare_with_inner(home: &Path, mods: &Path, entry: &Entry, use_latest: bool, allow_untracked: bool, progress: &Progress, report: &mut DiagReport) -> Result<Prepared> {
     // A mod of the curated list (verified, or kept for its files) by its fixed files.
     let cfg_curated = curated_of(&entry.id).filter(|c| c.repo.eq_ignore_ascii_case(&entry.repo));
     let curated = if use_latest && can_update_past_curated(&entry.id) { None } else { cfg_curated };
@@ -1492,7 +1645,9 @@ pub fn prepare_with(home: &Path, mods: &Path, entry: &Entry, use_latest: bool, a
     record_path(home, &entry.id).context("a mod id the launcher does not take")?;
     say(progress, format!("{}: {}", entry.name, split_forge(&entry.repo).map_or_else(|| "GitHub".to_owned(), |(h, _)| h)));
     let release = read_release(&clancy_net::text(&release_url(&entry.repo, curated.map(|c| c.tag.as_str())))?, &entry.repo).context("the release answer could not be read")?;
+    report.set_release(&release);
     let asset = pick_asset(&release, curated).context("the release has no file the launcher installs (a .zip, or a .asi or .dll)")?.clone();
+    report.selected_asset = Some(asset.name.clone());
     if asset.size > ASSET_MOST {
         bail!("{} is {} MB, more than the launcher takes", asset.name, asset.size >> 20);
     }
@@ -1520,6 +1675,7 @@ pub fn prepare_with(home: &Path, mods: &Path, entry: &Entry, use_latest: bool, a
     let mut declared: Vec<(String, u64)> = Vec::new();
     if lower_ext(&asset.name) == "zip" {
         let members = zip_members(&std::fs::read(&file)?).context("the package is not a zip the launcher reads (or has a link in it)")?;
+        report.set_members(&members);
         declared = members.iter().map(|m| (m.name.clone(), m.size)).collect();
         ready.plan = match curated {
             Some(c) => plan_curated(&members, c),
@@ -1628,6 +1784,17 @@ fn in_the_way(home: &Path, mods: &Path, id: &str, plan: &Plan) -> Result<()> {
 /// files of that install the new one has no more taken out, a verified mod's keys written, its
 /// record kept.
 pub fn commit(home: &Path, mods: &Path, ready: &Prepared) -> Result<Installed> {
+    let res = commit_inner(home, mods, ready);
+    if let Err(e) = &res {
+        let mut report = DiagReport::new("commit", ready.entry.repo.clone());
+        report.release_tag = Some(ready.tag.clone());
+        report.selected_asset = Some(ready.asset.clone());
+        write_diag_log(home, &report, &format!("{e:#}"));
+    }
+    res
+}
+
+fn commit_inner(home: &Path, mods: &Path, ready: &Prepared) -> Result<Installed> {
     let record = record_path(home, &ready.entry.id).context("a mod id the launcher does not take")?;
     if ready.allow_untracked {
         let records = installed(home);
@@ -2929,6 +3096,78 @@ mod tests {
         assert_eq!(vp_after.files[0].0, "packages/vice-patch/VicePatch.dll");
         assert!(loose_managed_mods(&home).is_empty());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pick_asset_prefers_windows_zip_over_shorter_linux_zip() {
+        let mk = |name: &str| Asset { name: name.into(), url: String::new(), size: 1, sha256: None };
+        let marina = Release {
+            tag: "v2.1.0".into(),
+            assets: vec![mk("BriansMarina-2.1.0-linux-x86_64.zip"), mk("Brians-Boatworks-and-Marina-v2.1.0.zip")],
+        };
+        assert_eq!(pick_asset(&marina, None).map(|a| a.name.as_str()), Some("Brians-Boatworks-and-Marina-v2.1.0.zip"));
+
+        let hs = Release {
+            tag: "v0.6.1".into(),
+            assets: vec![mk("Homestead-0.6.1-pengvin.zip"), mk("Homestead-0.6.1.zip")],
+        };
+        assert_eq!(pick_asset(&hs, None).map(|a| a.name.as_str()), Some("Homestead-0.6.1.zip"));
+
+        let clancy = Release {
+            tag: "v1.0".into(),
+            assets: vec![mk("Mod.zip"), mk("Mod-clancy.zip")],
+        };
+        assert_eq!(pick_asset(&clancy, None).map(|a| a.name.as_str()), Some("Mod-clancy.zip"));
+    }
+
+    #[test]
+    fn failed_local_inspect_writes_privacy_safe_mod_install_log() {
+        let dir = std::env::temp_dir().join(format!("clancy-mod-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (home, mods, src_dir) = (dir.join("home"), dir.join("mods"), dir.join("secret-user-dir"));
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("only_linux.so"), b"elf").unwrap();
+        let zip = src_dir.join("linux-only.zip");
+        let status = std::process::Command::new("tar.exe")
+            .args(["-a", "-cf"])
+            .arg(&zip)
+            .args(["-C"])
+            .arg(&src_dir)
+            .arg("only_linux.so")
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let err = inspect_local(&home, &mods, &zip, None).unwrap_err().to_string();
+        assert!(err.contains("Linux/macOS"), "unexpected err: {err}");
+
+        let log_path = install_log_path(&home);
+        assert!(log_path.is_file());
+        let text = std::fs::read_to_string(&log_path).unwrap();
+        assert!(text.contains("source: linux-only.zip"), "{text}");
+        assert!(text.contains("only_linux.so"), "{text}");
+        assert!(text.contains("Linux/macOS"), "{text}");
+        assert!(!text.contains("secret-user-dir"), "full local path leaked: {text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_inspect_and_install_brians_marina_in_temp() {
+        let p = inspect_repo_url("https://github.com/sjackp/brians-boatworks-marina", &[]).expect("inspect marina");
+        assert_eq!(p.asset_name, "Brians-Boatworks-and-Marina-v2.1.0.zip");
+        let dir = std::env::temp_dir().join(format!("clancy-marina-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (home, mods) = (dir.join("home"), dir.join("mods"));
+        std::fs::create_dir_all(&mods).unwrap();
+        let entry = Entry { id: p.id.clone(), name: p.name.clone(), repo: p.repo.clone(), tag: p.tag.clone(), ..Entry::default() };
+        install_all_with(&home, &mods, &[(entry, true, true)], &Progress::default()).expect("install marina");
+        let pkg = mods.join("packages").join("brians-boatworks-marina");
+        assert!(pkg.join("BriansMarina.dll").is_file());
+        assert!(pkg.join("BriansMarina.ini").is_file());
+        assert!(pkg.join("BriansMarina").join("nmvi_app_personal_vessel.png").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

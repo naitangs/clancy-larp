@@ -197,6 +197,8 @@ enum Then {
     ModRemove(Vec<String>),
     /// Loose managed mods moved into `mods\packages\<id>\`.
     ModOrganize,
+    /// Open `logs\mod-install.log` (or the `logs\` folder if absent).
+    OpenModLog,
     /// Neural rendering made ready, the player having been told what it is (NVIDIA's file picked).
     Neural(Option<PathBuf>),
     /// Neural rendering's files taken out.
@@ -1657,6 +1659,13 @@ impl App {
             Then::ModInstallLocal(path, target_id, link) => self.mod_work(Work::ModInstallLocal(path, target_id, link)),
             Then::ModRemove(ids) => self.mod_work(Work::ModRemove(ids)),
             Then::ModOrganize => self.mod_work(Work::ModOrganize),
+            Then::OpenModLog => {
+                if let Some(layer) = &self.root.layer {
+                    let log = modstore::install_log_path(&layer.home);
+                    let target = if log.is_file() { log } else { layer.home.join("logs") };
+                    paths::open(&target.display().to_string());
+                }
+            }
             Then::Neural(dll) => self.neural_work(Work::Neural(dll)),
             Then::NeuralRemove => self.neural_work(Work::NeuralRemove),
             Then::NeuralPick => self.pick_nvidia_file(),

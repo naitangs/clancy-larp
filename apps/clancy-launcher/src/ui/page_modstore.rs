@@ -367,14 +367,33 @@ impl App {
             });
         if let Some(repo) = submit {
             let catalog = self.mcat.list.as_ref().and_then(|l| l.as_ref().ok()).cloned().unwrap_or_default();
+            let log_home = self.root.layer.as_ref().map(|l| l.home.clone());
             let (tx, rx) = channel();
             std::thread::spawn(move || {
-                let res = modstore::inspect_repo_url(&repo, &catalog).map_err(|e| format!("{e:#}"));
+                let res = match log_home {
+                    Some(home) => modstore::inspect_repo_url_logged(&home, &repo, &catalog),
+                    None => modstore::inspect_repo_url(&repo, &catalog),
+                }
+                .map_err(|e| format!("{e:#}"));
                 let _ = tx.send(res);
             });
             self.mcat.url_inspect_rx = Some(rx);
         } else if !close && !shown.should_close() {
             self.mcat.import_url_modal = Some(modal);
+        }
+    }
+
+    fn say_mod_error(&mut self, headline: String) {
+        let log_exists = self.root.layer.as_ref().is_some_and(|l| modstore::install_log_path(&l.home).is_file());
+        if log_exists {
+            let text = format!("{headline}\n\n{}", self.t("mcat_log_saved"));
+            let labels = (self.t("b_open_mod_log"), self.t("b_ok"));
+            self.ask_or(text, Kind::Warning, Then::OpenModLog, Then::Nothing);
+            if let Some(d) = self.dialogs.back_mut() {
+                d.labels = Some(labels);
+            }
+        } else {
+            self.say(headline, Kind::Warning);
         }
     }
 
@@ -385,7 +404,7 @@ impl App {
             self.mcat.url_inspect_rx = None;
             match res {
                 Ok(p) => self.ask_url_import(p),
-                Err(e) => self.say(fmt(self.t("mcat_import_url_failed"), &[&e]), Kind::Warning),
+                Err(e) => self.say_mod_error(fmt(self.t("mcat_import_url_failed"), &[&e])),
             }
         }
         if let Some(rx) = &self.mod_pick_rx
@@ -410,7 +429,7 @@ impl App {
             self.mod_inspect_rx = None;
             match res {
                 Ok(preview) => self.ask_local_import(preview),
-                Err(e) => self.say(fmt(self.t("mcat_local_failed"), &[&e]), Kind::Warning),
+                Err(e) => self.say_mod_error(fmt(self.t("mcat_local_failed"), &[&e])),
             }
         }
     }
@@ -960,7 +979,7 @@ impl App {
             (Work::ModOrganize, Ok(names)) => {
                 self.say(fmt(self.t("mcat_organize_done"), &[&names.len().to_string(), &names.join(", ")]), Kind::Info);
             }
-            (_, Err(e)) => self.say(fmt(self.t("mcat_failed"), &[&e]), Kind::Warning),
+            (_, Err(e)) => self.say_mod_error(fmt(self.t("mcat_failed"), &[&e])),
             _ => {}
         }
     }
