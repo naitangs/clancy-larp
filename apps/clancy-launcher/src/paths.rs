@@ -760,6 +760,17 @@ pub fn pick_nvidia_file(title: &str) -> Option<PathBuf> {
     file_dialog(title, "", "", false, "nvngx_dlssnr.dll\0nvngx_dlssnr.dll\0DLL (*.dll)\0*.dll\0\0")
 }
 
+/// [`pick_file`] to open a local mod package or library (`.zip`, `.dll`, `.asi`).
+pub fn pick_mod_file(title: &str) -> Option<PathBuf> {
+    file_dialog(
+        title,
+        "",
+        "",
+        false,
+        "Mods (*.zip;*.dll;*.asi)\0*.zip;*.dll;*.asi\0ZIP (*.zip)\0*.zip\0DLL / ASI (*.dll;*.asi)\0*.dll;*.asi\0*.*\0*.*\0\0",
+    )
+}
+
 /// [`pick_file`] to open a file of any kind: all of them listed.
 pub fn pick_any_file(title: &str) -> Option<PathBuf> {
     file_dialog(title, "", "", false, "*.*\0*.*\0\0")

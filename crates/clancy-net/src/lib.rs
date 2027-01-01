@@ -420,20 +420,39 @@ pub fn unzip(archive: &Path, dir: &Path, members: &[String]) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from);
     let tar = system.join("System32").join("tar.exe");
-    let output = std::process::Command::new(&tar)
-        .arg("-xf")
-        .arg(archive)
-        .arg("-C")
-        .arg(dir)
-        .arg("--")
-        .args(members)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .with_context(|| format!("running {}", tar.display()))?;
-    if !output.status.success() {
-        bail!("tar could not extract {} ({}): {}", archive.display(), output.status, String::from_utf8_lossy(&output.stderr).trim());
+    let run_tar = |chunk: &[String]| -> Result<()> {
+        let output = std::process::Command::new(&tar)
+            .arg("-xf")
+            .arg(archive)
+            .arg("-C")
+            .arg(dir)
+            .arg("--")
+            .args(chunk)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .with_context(|| format!("running {}", tar.display()))?;
+        if !output.status.success() {
+            bail!("tar could not extract {} ({}): {}", archive.display(), output.status, String::from_utf8_lossy(&output.stderr).trim());
+        }
+        Ok(())
+    };
+    if members.is_empty() {
+        return run_tar(&[]);
     }
-    Ok(())
+    // Keep each tar.exe invocation comfortably under Windows' 32,767-char CreateProcessW limit.
+    const BUDGET: usize = 20_000;
+    let mut start = 0usize;
+    let mut used = 0usize;
+    for (i, m) in members.iter().enumerate() {
+        let cost = m.encode_utf16().count() + 3;
+        if i > start && used + cost > BUDGET {
+            run_tar(&members[start..i])?;
+            start = i;
+            used = 0;
+        }
+        used += cost;
+    }
+    run_tar(&members[start..])
 }
 
 /// A member's name tar takes only as a name: not empty, not an option (`-`) nor a list of names
@@ -466,6 +485,38 @@ mod tests {
         unzip(&zip, &out, &["a.txt".to_owned()]).unwrap();
         assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"plain");
         assert!(plain_member("Kerosene/settings.ini") && plain_member("a-b.dll") && !plain_member("-x"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unzip_handles_many_members_past_windows_command_line_limit() {
+        let dir = std::env::temp_dir().join(format!("clancy-net-unzip-many-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let mut names = Vec::new();
+        for i in 0..900 {
+            let name = format!("asset_directory_long_segment_name_{i:04}_padding_file.txt");
+            std::fs::write(src.join(&name), format!("{i}")).unwrap();
+            names.push(name);
+        }
+        let zip = dir.join("many.zip");
+        let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from);
+        let made = std::process::Command::new(system.join("System32").join("tar.exe"))
+            .arg("-a")
+            .arg("-cf")
+            .arg(&zip)
+            .arg("-C")
+            .arg(&src)
+            .arg(".")
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        let out = dir.join("out");
+        unzip(&zip, &out, &names).unwrap();
+        for (i, n) in names.iter().enumerate() {
+            assert_eq!(std::fs::read_to_string(out.join(n)).unwrap(), format!("{i}"));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -74,14 +74,18 @@ impl App {
         let view = self.mods_seen(layer);
         head(ui, self.t("grp_mods"), true);
         self.toggle_card(ui, "mods", "mods_load", "mods_load_note", true);
-        let keys = ["b_open", "b_refresh"];
+        let keys = ["b_import_mod", "b_open", "b_refresh"];
         let bw = keys.iter().map(|k| ui.fonts_mut(|f| f.layout_no_wrap(self.t(k).to_owned(), body(), c::TEXT).size().x) + 36.0).fold(100.0, f32::max);
         let folders: Vec<String> = view.dirs.iter().map(|d| d.display().to_string()).collect();
         let note = fmt(self.t("mods_folders_note"), &[&folders.join("\n")]);
         let mut act = "";
+        let busy = self.task.is_some() || !self.running.1.is_empty() || self.picking();
         // The folders' paths whole on their lines where the room allows, else the buttons under them.
         let longest = folders.iter().map(|f| text_width(ui, f, desc())).fold(0.0, f32::max);
         card_help_wide(ui, self.t("mods_folders"), Help { note: &note, more: self.more_of("mods_folders_note"), link: None }, longest, |ui| {
+            if ui.add_enabled_ui(!busy, |ui| button(ui, self.t("b_import_mod"), true, bw, 32.0).clicked()).inner {
+                act = "import";
+            }
             if button(ui, self.t("b_open"), false, bw, 32.0).clicked() {
                 act = "open";
             }
@@ -94,11 +98,30 @@ impl App {
         if view.list.is_empty() {
             banner(ui, self.t("mods_none"), false);
         }
+        let installed_recs = self.mcat_installed(layer);
         let (on_word, off_word) = (self.t("on"), self.t("off"));
         let mut flip: Option<(usize, bool)> = None;
+        let mut update_rec: Option<modstore::Record> = None;
         for (i, m) in view.list.iter().enumerate() {
             let kb = paths::thousands(m.size.div_ceil(1024), self.lang.thousands());
-            let mut note = format!("{}  ·  {kb} KB", m.dir.display());
+            let matched = installed_recs.iter().find(|(r, _, _)| {
+                r.files.iter().any(|(f, _)| {
+                    if m.script_host {
+                        f.eq_ignore_ascii_case("vise/vise_core.dll")
+                    } else {
+                        !f.contains('/') && f.eq_ignore_ascii_case(&m.name)
+                    }
+                })
+            });
+            let ver = m.version.as_deref().or_else(|| matched.map(|(r, _, _)| r.tag.as_str()).filter(|t| !t.is_empty()));
+            let newer = matched.and_then(|(r, _, _)| self.mcat_newer_of(r));
+            let mut note = match (&newer, ver) {
+                (Some((_, target, _)), Some(v)) => format!("{}  ·  {}", fmt(self.t("mcat_update_to"), &[v, target]), m.dir.display()),
+                (_, Some(v)) => format!("{v}  ·  {}", m.dir.display()),
+                (None, None) => m.dir.display().to_string(),
+                (Some((_, target, _)), None) => format!("{target}  ·  {}", m.dir.display()),
+            };
+            note = format!("{note}  ·  {kb} KB");
             if let Some(t) = m.modified {
                 note = format!("{note}  ·  {}", paths::local_time(t));
             }
@@ -115,20 +138,31 @@ impl App {
                 note = format!("{note}\n{}", fmt(self.t(if m.on { "mod_used_by" } else { "mod_used_by_off" }), &[&by.name]));
             }
             let mut on = m.on;
+            let has_update = newer.is_some();
             card(ui, &m.shown(), &note, true, |ui| {
+                if has_update && ui.add_enabled_ui(!busy, |ui| button(ui, self.t("b_update_mod"), false, 96.0, 28.0).clicked()).inner {
+                    update_rec = matched.map(|(r, _, _)| r.clone());
+                }
                 if toggle(ui, &mut on, on_word, off_word) {
                     flip = Some((i, on));
                 }
             });
         }
         match act {
+            "import" => self.pick_local_mod(None),
             "open" => {
                 let dir = mods::main_dir(layer);
                 let _ = std::fs::create_dir_all(&dir);
                 paths::open(&dir.display().to_string());
             }
-            "refresh" => self.mods_view = None,
+            "refresh" => {
+                self.mods_view = None;
+                self.mcat_refresh_installed();
+            }
             _ => {}
+        }
+        if let Some(rec) = update_rec {
+            self.ask_update_record(&rec, layer);
         }
         if let Some((i, on)) = flip
             && let Some(m) = view.list.get(i)

@@ -154,8 +154,11 @@ enum Work {
     /// A save of another console looked at (`false`), or brought into the game's saves (`true`)
     /// ([`saveimport`]).
     ConsoleSave(PathBuf, bool),
-    /// Mods of the catalogue installed together (those a mod needs first) ([`modstore`]).
-    ModInstall(Vec<modstore::Entry>),
+    /// Mods of the catalogue installed together (those a mod needs first), with per-entry flag to
+    /// bypass a curated pin when updating to a newer GitHub release ([`modstore`]).
+    ModInstall(Vec<(modstore::Entry, bool)>),
+    /// A local mod package or library (`.zip`, `.dll`, `.asi`) imported into `mods\`.
+    ModInstallLocal(PathBuf, Option<String>),
     /// Mods of the catalogue taken out (their ids: VISE with the mods on it).
     ModRemove(Vec<String>),
     /// Neural rendering made ready ([`neural::prepare`]): its runtime, then its model from NVIDIA's
@@ -184,7 +187,9 @@ enum Then {
     /// A save of another console, looked at and wanted ([`App::console_save`]).
     ConsoleSave(PathBuf),
     /// Mods of the catalogue installed, the player having been told what they are.
-    ModInstall(Vec<modstore::Entry>),
+    ModInstall(Vec<(modstore::Entry, bool)>),
+    /// A local mod package or library imported after preview confirmation.
+    ModInstallLocal(PathBuf, Option<String>),
     /// Mods of the catalogue taken out, the player having been told which (VISE and those on it).
     ModRemove(Vec<String>),
     /// Neural rendering made ready, the player having been told what it is (NVIDIA's file picked).
@@ -404,6 +409,10 @@ pub struct App {
     neural: (Option<neural::State>, Option<Receiver<neural::State>>, bool),
     /// NVIDIA's file being picked by the player.
     neural_pick_rx: Option<Receiver<Option<PathBuf>>>,
+    /// A local mod file being picked by the player (`target_id` when updating an existing local mod).
+    mod_pick_rx: Option<Receiver<Option<(PathBuf, Option<String>)>>>,
+    /// A local mod package being inspected off the window thread before showing the preview dialog.
+    mod_inspect_rx: Option<Receiver<Result<modstore::LocalPreview, String>>>,
     /// The Mods page's catalogue of the community's mods.
     mcat: page_modstore::ModStoreView,
     /// The Mods page was opened this session (its first opening chose its sub-tab).
@@ -998,6 +1007,8 @@ impl App {
             clean_size_rx: None,
             neural: (None, None, false),
             neural_pick_rx: None,
+            mod_pick_rx: None,
+            mod_inspect_rx: None,
             mcat: page_modstore::ModStoreView::default(),
             mods_opened: false,
             opts: OptionsView::default(),
@@ -1126,7 +1137,7 @@ impl App {
 
     /// A folder or a file dialog is open (on a thread of its own): only one at a time.
     fn picking(&self) -> bool {
-        self.folder_rx.is_some() || self.settings_rx.is_some() || self.neural_pick_rx.is_some()
+        self.folder_rx.is_some() || self.settings_rx.is_some() || self.neural_pick_rx.is_some() || self.mod_pick_rx.is_some() || self.mod_inspect_rx.is_some()
     }
 
     /// Neural rendering's files here, read on a thread where not yet (and again after its work).
@@ -1633,6 +1644,7 @@ impl App {
             Then::ImportSaves(from) => self.replace_saves(&from),
             Then::ConsoleSave(from) => self.console_save(from, true),
             Then::ModInstall(entries) => self.mod_work(Work::ModInstall(entries)),
+            Then::ModInstallLocal(path, target_id) => self.mod_work(Work::ModInstallLocal(path, target_id)),
             Then::ModRemove(ids) => self.mod_work(Work::ModRemove(ids)),
             Then::Neural(dll) => self.neural_work(Work::Neural(dll)),
             Then::NeuralRemove => self.neural_work(Work::NeuralRemove),
@@ -3714,10 +3726,21 @@ impl App {
                 let dir = mods::main_dir(&layer);
                 std::thread::spawn(move || {
                     // The keys written, then the files of code put back (marked), for the page's words.
-                    let done = modstore::install_all(&layer.home, &dir, &entries, &p).map(|all| {
+                    let done = modstore::install_all_with(&layer.home, &dir, &entries, &p).map(|all| {
                         let mut lines: Vec<String> = all.iter().flat_map(|i| i.keys.clone()).collect();
                         lines.extend(all.iter().flat_map(|i| i.restored.iter().map(|r| format!("{}{r}", modstore::RESTORED))));
                         lines
+                    });
+                    let _ = tx.send(done.map_err(told));
+                });
+            }
+            Work::ModInstallLocal(source, target_id) => {
+                let source = source.clone();
+                let target_id = target_id.clone();
+                let dir = mods::main_dir(&layer);
+                std::thread::spawn(move || {
+                    let done = modstore::install_local(&layer.home, &dir, &source, target_id.as_deref(), &p).map(|inst| {
+                        inst.restored.into_iter().map(|r| format!("{}{r}", modstore::RESTORED)).collect::<Vec<_>>()
                     });
                     let _ = tx.send(done.map_err(told));
                 });
@@ -3782,6 +3805,7 @@ impl App {
         self.poll_int8_on();
         self.poll_clean_size();
         self.poll_neural_pick();
+        self.poll_mod_pick();
         self.poll_memory();
         self.poll_bench();
         // The shader caches' sizes, measured once (again after a cleanup); with old pipeline
@@ -4048,7 +4072,7 @@ impl App {
                         .and_then(|said| saveimport::parse(said.first().map_or("", String::as_str)));
                     self.console_save_said(from, brought, answer);
                 }
-                (Some(w @ (Work::ModInstall(_) | Work::ModRemove(_))), result) => self.mod_work_done(&w, result),
+                (Some(w @ (Work::ModInstall(_) | Work::ModInstallLocal(_, _) | Work::ModRemove(_))), result) => self.mod_work_done(&w, result),
                 (Some(Work::Neural(_)), result) => {
                     self.neural.0 = None;
                     match result {
@@ -4160,7 +4184,7 @@ impl App {
         }
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
         let keys_busy = self.caps_rx.is_some() || self.keys.rx.is_some() || self.keys.write.is_some();
-        if keys_busy || self.int8_wait || self.reco_wait.is_some() || self.task.is_some() || !self.queued.is_empty() || matches!(self.check, Check::Checking { .. }) || self.versions.rx.is_some() || self.int8_pending.is_some() || self.clean_size_rx.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.settings_rx.is_some() || self.tdr.1.is_some() || self.preparing.is_some() || self.prep.status_rx.is_some() || self.prep.key_rx.is_some() {
+        if keys_busy || self.int8_wait || self.reco_wait.is_some() || self.task.is_some() || !self.queued.is_empty() || matches!(self.check, Check::Checking { .. }) || self.versions.rx.is_some() || self.int8_pending.is_some() || self.clean_size_rx.is_some() || self.hw_rx.is_some() || self.folder_rx.is_some() || self.settings_rx.is_some() || self.mod_pick_rx.is_some() || self.mod_inspect_rx.is_some() || self.mcat.checking_updates() || self.tdr.1.is_some() || self.preparing.is_some() || self.prep.status_rx.is_some() || self.prep.key_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }

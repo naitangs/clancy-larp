@@ -24,8 +24,9 @@ const CLANCY_BUILD: &str = "clancy-larp";
 /// The most bytes of a mod's file.
 const ASSET_MOST: u64 = 200 << 20;
 /// The most files and bytes a package may put into `mods\`.
-const FILES_MOST: usize = 2000;
-const BYTES_MOST: u64 = 500 << 20;
+const FILES_MOST: usize = 20_000;
+const BYTES_MOST: u64 = 1024 << 20;
+const LOCAL_ARCHIVE_MOST: u64 = 1024 << 20;
 
 /// A mod verified by Clancy ([`curated`]): its release fixed by tag and SHA-256 (the file is the
 /// release's asset of that digest), its folder in the package, the mod it needs, each file it puts
@@ -283,6 +284,82 @@ pub struct Release {
     pub assets: Vec<Asset>,
 }
 
+/// Whether a curated mod may be updated past its pinned curated tag using GitHub's latest release.
+/// Mods on the VISE loader stay pinned to their verified manifest for safety.
+pub fn can_update_past_curated(id: &str) -> bool {
+    if id == UNSUPPORTED_LOADER {
+        return false;
+    }
+    match curated_of(id) {
+        Some(c) => {
+            c.needs.as_deref() != Some(UNSUPPORTED_LOADER)
+                && !c.files.iter().any(|(f, _)| f.to_ascii_lowercase().starts_with("vise/"))
+        }
+        None => true,
+    }
+}
+
+/// Parses a semver-like release tag into numeric components and an optional lowercase pre-release.
+fn parse_semver(tag: &str) -> Option<(Vec<u64>, Option<String>)> {
+    let s = tag.trim();
+    let s = s.strip_prefix('v').or_else(|| s.strip_prefix('V')).unwrap_or(s);
+    if s.is_empty() {
+        return None;
+    }
+    let (core, pre) = match s.split_once('-') {
+        Some((c, p)) => (c, (!p.trim().is_empty()).then(|| p.trim().to_ascii_lowercase())),
+        None => (s, None),
+    };
+    let mut nums = Vec::new();
+    for part in core.split('.') {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        nums.push(part.parse::<u64>().ok()?);
+    }
+    (!nums.is_empty()).then_some((nums, pre))
+}
+
+/// Returns `true` when `candidate` is strictly newer than `installed` (never offers downgrades
+/// when both tags parse as semver).
+pub fn is_newer_tag(installed: &str, candidate: &str) -> bool {
+    let (inst, cand) = (installed.trim(), candidate.trim());
+    if cand.is_empty() {
+        return false;
+    }
+    if inst.is_empty() {
+        return true;
+    }
+    if let (Some((mut a_nums, a_pre)), Some((mut b_nums, b_pre))) = (parse_semver(inst), parse_semver(cand)) {
+        let len = a_nums.len().max(b_nums.len());
+        a_nums.resize(len, 0);
+        b_nums.resize(len, 0);
+        return match b_nums.cmp(&a_nums) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Equal => match (a_pre, b_pre) {
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => false,
+                (Some(ap), Some(bp)) => bp > ap,
+            },
+        };
+    }
+    !cand.eq_ignore_ascii_case(inst)
+}
+
+/// Checks `https://github.com/<repo>/releases/latest` via HTTP redirect (no API rate-limit cost).
+pub fn latest_github_tag(repo: &str) -> Option<String> {
+    let valid_repo = repo.split('/').count() == 2 && !repo.contains("..") && repo.chars().all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c));
+    if !valid_repo {
+        return None;
+    }
+    let loc = clancy_net::location(&format!("https://github.com/{repo}/releases/latest")).ok()?;
+    let tag = loc.split_once("/releases/tag/")?.1;
+    let tag = tag.split(['?', '#', '/']).next().unwrap_or(tag).trim();
+    (!tag.is_empty()).then(|| tag.to_owned())
+}
+
 /// The address of the release `GitHub` gives for `repo`: the latest, or the tag of a verified mod.
 pub fn release_url(repo: &str, tag: Option<&str>) -> String {
     match tag {
@@ -496,10 +573,316 @@ pub fn plan(members: &[Member]) -> Result<Plan, String> {
     Ok(out)
 }
 
+/// Like [`plan`], for a user-selected local package: at the root folder it also keeps top-level
+/// config files (`.ini`, `.toml`, `.json`, `.cfg`) alongside `.asi` and `.dll`.
+pub fn plan_local(members: &[Member]) -> Result<Plan, String> {
+    let mut files = Vec::new();
+    for m in members {
+        let name = m.name.replace('\\', "/");
+        if name.ends_with('/') {
+            continue;
+        }
+        if name.starts_with('/') || name.contains(':') || name.split('/').any(|p| p == ".." || p == ".") {
+            return Err(format!("the package has a file outside its folder: {name}"));
+        }
+        if !name.split('/').all(windows_part) {
+            return Err(format!("the package has a file whose name Windows reads as another: {name}"));
+        }
+        if name.split('/').any(|p| p.starts_with(['-', '@'])) || name.contains(['*', '?', '[', ']']) {
+            return Err(format!("the package has a file whose name the launcher does not take: {name}"));
+        }
+        files.push((m.name.clone(), name, m.size));
+    }
+    let depth = |n: &str| n.matches('/').count();
+    let folder = |n: &str| n.rsplit_once('/').map_or(String::new(), |(d, _)| format!("{d}/"));
+    let root = ["asi", "dll"]
+        .iter()
+        .find_map(|ext| files.iter().filter(|(_, n, _)| lower_ext(n) == *ext && !never_copied(n)).map(|(_, n, _)| n.as_str()).min_by_key(|n| depth(n)).map(folder))
+        .ok_or("the package has no .asi nor .dll to install")?;
+    let mut out = Vec::new();
+    let mut bytes = 0u64;
+    for (kept, name, size) in &files {
+        let Some(rel) = name.strip_prefix(&root) else { continue };
+        if rel.split('/').next().is_some_and(|first| first.eq_ignore_ascii_case(UNSUPPORTED_LOADER)) && rel.contains('/') {
+            return Err(format!("the package has files for VISE's folder, which only the checked list installs: {name}"));
+        }
+        let top = !rel.contains('/');
+        let keep_top = matches!(lower_ext(rel).as_str(), "asi" | "dll" | "ini" | "toml" | "json" | "cfg");
+        if never_copied(rel) || (top && !keep_top) {
+            continue;
+        }
+        bytes += size;
+        out.push((kept.clone(), rel.to_owned()));
+    }
+    if out.len() > FILES_MOST || bytes > BYTES_MOST {
+        return Err(format!("the package is too large ({} files, {} MB)", out.len(), bytes >> 20));
+    }
+    Ok(out)
+}
+
+/// Preview of a local `.zip`, `.dll`, or `.asi` mod before copying any file into `mods\`.
+#[derive(Clone, Debug)]
+pub struct LocalPreview {
+    pub source: PathBuf,
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub entries: Vec<String>,
+    pub folders: Vec<String>,
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub skipped_count: usize,
+    pub updating_existing: bool,
+    pub existing_untracked: Vec<String>,
+}
+
+/// Normalizes a mod name or filename stem into a safe record id (`a-z`, `0-9`, `-`).
+pub fn slug_id(raw: &str) -> String {
+    let mut out = String::new();
+    let mut dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            dash = false;
+        } else if !dash && !out.is_empty() {
+            out.push('-');
+            dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() { "local-mod".to_owned() } else { trimmed.to_owned() }
+}
+
+fn display_title(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "Local mod".to_owned();
+    }
+    if trimmed.chars().any(char::is_uppercase) {
+        return trimmed.to_owned();
+    }
+    let mut chars = trimmed.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => trimmed.to_owned(),
+    }
+}
+
+fn inspect_local_inner(home: &Path, mods: &Path, source: &Path, target_id: Option<&str>) -> Result<(LocalPreview, Plan, Vec<(String, u64)>)> {
+    if !source.is_file() {
+        bail!("file not found: {}", source.display());
+    }
+    let src_name = file_name(source);
+    let ext = lower_ext(&src_name);
+    let meta = std::fs::metadata(source).with_context(|| format!("reading {}", source.display()))?;
+    if meta.len() > LOCAL_ARCHIVE_MOST {
+        bail!("{} is {} MB, more than the launcher takes", src_name, meta.len() >> 20);
+    }
+    let mut declared: Vec<(String, u64)> = Vec::new();
+    let (plan, skipped_count, mut version) = if ext == "zip" {
+        let bytes = std::fs::read(source).with_context(|| format!("reading {}", source.display()))?;
+        let members = zip_members_at_most(&bytes, FILES_MOST).context("the package is not a zip the launcher reads (or has a link or too many files)")?;
+        declared = members.iter().map(|m| (m.name.clone(), m.size)).collect();
+        let file_members = members.iter().filter(|m| !m.name.ends_with('/') && !m.name.ends_with('\\')).count();
+        let plan = plan_local(&members).map_err(anyhow::Error::msg)?;
+        let skipped = file_members.saturating_sub(plan.len());
+        let ver = crate::mods::extract_version_token(&src_name).unwrap_or_default();
+        (plan, skipped, ver)
+    } else if matches!(ext.as_str(), "dll" | "asi") {
+        if never_copied(&src_name) {
+            bail!("{src_name} is not a file the launcher copies");
+        }
+        if ext == "dll" && system_library(&src_name) {
+            bail!("{src_name} has the name of one of Windows' libraries: not installed");
+        }
+        if !safe_rel(&src_name) || src_name.contains('/') {
+            bail!("a file name the launcher does not take: {src_name}");
+        }
+        declared.push((src_name.clone(), meta.len()));
+        let ver = crate::mods::file_version(source).or_else(|| crate::mods::extract_version_token(&src_name)).unwrap_or_default();
+        (vec![(src_name.clone(), src_name.clone())], 0, ver)
+    } else {
+        bail!("unsupported file type: {src_name} (choose a .zip, .dll, or .asi)");
+    };
+
+    let entries: Vec<String> = plan
+        .iter()
+        .filter(|(_, rel)| !rel.contains('/') && matches!(lower_ext(rel).as_str(), "asi" | "dll"))
+        .map(|(_, rel)| rel.clone())
+        .collect();
+    if entries.is_empty() {
+        bail!("the package has no .asi nor .dll to install");
+    }
+
+    let mut folders: Vec<String> = plan
+        .iter()
+        .filter_map(|(_, rel)| rel.split_once('/').map(|(d, _)| d.to_owned()))
+        .collect();
+    folders.sort_by_key(|a| a.to_ascii_lowercase());
+    folders.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+
+    let primary_stem = Path::new(&entries[0])
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "local-mod".to_owned());
+    let matched_folder = folders.iter().find(|f| f.eq_ignore_ascii_case(&primary_stem));
+    let name = matched_folder.cloned().unwrap_or_else(|| display_title(&primary_stem));
+    let id = match target_id.filter(|t| !t.is_empty()) {
+        Some(t) => t.to_owned(),
+        None => slug_id(&primary_stem),
+    };
+    let record = record_path(home, &id).context("a mod id the launcher does not take")?;
+    let records = installed(home);
+    let updating_existing = record.is_file();
+    let ours = |rel: &str| records.iter().any(|r| r.id == id && r.files.iter().any(|(f, _)| f.eq_ignore_ascii_case(rel)));
+    let mut existing_untracked = Vec::new();
+    for (_, rel) in &plan {
+        if let Some(other) = records.iter().find(|r| r.id != id && r.files.iter().any(|(f, _)| f.eq_ignore_ascii_case(rel))) {
+            bail!("{rel} is {}'s: not installed", other.id);
+        }
+        let to = mods.join(rel.replace('/', "\\"));
+        if (to.exists() || to.with_file_name(format!("{}{}", file_name(&to), crate::mods::OFF)).exists()) && !ours(rel) {
+            existing_untracked.push(rel.clone());
+        }
+    }
+    if version.is_empty() && updating_existing {
+        // Keep previously recorded version if caller didn't supply a new one yet.
+        if let Some(prev) = records.iter().find(|r| r.id == id) {
+            version = prev.tag.clone();
+        }
+    }
+    let total_bytes: u64 = plan
+        .iter()
+        .filter_map(|(kept, _)| declared.iter().find(|(n, _)| n == kept).map(|(_, s)| *s))
+        .sum();
+    let preview = LocalPreview {
+        source: source.to_path_buf(),
+        id,
+        name,
+        version,
+        entries,
+        folders,
+        file_count: plan.len(),
+        total_bytes,
+        skipped_count,
+        updating_existing,
+        existing_untracked,
+    };
+    Ok((preview, plan, declared))
+}
+
+/// Inspects a local `.zip`, `.dll`, or `.asi` without extracting or modifying `mods\`.
+pub fn inspect_local(home: &Path, mods: &Path, source: &Path, target_id: Option<&str>) -> Result<LocalPreview> {
+    inspect_local_inner(home, mods, source, target_id).map(|(p, _, _)| p)
+}
+
+/// Installs or updates a local `.zip`, `.dll`, or `.asi` mod into `mods\` and records it under
+/// `<home>\mods-installed\<id>.txt`.
+pub fn install_local(home: &Path, mods: &Path, source: &Path, target_id: Option<&str>, progress: &Progress) -> Result<Installed> {
+    let (mut preview, plan, declared) = inspect_local_inner(home, mods, source, target_id)?;
+    let record = record_path(home, &preview.id).context("a mod id the launcher does not take")?;
+    let src_name = file_name(source);
+    let ext = lower_ext(&src_name);
+    say(progress, format!("{src_name}: SHA-256"));
+    let sha256 = clancy_net::sha256_file(source)?;
+    let work = std::env::temp_dir().join(format!("clancy-mod-local-{}-{}", preview.id, std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work)?;
+    let from = if ext == "zip" {
+        say(progress, format!("{}: {}", preview.name, preview.file_count));
+        let out = work.join("x");
+        let names: Vec<String> = plan.iter().map(|(k, _)| k.clone()).collect();
+        clancy_net::unzip(source, &out, &names)?;
+        out
+    } else {
+        let dir = source.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+        dir
+    };
+    let entry = Entry { id: preview.id.clone(), name: preview.name.clone(), ..Entry::default() };
+    let mut ready = Prepared {
+        entry,
+        curated: None,
+        tag: preview.version.clone(),
+        asset: src_name,
+        sha256,
+        plan,
+        from,
+        work,
+    };
+    let mut bytes = 0u64;
+    for (kept, rel) in &ready.plan {
+        let got = ready.from.join(kept.replace('/', "\\"));
+        if !got.is_file() {
+            bail!("{kept} was not unpacked");
+        }
+        if ext == "zip" && !plain_path(&ready.from, kept) {
+            bail!("{kept} is a link: not installed");
+        }
+        let len = std::fs::metadata(&got)?.len();
+        if ext == "zip" && declared.iter().find(|(n, _)| n == kept).is_some_and(|(_, size)| len > *size) {
+            bail!("{kept} is larger than its package says: not installed");
+        }
+        bytes += len;
+        if bytes > BYTES_MOST {
+            bail!("the package unpacks to more than {} MB: not installed", BYTES_MOST >> 20);
+        }
+        if !rel.contains('/') && lower_ext(rel) == "dll" && system_library(rel) {
+            bail!("{rel} has the name of one of Windows' libraries: not installed");
+        }
+    }
+    // Refine version from unpacked PE / companion manifest if filename didn't supply one.
+    if preview.version.is_empty() {
+        let detected = ready
+            .plan
+            .iter()
+            .filter(|(_, rel)| !rel.contains('/') && matches!(lower_ext(rel).as_str(), "asi" | "dll"))
+            .find_map(|(kept, _)| crate::mods::file_version(&ready.from.join(kept.replace('/', "\\"))))
+            .or_else(|| {
+                preview.folders.iter().find_map(|f| {
+                    let first_kept = ready.plan.iter().find(|(_, rel)| rel.starts_with(&format!("{f}/")))?.0.clone();
+                    let folder_rel = first_kept.rsplit_once('/')?.0;
+                    crate::mods::companion_version_in(&ready.from.join(folder_rel.replace('/', "\\")))
+                })
+            });
+        if let Some(v) = detected {
+            preview.version = v;
+        }
+    }
+    ready.tag = preview.version.clone();
+    // Conflict check only against OTHER managed mod records (untracked files are permitted once confirmed).
+    let records = installed(home);
+    for (_, rel) in &ready.plan {
+        if let Some(other) = records.iter().find(|r| r.id != ready.entry.id && r.files.iter().any(|(f, _)| f.eq_ignore_ascii_case(rel))) {
+            bail!("{rel} is {}'s: not installed", other.id);
+        }
+    }
+    let before = std::fs::read_to_string(&record).ok().and_then(|t| Record::parse(&t));
+    if let Some(b) = &before {
+        backup_inis(home, mods, b);
+    }
+    // Also back up any planned `.ini` already present in `mods\` (even if previously untracked).
+    backup_existing_inis(home, mods, &ready.entry.id, &ready.plan);
+    let mut made: Vec<PathBuf> = Vec::new();
+    let copied = copy_plan(mods, &ready, before.as_ref(), &mut made);
+    let (files, restored) = match copied {
+        Ok(done) => done,
+        Err(e) => {
+            for p in &made {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err(e);
+        }
+    };
+    let mut done = finish(home, mods, &ready, &record, before, files)?;
+    done.restored = restored;
+    Ok(done)
+}
+
 /// What the launcher keeps of an installed mod (`<home>\mods-installed\<id>.txt`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Record {
     pub id: String,
+    pub name: String,
     pub repo: String,
     pub tag: String,
     pub asset: String,
@@ -509,8 +892,20 @@ pub struct Record {
 }
 
 impl Record {
+    pub fn is_local(&self) -> bool {
+        self.repo.is_empty()
+    }
+
+    pub fn display_name(&self) -> &str {
+        if self.name.is_empty() { &self.id } else { &self.name }
+    }
+
     pub fn text(&self) -> String {
-        let mut t = format!("id\t{}\r\nrepo\t{}\r\ntag\t{}\r\nasset\t{}\r\nsha256\t{}\r\n", self.id, self.repo, self.tag, self.asset, self.sha256);
+        let mut t = format!("id\t{}\r\n", self.id);
+        if !self.name.is_empty() {
+            t.push_str(&format!("name\t{}\r\n", self.name));
+        }
+        t.push_str(&format!("repo\t{}\r\ntag\t{}\r\nasset\t{}\r\nsha256\t{}\r\n", self.repo, self.tag, self.asset, self.sha256));
         for (f, sha) in &self.files {
             t.push_str(&format!("file\t{f}\t{sha}\r\n"));
         }
@@ -523,6 +918,7 @@ impl Record {
             let f: Vec<&str> = line.split('\t').collect();
             match f.as_slice() {
                 ["id", v] => r.id = (*v).to_owned(),
+                ["name", v] => r.name = (*v).to_owned(),
                 ["repo", v] => r.repo = (*v).to_owned(),
                 ["tag", v] => r.tag = (*v).to_owned(),
                 ["asset", v] => r.asset = (*v).to_owned(),
@@ -604,8 +1000,15 @@ impl Drop for Prepared {
 /// the release's (or the one fixed for a verified mod), the plan of [`plan`] unpacked by `tar`
 /// (nothing run), and no file of `mods` in the way that is not this mod's.
 pub fn prepare(home: &Path, mods: &Path, entry: &Entry, progress: &Progress) -> Result<Prepared> {
+    prepare_with(home, mods, entry, false, progress)
+}
+
+/// Like [`prepare`], optionally bypassing a curated pin to install the latest GitHub release
+/// (when `use_latest` is true and [`can_update_past_curated`] permits it).
+pub fn prepare_with(home: &Path, mods: &Path, entry: &Entry, use_latest: bool, progress: &Progress) -> Result<Prepared> {
     // A mod of the curated list (verified, or kept for its files) by its fixed files.
-    let curated = curated_of(&entry.id).filter(|c| c.repo.eq_ignore_ascii_case(&entry.repo));
+    let cfg_curated = curated_of(&entry.id).filter(|c| c.repo.eq_ignore_ascii_case(&entry.repo));
+    let curated = if use_latest && can_update_past_curated(&entry.id) { None } else { cfg_curated };
     if entry.redundant {
         bail!("{} does what the launcher does itself", entry.name);
     }
@@ -633,7 +1036,7 @@ pub fn prepare(home: &Path, mods: &Path, entry: &Entry, progress: &Progress) -> 
     let work = std::env::temp_dir().join(format!("clancy-mod-{}-{}", entry.id, std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work)?;
-    let mut ready = Prepared { entry: entry.clone(), curated, tag: release.tag.clone(), asset: asset.name.clone(), sha256: want.clone(), plan: Vec::new(), from: work.clone(), work: work.clone() };
+    let mut ready = Prepared { entry: entry.clone(), curated: cfg_curated, tag: release.tag.clone(), asset: asset.name.clone(), sha256: want.clone(), plan: Vec::new(), from: work.clone(), work: work.clone() };
     let file = work.join(&asset.name);
     clancy_net::download_at_most(&asset.url, &file, ASSET_MOST, |done, _| say(progress, format!("{}: {} MB", asset.name, done >> 20)))?;
     let got = clancy_net::sha256_file(&file)?;
@@ -824,7 +1227,15 @@ fn finish(home: &Path, mods: &Path, ready: &Prepared, record: &Path, before: Opt
             files.push(((*file).clone(), clancy_net::sha256_file(&mods.join(file.replace('/', "\\"))).unwrap_or_default()));
         }
     }
-    let rec = Record { id: ready.entry.id.clone(), repo: ready.entry.repo.clone(), tag: ready.tag.clone(), asset: ready.asset.clone(), sha256: ready.sha256.clone(), files };
+    let rec = Record {
+        id: ready.entry.id.clone(),
+        name: if ready.entry.repo.is_empty() { ready.entry.name.clone() } else { String::new() },
+        repo: ready.entry.repo.clone(),
+        tag: ready.tag.clone(),
+        asset: ready.asset.clone(),
+        sha256: ready.sha256.clone(),
+        files,
+    };
     std::fs::create_dir_all(records_dir(home))?;
     std::fs::write(record, rec.text())?;
     let (signers, network) = looked_at(mods, &rec);
@@ -843,9 +1254,15 @@ pub fn looked_at(mods: &Path, rec: &Record) -> (Vec<(String, String)>, bool) {
 /// is copied, so that one that does not pass leaves none installed; one that fails while copying
 /// takes out those copied before it.
 pub fn install_all(home: &Path, mods: &Path, entries: &[Entry], progress: &Progress) -> Result<Vec<Installed>> {
+    let pairs: Vec<(Entry, bool)> = entries.iter().cloned().map(|e| (e, false)).collect();
+    install_all_with(home, mods, &pairs, progress)
+}
+
+/// Like [`install_all`], with a per-entry flag to install past a curated pin.
+pub fn install_all_with(home: &Path, mods: &Path, entries: &[(Entry, bool)], progress: &Progress) -> Result<Vec<Installed>> {
     let mut ready: Vec<Prepared> = Vec::new();
-    for e in entries {
-        let r = prepare(home, mods, e, progress).with_context(|| e.name.clone())?;
+    for (e, use_latest) in entries {
+        let r = prepare_with(home, mods, e, *use_latest, progress).with_context(|| e.name.clone())?;
         // Two mods of the same install never write the same file.
         if let Some((rel, other)) = r.plan.iter().find_map(|(_, rel)| ready.iter().find(|o| o.plan.iter().any(|(_, x)| x.eq_ignore_ascii_case(rel))).map(|o| (rel.clone(), o.entry.name.clone()))) {
             bail!("{} and {other} both have {rel}: neither is installed", e.name);
@@ -922,6 +1339,21 @@ fn remove_file(mods: &Path, rel: &str) {
 fn backup_inis(home: &Path, mods: &Path, record: &Record) {
     let to = home.join("backups").join("mods").join(format!("{}-{}", record.id, crate::paths::stamp_now()));
     for (rel, _) in record.files.iter().filter(|(f, _)| lower_ext(f) == "ini") {
+        let src = mods.join(rel.replace('/', "\\"));
+        if src.is_file() {
+            let dst = to.join(rel.replace('/', "\\"));
+            if let Some(d) = dst.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            let _ = std::fs::copy(&src, &dst);
+        }
+    }
+}
+
+/// Copies any `.ini` file from `plan` that already exists in `mods\` into `<home>\backups\mods\<id>-<stamp>\`.
+fn backup_existing_inis(home: &Path, mods: &Path, id: &str, plan: &Plan) {
+    let to = home.join("backups").join("mods").join(format!("{id}-{}", crate::paths::stamp_now()));
+    for (_, rel) in plan.iter().filter(|(_, f)| lower_ext(f) == "ini") {
         let src = mods.join(rel.replace('/', "\\"));
         if src.is_file() {
             let dst = to.join(rel.replace('/', "\\"));
@@ -1205,7 +1637,7 @@ mod tests {
 
     #[test]
     fn a_record_is_kept_and_read_back_and_nothing_outside_mods_is_named() {
-        let r = Record { id: "kerosene".into(), repo: "ACDevkit/Kerosene".into(), tag: "v0.14.5-alpha".into(), asset: "K.zip".into(), sha256: "AB".into(), files: vec![("Kerosene.asi".into(), "X".into()), ("Kerosene/settings.ini".into(), "Y".into())] };
+        let r = Record { id: "kerosene".into(), name: String::new(), repo: "ACDevkit/Kerosene".into(), tag: "v0.14.5-alpha".into(), asset: "K.zip".into(), sha256: "AB".into(), files: vec![("Kerosene.asi".into(), "X".into()), ("Kerosene/settings.ini".into(), "Y".into())] };
         assert_eq!(Record::parse(&r.text()), Some(r.clone()));
         let bad = format!("{}file\t../../evil.dll\tZ\r\nfile\tC:/x.dll\tZ\r\n", r.text());
         assert_eq!(Record::parse(&bad), Some(r));
@@ -1637,6 +2069,131 @@ mod tests {
         std::fs::write(dir.join("a.asi"), b"MZ....WINHTTP.dll....").unwrap();
         std::fs::write(dir.join("b.asi"), b"MZ....KERNEL32.dll....").unwrap();
         assert!(uses_network(&dir.join("a.asi")) && !uses_network(&dir.join("b.asi")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_newer_tag_compares_semver_and_never_downgrades() {
+        assert!(is_newer_tag("v0.4.0", "v0.5.0"));
+        assert!(is_newer_tag("0.4.0", "v0.5.0"));
+        assert!(is_newer_tag("v1.0", "v1.0.1"));
+        assert!(is_newer_tag("v1.2.0-alpha", "v1.2.0"));
+        assert!(!is_newer_tag("v0.5.0", "v0.4.0"));
+        assert!(!is_newer_tag("v0.5.0", "v0.5.0"));
+        assert!(!is_newer_tag("v1.2.0", "v1.2.0-alpha"));
+        assert!(!is_newer_tag("v1.0", ""));
+        assert!(is_newer_tag("", "v1.0"));
+        assert!(can_update_past_curated("x3gps"));
+        assert!(!can_update_past_curated("vise"));
+        assert!(!can_update_past_curated("no-honor"));
+    }
+
+    #[test]
+    fn plan_local_handles_homestead_layout_and_keeps_top_level_configs() {
+        let mut list = vec![
+            Member { name: "homestead.dll".into(), size: 100 },
+            Member { name: "mod.ini".into(), size: 10 },
+            Member { name: "readme.txt".into(), size: 10 },
+            Member { name: "install.bat".into(), size: 10 },
+            Member { name: "xinput1_4.dll".into(), size: 10 },
+        ];
+        for i in 0..3500 {
+            list.push(Member { name: format!("Homestead/assets/item_{i:04}.png"), size: 10 });
+        }
+        let p = plan_local(&list).unwrap();
+        assert_eq!(p.len(), 3502, "homestead.dll + mod.ini + 3500 assets");
+        assert!(p.iter().any(|(_, r)| r == "homestead.dll"));
+        assert!(p.iter().any(|(_, r)| r == "mod.ini"));
+        assert!(!p.iter().any(|(_, r)| r == "readme.txt" || r == "install.bat" || r == "xinput1_4.dll"));
+    }
+
+    #[test]
+    fn local_import_installs_updates_preserving_ini_and_removes_cleanly() {
+        let dir = std::env::temp_dir().join(format!("clancy-local-mod-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (home, mods, v1_src, v2_src) = (dir.join("home"), dir.join("mods"), dir.join("v1"), dir.join("v2"));
+        std::fs::create_dir_all(v1_src.join("MyMod")).unwrap();
+        std::fs::create_dir_all(v2_src.join("MyMod")).unwrap();
+        std::fs::create_dir_all(&mods).unwrap();
+        std::fs::write(v1_src.join("mymod.dll"), b"v1").unwrap();
+        std::fs::write(v1_src.join("mymod.ini"), b"opt=default\r\n").unwrap();
+        std::fs::write(v1_src.join("MyMod").join("data.tsv"), b"d1").unwrap();
+        std::fs::write(v1_src.join("MyMod").join("old.txt"), b"obsolete").unwrap();
+
+        std::fs::write(v2_src.join("mymod.dll"), b"v2").unwrap();
+        std::fs::write(v2_src.join("mymod.ini"), b"opt=new_default\r\n").unwrap();
+        std::fs::write(v2_src.join("MyMod").join("data.tsv"), b"d2").unwrap();
+
+        let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+        let tar = system.join("System32").join("tar.exe");
+        let zip1 = dir.join("MyMod-0.1.0.zip");
+        let zip2 = dir.join("MyMod-0.2.0.zip");
+        assert!(std::process::Command::new(&tar).args(["-a", "-cf"]).arg(&zip1).arg("-C").arg(&v1_src).args(["mymod.dll", "mymod.ini", "MyMod"]).status().unwrap().success());
+        assert!(std::process::Command::new(&tar).args(["-a", "-cf"]).arg(&zip2).arg("-C").arg(&v2_src).args(["mymod.dll", "mymod.ini", "MyMod"]).status().unwrap().success());
+
+        let preview = inspect_local(&home, &mods, &zip1, None).unwrap();
+        assert_eq!(preview.id, "mymod");
+        assert_eq!(preview.name, "MyMod");
+        assert_eq!(preview.version, "v0.1.0");
+        assert!(!preview.updating_existing);
+        assert_eq!(preview.file_count, 4);
+
+        let progress = Progress::default();
+        let inst1 = install_local(&home, &mods, &zip1, None, &progress).unwrap();
+        assert_eq!(inst1.record.tag, "v0.1.0");
+        assert!(inst1.record.is_local());
+        assert_eq!(inst1.record.display_name(), "MyMod");
+        assert!(mods.join("mymod.dll").is_file());
+        assert!(mods.join("MyMod").join("old.txt").is_file());
+
+        // User edits ini and disables the dll (.off)
+        std::fs::write(mods.join("mymod.ini"), b"opt=user_choice\r\n").unwrap();
+        std::fs::rename(mods.join("mymod.dll"), mods.join("mymod.dll.off")).unwrap();
+
+        let preview2 = inspect_local(&home, &mods, &zip2, Some(&preview.id)).unwrap();
+        assert!(preview2.updating_existing);
+        assert_eq!(preview2.version, "v0.2.0");
+
+        let inst2 = install_local(&home, &mods, &zip2, Some(&preview.id), &progress).unwrap();
+        assert_eq!(inst2.record.tag, "v0.2.0");
+        assert_eq!(std::fs::read_to_string(mods.join("mymod.ini")).unwrap(), "opt=user_choice\r\n", "user ini kept");
+        assert!(!mods.join("mymod.dll").exists() && mods.join("mymod.dll.off").is_file(), ".off stayed off");
+        assert_eq!(std::fs::read(mods.join("mymod.dll.off")).unwrap(), b"v2", "code updated");
+        assert!(!mods.join("MyMod").join("old.txt").exists(), "obsolete file removed");
+
+        remove(&home, &mods, "mymod").unwrap();
+        assert!(!mods.join("mymod.dll.off").exists());
+        assert!(!mods.join("mymod.ini").exists());
+        assert!(!mods.join("MyMod").exists());
+        assert!(installed(&home).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn smoke_import_real_homestead_zip_in_temp() {
+        let zip = Path::new(r"e:\Downloads\HYDRA DOWNLOADER\Compressed\Homestead-0.5.3.zip");
+        assert!(zip.is_file(), "sample zip missing: {}", zip.display());
+        let dir = std::env::temp_dir().join(format!("clancy-homestead-smoke-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (home, mods) = (dir.join("home"), dir.join("mods"));
+        std::fs::create_dir_all(&mods).unwrap();
+        let preview = inspect_local(&home, &mods, zip, None).unwrap();
+        assert_eq!(preview.id, "homestead");
+        assert_eq!(preview.name, "Homestead");
+        assert_eq!(preview.version, "v0.5.3");
+        assert_eq!(preview.file_count, 3465);
+        let inst = install_local(&home, &mods, zip, None, &Progress::default()).unwrap();
+        assert_eq!(inst.record.files.len(), 3465);
+        assert!(mods.join("homestead.dll").is_file());
+        assert!(mods.join("Homestead").join("MANIFEST.txt").is_file());
+        // Simulate re-import with an existing user ini inside Homestead/
+        std::fs::write(mods.join("Homestead").join("user-test.ini"), b"keep=1\r\n").unwrap();
+        let _inst2 = install_local(&home, &mods, zip, Some("homestead"), &Progress::default()).unwrap();
+        assert_eq!(std::fs::read_to_string(mods.join("Homestead").join("user-test.ini")).unwrap(), "keep=1\r\n");
+        remove(&home, &mods, "homestead").unwrap();
+        assert!(!mods.join("homestead.dll").exists());
+        assert!(installed(&home).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

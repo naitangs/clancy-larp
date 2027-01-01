@@ -64,6 +64,8 @@ pub struct Mod {
     pub script_host: bool,
     /// The libraries it imports by name, in lower case (its PE import tables, read from the file).
     pub imports: Vec<String>,
+    /// Detected version string (e.g. `"v3.2.1"`), from PE `VS_VERSION_INFO` or companion manifest.
+    pub version: Option<String>,
 }
 
 impl Mod {
@@ -202,6 +204,157 @@ fn imports_in(path: &Path) -> Vec<String> {
     })
 }
 
+/// Reads a Windows PE file's `VS_FIXEDFILEINFO` version (`FileVersion`) and formats it as
+/// `v{major}.{minor}.{patch}` (or `.{build}` when non-zero). Returns `None` if absent or 0.0.0.0.
+pub fn file_version(path: &Path) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO};
+    let wide = crate::paths::wide_path(path);
+    // SAFETY: terminated UTF-16 path; buffer sized by GetFileVersionInfoSizeW.
+    unsafe {
+        let mut handle = 0u32;
+        let size = GetFileVersionInfoSizeW(wide.as_ptr(), &mut handle);
+        if size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        if GetFileVersionInfoW(wide.as_ptr(), 0, size, buf.as_mut_ptr().cast()) == 0 {
+            return None;
+        }
+        let sub = crate::paths::wide("\\");
+        let mut ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        let mut len = 0u32;
+        if VerQueryValueW(buf.as_ptr().cast(), sub.as_ptr(), &mut ptr, &mut len) == 0 || ptr.is_null() || (len as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>() {
+            return None;
+        }
+        let info = (ptr as *const VS_FIXEDFILEINFO).read_unaligned();
+        if info.dwSignature != 0xFEEF_04BD {
+            return None;
+        }
+        let major = (info.dwFileVersionMS >> 16) & 0xFFFF;
+        let minor = info.dwFileVersionMS & 0xFFFF;
+        let patch = (info.dwFileVersionLS >> 16) & 0xFFFF;
+        let build = info.dwFileVersionLS & 0xFFFF;
+        if major == 0 && minor == 0 && patch == 0 && build == 0 {
+            return None;
+        }
+        Some(if build != 0 { format!("v{major}.{minor}.{patch}.{build}") } else { format!("v{major}.{minor}.{patch}") })
+    }
+}
+
+/// Extracts a semver-like version token from text (e.g. `"Homestead-0.5.3.zip"` -> `"v0.5.3"`,
+/// `"Homestead 0.5.3 | bc3a8445"` -> `"v0.5.3"`, `"x3GPS-v0.4.0.zip"` -> `"v0.4.0"`).
+/// Always normalizes to a leading lowercase `v`.
+pub fn extract_version_token(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let text = [".zip", ".dll", ".asi", ".7z", ".rar"]
+        .iter()
+        .find_map(|ext| lower.strip_suffix(ext).map(|s| &text[..s.len()]))
+        .unwrap_or(text);
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let boundary_before = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if !boundary_before {
+            i += 1;
+            continue;
+        }
+        let mut p = i;
+        let has_v = matches!(bytes.get(p), Some(b'v' | b'V'));
+        if has_v {
+            p += 1;
+        }
+        let maj_start = p;
+        while p < bytes.len() && bytes[p].is_ascii_digit() {
+            p += 1;
+        }
+        if p == maj_start || bytes.get(p) != Some(&b'.') {
+            i += 1;
+            continue;
+        }
+        p += 1;
+        let min_start = p;
+        while p < bytes.len() && bytes[p].is_ascii_digit() {
+            p += 1;
+        }
+        if p == min_start {
+            i += 1;
+            continue;
+        }
+        // Optional .patch (and optional .build)
+        for _ in 0..2 {
+            if bytes.get(p) == Some(&b'.') {
+                let seg_start = p + 1;
+                let mut q = seg_start;
+                while q < bytes.len() && bytes[q].is_ascii_digit() {
+                    q += 1;
+                }
+                if q > seg_start {
+                    p = q;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        // Optional -prerelease (alphanumeric, dots, hyphens)
+        let pre_start = p;
+        if bytes.get(p) == Some(&b'-') {
+            let mut q = p + 1;
+            while q < bytes.len() && (bytes[q].is_ascii_alphanumeric() || bytes[q] == b'.' || bytes[q] == b'-') {
+                q += 1;
+            }
+            // Strip trailing non-alphanumeric chars from prerelease
+            while q > p + 1 && !bytes[q - 1].is_ascii_alphanumeric() {
+                q -= 1;
+            }
+            if q > p + 1 {
+                p = q;
+            } else {
+                p = pre_start;
+            }
+        }
+        let boundary_after = p == bytes.len() || !bytes[p].is_ascii_alphanumeric();
+        if boundary_after {
+            let core_start = if has_v { i + 1 } else { i };
+            return Some(format!("v{}", &text[core_start..p]));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Looks for a companion folder matching `mod_name`'s stem (case-insensitive) inside `dir`,
+/// and checks `MANIFEST.txt`, `VERSION`, or `version.txt` for a version token.
+pub fn companion_version(dir: &Path, mod_name: &str) -> Option<String> {
+    let stem = Path::new(mod_name).file_stem()?.to_string_lossy().into_owned();
+    let sub = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .find(|e| e.file_type().is_ok_and(|t| t.is_dir()) && e.file_name().to_string_lossy().eq_ignore_ascii_case(&stem))?
+        .path();
+    companion_version_in(&sub)
+}
+
+/// Reads the first non-empty line of `MANIFEST.txt`, `VERSION`, or `version.txt` inside `dir`
+/// and extracts a version token if present.
+pub fn companion_version_in(dir: &Path) -> Option<String> {
+    use std::io::Read;
+    for name in ["MANIFEST.txt", "VERSION", "version.txt"] {
+        let path = dir.join(name);
+        let Ok(mut f) = std::fs::File::open(&path) else { continue };
+        let mut buf = [0u8; 512];
+        let Ok(n) = f.read(&mut buf) else { continue };
+        let text = String::from_utf8_lossy(&buf[..n]);
+        if let Some(first) = text.lines().map(str::trim).find(|l| !l.is_empty())
+            && let Some(ver) = extract_version_token(first)
+        {
+            return Some(ver);
+        }
+    }
+    None
+}
+
 /// The mods of `dirs`, in the loader's order (folder by folder, each by name); turned-off ones
 /// with them. A folder that is not there has none.
 pub fn list(dirs: &[PathBuf]) -> Vec<Mod> {
@@ -221,8 +374,10 @@ pub fn list(dirs: &[PathBuf]) -> Vec<Mod> {
                     return None;
                 }
                 let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64);
-                let imports = imports_in(&e.path());
-                Some(Mod { dir: dir.clone(), name, on, size: meta.len(), modified, shadowed_by: None, script_host: false, imports })
+                let path = e.path();
+                let imports = imports_in(&path);
+                let version = file_version(&path).or_else(|| companion_version(dir, &name));
+                Some(Mod { dir: dir.clone(), name, on, size: meta.len(), modified, shadowed_by: None, script_host: false, imports, version })
             })
             .collect();
         // The loader sorts each folder's paths: by name, as Rust orders them.
@@ -236,7 +391,9 @@ pub fn list(dirs: &[PathBuf]) -> Vec<Mod> {
                 continue;
             }
             let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64);
-            mods.push(Mod { dir: vise.clone(), name: VISE_CORE.to_owned(), on, size: meta.len(), modified, shadowed_by: None, script_host: true, imports: Vec::new() });
+            let path = vise.join(&file);
+            let version = file_version(&path).or_else(|| companion_version_in(&vise));
+            mods.push(Mod { dir: vise.clone(), name: VISE_CORE.to_owned(), on, size: meta.len(), modified, shadowed_by: None, script_host: true, imports: Vec::new(), version });
         }
     }
     for i in 0..mods.len() {
@@ -686,11 +843,37 @@ mod tests {
                 Failure { path: Some(PathBuf::from(r"D:\m\colour.asi")), stem: "colour".into(), code: 5 },
             ]
         );
-        let m = |dir: &str, name: &str| Mod { dir: PathBuf::from(dir), name: name.into(), on: true, size: 1, modified: None, shadowed_by: None, script_host: false, imports: Vec::new() };
+        let m = |dir: &str, name: &str| Mod { dir: PathBuf::from(dir), name: name.into(), on: true, size: 1, modified: None, shadowed_by: None, script_host: false, imports: Vec::new(), version: None };
         assert_eq!(failure_of(&m(r"C:\My Games\C\mods", "Bad One.dll"), &f).map(|f| f.code), Some(193));
         assert_eq!(failure_of(&m(r"C:\elsewhere", "bad one.dll"), &f), None, "another file of the name");
         assert_eq!(failure_of(&m(r"C:\x", "other.asi"), &f).map(|f| f.code), Some(126), "by name where no path is given");
         assert_eq!(failure_of(&m(r"C:\x", "good.asi"), &f), None);
         assert_eq!(failure_of(&Mod { on: false, ..m(r"C:\x", "other.asi") }, &f), None, "turned off since");
+    }
+
+    #[test]
+    fn extract_version_token_normalizes_filenames_and_manifests() {
+        assert_eq!(extract_version_token("Homestead-0.5.3.zip").as_deref(), Some("v0.5.3"));
+        assert_eq!(extract_version_token("Homestead 0.5.3 | bc3a84451d9134eb").as_deref(), Some("v0.5.3"));
+        assert_eq!(extract_version_token("x3GPS-v0.4.0.zip").as_deref(), Some("v0.4.0"));
+        assert_eq!(extract_version_token("Mod_V1.2.3-beta.1.zip").as_deref(), Some("v1.2.3-beta.1"));
+        assert_eq!(extract_version_token("MyMod-2.0.zip").as_deref(), Some("v2.0"));
+        assert_eq!(extract_version_token("NoVersionHere.zip"), None);
+    }
+
+    #[test]
+    fn file_version_reads_system_dll_and_ignores_plain_bytes() {
+        let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+        let ver = file_version(&system.join("System32").join("kernel32.dll"));
+        assert!(ver.as_deref().is_some_and(|v| v.starts_with('v') && v.contains('.')), "{ver:?}");
+        let d = scratch("ver");
+        let fake = d.join("fake.dll");
+        std::fs::write(&fake, b"not a pe").unwrap();
+        assert_eq!(file_version(&fake), None);
+        let sub = d.join("Homestead");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("MANIFEST.txt"), "Homestead 0.5.3 | bc3a8445\n").unwrap();
+        assert_eq!(companion_version(&d, "homestead.dll").as_deref(), Some("v0.5.3"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
