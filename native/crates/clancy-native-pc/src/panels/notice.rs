@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use super::page::*;
+use super::overlay::card::{Dot, Says};
 use super::{Event, lock, tell};
 
 /// How long each is seen.
@@ -22,6 +22,8 @@ pub(super) struct Notice {
     head: String,
     text: String,
     stays: Duration,
+    /// It tells of something that is not as it should be.
+    warns: bool,
 }
 
 static WAITING: Mutex<VecDeque<Notice>> = Mutex::new(VecDeque::new());
@@ -29,12 +31,22 @@ static AT_ONCE: Mutex<Option<Notice>> = Mutex::new(None);
 
 /// Shows it as soon as those before it have been seen. From any thread; it does not wait.
 pub(crate) fn show(head: impl Into<String>, text: impl Into<String>) {
-    put(Notice { head: head.into(), text: text.into(), stays: STAYS });
+    put(Notice { head: head.into(), text: text.into(), stays: STAYS, warns: false });
+}
+
+/// The same for something that is not as it should be.
+pub(crate) fn warn(head: impl Into<String>, text: impl Into<String>) {
+    put(Notice { head: head.into(), text: text.into(), stays: STAYS, warns: true });
+}
+
+/// The same with a sentence or two to read: for twice as long.
+pub(super) fn hint(head: impl Into<String>, text: impl Into<String>) {
+    put(Notice { head: head.into(), text: text.into(), stays: 2 * STAYS, warns: true });
 }
 
 /// The same for what may keep the game from going on: it is seen for longer.
 pub(crate) fn lasting(head: impl Into<String>, text: impl Into<String>) {
-    put(Notice { head: head.into(), text: text.into(), stays: LASTS });
+    put(Notice { head: head.into(), text: text.into(), stays: LASTS, warns: true });
 }
 
 /// Whether one waits to be seen. (One may come before there is anybody to show it.)
@@ -55,7 +67,7 @@ fn put(notice: Notice) {
 /// Shows what a key just did, at once and in the place of what is seen: that comes again afterwards, unless it was one of these.
 pub(crate) fn brief(text: &str) {
     tracing::info!("notice: {text}");
-    *lock(&AT_ONCE) = Some(Notice { head: String::new(), text: text.into(), stays: BRIEF });
+    *lock(&AT_ONCE) = Some(Notice { head: String::new(), text: text.into(), stays: BRIEF, warns: false });
     tell(Event::Changed);
 }
 
@@ -102,22 +114,13 @@ impl Notices {
         before || self.now.is_some()
     }
 
-    pub(super) fn page(&self) -> Option<Page> {
-        const MARGIN: f32 = 1.0;
+    /// The card for it.
+    pub(super) fn says(&self) -> Option<Says> {
         let (notice, _) = self.now.as_ref()?;
-        let letters = notice.text.chars().count().max(notice.head.chars().count()) as f32;
-        let wide = (0.62 * letters + 2.0 * MARGIN).clamp(16.0, 44.0);
-        let mut p = Page::wide(wide);
-        p.more(0.5);
-        if !notice.head.is_empty() {
-            let y = p.more(1.4);
-            p.words([MARGIN, y], [wide - 2.0 * MARGIN, 1.4], &*notice.head, How::of(VALUE).em(0.85).bold());
-        }
-        let y = p.more(1.7);
-        p.words([MARGIN, y], [wide - 2.0 * MARGIN, 1.7], &*notice.text, How::of(TEXT).bold());
-        p.more(0.5);
-        p.fill([0.0, 0.0], [0.24, p.size[1]], ACCENT);
-        Some(p)
+        let dot = if notice.warns { Dot::Look } else { Dot::None };
+        // (What a key did is one line: the title.)
+        let (title, body) = if notice.head.is_empty() { (&notice.text, "") } else { (&notice.head, &*notice.text) };
+        Some(Says { dot, title: title.clone(), body: body.to_owned(), ..Says::default() })
     }
 }
 
@@ -125,37 +128,42 @@ impl Notices {
 mod tests {
     use super::*;
 
+    fn words(of: &Notices) -> Vec<String> {
+        let says = of.says().unwrap();
+        [says.title, says.body].into_iter().filter(|s| !s.is_empty()).collect()
+    }
+
     #[test]
     fn one_after_the_other_each_for_its_time() {
-        let of = |text: &str| Notice { head: "head".into(), text: text.into(), stays: STAYS };
+        let of = |text: &str| Notice { head: "head".into(), text: text.into(), stays: STAYS, warns: false };
         let mut waiting = VecDeque::from([of("first"), of("second")]);
         let (mut notices, t) = (Notices::default(), Instant::now());
-        assert!(notices.page().is_none());
+        assert!(notices.says().is_none());
         assert!(notices.turn_with(&mut waiting, t));
-        assert_eq!(notices.page().unwrap().text(), ["head", "first"]);
+        assert_eq!(words(&notices), ["head", "first"]);
         assert!(!notices.turn_with(&mut waiting, t + STAYS / 2));
         assert!(notices.turn_with(&mut waiting, t + STAYS));
-        assert_eq!(notices.page().unwrap().text(), ["head", "second"]);
+        assert_eq!(words(&notices), ["head", "second"]);
         assert!(notices.turn_with(&mut waiting, t + 2 * STAYS));
-        assert!(notices.page().is_none() && !notices.turn_with(&mut waiting, t + 3 * STAYS));
+        assert!(notices.says().is_none() && !notices.turn_with(&mut waiting, t + 3 * STAYS));
         // One that matters more is still there when others would be gone.
         waiting.push_back(Notice { stays: LASTS, ..of("third") });
         assert!(notices.turn_with(&mut waiting, t + 4 * STAYS));
-        assert!(!notices.turn_with(&mut waiting, t + 6 * STAYS) && notices.page().unwrap().text() == ["head", "third"]);
-        assert!(notices.turn_with(&mut waiting, t + 4 * STAYS + LASTS) && notices.page().is_none());
+        assert!(!notices.turn_with(&mut waiting, t + 6 * STAYS) && words(&notices) == ["head", "third"]);
+        assert!(notices.turn_with(&mut waiting, t + 4 * STAYS + LASTS) && notices.says().is_none());
     }
 
     #[test]
     fn what_a_key_did_is_seen_at_once_and_the_last_of_it_only() {
-        let of = |head: &str, text: &str| Notice { head: head.into(), text: text.into(), stays: if head.is_empty() { BRIEF } else { STAYS } };
+        let of = |head: &str, text: &str| Notice { head: head.into(), text: text.into(), stays: if head.is_empty() { BRIEF } else { STAYS }, warns: false };
         let mut waiting = VecDeque::from([of("head", "first")]);
         let (mut notices, t) = (Notices::default(), Instant::now());
         notices.turn_with(&mut waiting, t);
         notices.interrupt(of("", "on"), &mut waiting, t + STAYS / 2);
         notices.interrupt(of("", "off"), &mut waiting, t + STAYS / 2);
-        assert_eq!(notices.page().unwrap().text(), ["off"]);
+        assert_eq!(words(&notices), ["off"]);
         assert!(!notices.turn_with(&mut waiting, t + STAYS / 2 + BRIEF / 2));
         assert!(notices.turn_with(&mut waiting, t + STAYS / 2 + BRIEF));
-        assert_eq!(notices.page().unwrap().text(), ["head", "first"]);
+        assert_eq!(words(&notices), ["head", "first"]);
     }
 }

@@ -108,6 +108,9 @@ pub struct Made {
     last: AtomicU32,
     /// Since when a thread makes it, by [`clock`]. 0: none does.
     since: AtomicU64,
+    /// How often the driver refused it so far, and when it may be asked again, by [`clock`] ([`AGAIN`]).
+    tries: AtomicU8,
+    again: AtomicU64,
 }
 
 thread_local! {
@@ -169,6 +172,30 @@ fn too_long() -> Duration {
     TOO_LONG
 }
 
+/// So long after a refusal that may pass (the PC was out of memory for a moment, say) the driver is asked again, the second time after the second of
+/// these, and so on. After the last the pipeline has failed for good. What such a pipeline draws is missing meanwhile: a skin is black.
+const AGAIN: [Duration; 5] = [Duration::from_millis(250), Duration::from_secs(1), Duration::from_secs(4), Duration::from_secs(15), Duration::from_secs(60)];
+
+/// Whether the driver may take what it refused with these words another time. (What is wrong with the description, E_INVALIDARG, stays wrong.)
+fn may_pass(why: &str) -> bool {
+    why.contains("the card refuses it") && !why.contains("0x80070057")
+}
+
+/// A test's: pipelines with this program are refused so many times first (`CLANCY_NATIVE_PIPELINE_REFUSED=<hash>:<times>`).
+static REFUSED: Mutex<Option<(u64, u8)>> = Mutex::new(None);
+
+fn refused_for_a_test(programs: &Programs, tries: u8) -> bool {
+    static ASKED: OnceLock<()> = OnceLock::new();
+    ASKED.get_or_init(|| {
+        if let Ok(said) = std::env::var("CLANCY_NATIVE_PIPELINE_REFUSED") {
+            let of = said.trim().split_once(':').and_then(|(hash, times)| Some((u64::from_str_radix(hash, 16).ok()?, times.parse().ok()?)));
+            *lock(&REFUSED) = of;
+        }
+    });
+    let of = *lock(&REFUSED);
+    of.is_some_and(|(hash, times)| tries < times && (programs.first.hash == hash || matches!(&programs.pixel, Pixel::Of(p) if p.hash == hash)))
+}
+
 /// Milliseconds, and never few.
 fn clock() -> u64 {
     static BEGAN: OnceLock<Instant> = OnceLock::new();
@@ -198,16 +225,21 @@ const TOLD: u64 = 64;
 
 /// How many states stay on a PC with so many bytes of memory. What is there already nobody waits for: made during play one takes 2 ms, but now and then
 /// 90, when Windows is putting its file of them in order ([`super::finished`]).
+/// (Players with 16 GB drew with up to 7,000 in all and stood still for 1 to 12 s of a session for those that had no room; 2,300 more of them take 0.4 GB.)
 pub(crate) fn kept_with(memory: u64) -> usize {
     match memory >> 30 {
-        0..20 => KEPT,
-        20..44 => 2 * KEPT,
+        0..14 => KEPT,
+        14..44 => 2 * KEPT,
         _ => 4 * KEPT,
     }
 }
 
-/// As many as stay on this one.
+/// As many as stay on this one (`CLANCY_NATIVE_PIPELINES_KEPT`: so many instead).
 pub(crate) fn kept_here() -> usize {
+    let told = std::env::var("CLANCY_NATIVE_PIPELINES_KEPT").ok().and_then(|n| n.trim().parse().ok());
+    if let Some(told) = told.filter(|n: &usize| (256..=65536).contains(n)) {
+        return told;
+    }
     // SAFETY: a plain question; the structure says how large it is.
     let memory = unsafe {
         let mut all: MEMORYSTATUSEX = std::mem::zeroed();
@@ -307,6 +339,18 @@ impl Made {
         self.told.notify_all();
     }
 
+    /// For whoever began to make it: the driver refused it, and is asked again later. Nobody waits for that. `false`: it was asked often enough.
+    fn put_off(&self) -> bool {
+        let mut done = lock(&self.done);
+        let Some(after) = AGAIN.get(usize::from(self.tries.fetch_add(1, Ordering::AcqRel))) else { return false };
+        self.since.store(0, Ordering::Release);
+        self.again.store(clock() + after.as_millis() as u64, Ordering::Release);
+        self.asked.store(NOT_ASKED, Ordering::Release);
+        *done = true;
+        self.told.notify_all();
+        true
+    }
+
     /// For one thread alone: whether it is to make it now. (It stands in two queues when it was asked for ahead of its time first.)
     fn begin(&self) -> bool {
         let begins = self.asked.fetch_update(Ordering::AcqRel, Ordering::Acquire, |a| matches!(a, AHEAD | NOW).then_some(BEGUN)).is_ok();
@@ -355,7 +399,7 @@ impl Made {
 
     /// A pipeline there will be no state of.
     fn refused(why: String, name: Name) -> Self {
-        let made = Self::new(Arc::new(Plan { slot_entries: Vec::new(), slot_ranges: Vec::new(), system: None, stages: Vec::new(), dwords: 0 }), None, Rectangles::No, None, name);
+        let made = Self::new(Arc::new(Plan { slot_entries: Vec::new(), slot_ranges: Vec::new(), system: None, stages: Vec::new(), dwords: 0, inputs: false }), None, Rectangles::No, None, name);
         made.finish(Err(why));
         made
     }
@@ -374,6 +418,8 @@ impl Made {
             name,
             last: AtomicU32::new(0),
             since: AtomicU64::new(0),
+            tries: AtomicU8::new(0),
+            again: AtomicU64::new(0),
         }
     }
 }
@@ -515,7 +561,7 @@ impl Pipelines {
         });
         let start = |n| {
             let shared = shared.clone();
-            std::thread::Builder::new().name(format!("pipelines {n}")).spawn(move || shared.make_all()).map_err(|e| format!("a thread for pipelines: {e}"))
+            super::driver::pipeline_worker_builder().name(format!("pipelines {n}")).spawn(move || shared.make_all()).map_err(|e| format!("a thread for pipelines: {e}"))
         };
         let threads = (0..threads).map(start).collect::<Result<_, _>>()?;
         Ok(Self { shared, threads, most: KEPT })
@@ -606,7 +652,12 @@ impl Pipelines {
                 std::thread::sleep(Duration::from_millis(10));
             }
             let before = in_flight.len();
-            in_flight.retain(|m| m.there().is_none() && m.failed().is_none() && m.stuck().is_none());
+            in_flight.retain(|m| {
+                m.there().is_none()
+                    && m.failed().is_none()
+                    && m.stuck().is_none()
+                    && m.again.load(Ordering::Acquire) == 0
+            });
             done += before - in_flight.len();
             if !progress(done, total) {
                 break;
@@ -803,6 +854,9 @@ impl Shared {
         let before = {
             // (Its state is being taken away now, perhaps: that is over, or not begun, with this.)
             let _whole = lock(&made.done);
+            if made.again.load(Ordering::Acquire) > clock() {
+                return made.clone();
+            }
             made.asked.fetch_max(urgency, Ordering::AcqRel)
         };
         if before < urgency {
@@ -984,7 +1038,13 @@ impl Shared {
         let Some(recipe) = made.recipe.as_ref().filter(|_| made.begin()) else { return };
         let (began, at_work) = (Instant::now(), AtWork::now());
         // (A panic, whatever it were, must not leave a draw waiting for ever.)
-        let make = || recipe.make(&self.device, &self.pack, self.compiled.as_ref(), self.broken.get());
+        let tries = made.tries.load(Ordering::Acquire);
+        let make = || {
+            if refused_for_a_test(&recipe.programs, tries) {
+                return Err(format!("{}: the card refuses it: a test's", recipe.programs));
+            }
+            recipe.make(&self.device, &self.pack, self.compiled.as_ref(), self.broken.get())
+        };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|_| Err("its making panicked".to_owned()));
         let micros = began.elapsed().as_micros() as u64;
         if now && began.elapsed() >= LONG && self.long.fetch_add(1, Ordering::AcqRel) < TOLD {
@@ -1011,10 +1071,23 @@ impl Shared {
         self.longest_micros.fetch_max(micros, Ordering::AcqRel);
         let there = result.is_ok();
         if there { &self.made } else { &self.failed }.fetch_add(1, Ordering::AcqRel);
-        made.finish(result);
+        // (Before its waiters are woken: one may end a turn at once, and [`Pipelines::turn`] goes by this list.)
         if there {
             lock(&self.there).push(made.clone());
         }
+        // SAFETY: a plain query. (A device that is gone refuses everything.)
+        if let Err(why) = &result
+            && may_pass(why)
+            && unsafe { self.device.GetDeviceRemovedReason() }.is_ok()
+            && made.put_off()
+        {
+            tracing::warn!("PC renderer: {why}; it is tried again (refused {} times)", tries + 1);
+            return;
+        }
+        if there && tries > 0 {
+            tracing::info!("PC renderer: {}: there after {tries} refusals", recipe.programs);
+        }
+        made.finish(result);
     }
 }
 
@@ -1150,9 +1223,13 @@ fn left_out(hash: u64, card: Option<Radeon>, blackwell: bool) -> bool {
     }
 }
 
+/// The mesh program of the power cables' straight pieces (`WIDER_CABLES` in the converter's `by_hash.rs`).
+const CABLES: u64 = 0x38ad_582f_523f_d7cf;
+
 /// Whether `p` is drawn without the conservative rasterization the engine asks for: a pipeline with a mesh program on an RX 7000 under
 /// Windows (`CLANCY_MESH_PLAIN_RASTER=0`: with it, `1`: without it on any card). AMD's driver was seen to hang with it there: games on an RX 7900 XT
-/// ended after minutes. A wire far away is a little thinner without. (Origin: NOTICE.md.)
+/// ended after minutes. A wire far away is a little thinner without. (Origin: NOTICE.md.) The power cables of an RX 7000's pack are made wider for it,
+/// so theirs are drawn without it on those cards whatever the switch says, and on Linux too.
 fn plain_raster(p: &Pipeline) -> bool {
     static SWITCH: OnceLock<Option<bool>> = OnceLock::new();
     let asked = *SWITCH.get_or_init(|| match std::env::var("CLANCY_MESH_PLAIN_RASTER").ok()?.trim() {
@@ -1161,6 +1238,9 @@ fn plain_raster(p: &Pipeline) -> bool {
         _ => None,
     });
     let conservative = p.graphics.as_ref().is_some_and(|g| g.rasterizer.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF);
+    if conservative && p.mesh == Some(CABLES) && card::radeon() == Some(Radeon::Rdna3) {
+        return true;
+    }
     p.mesh.is_some() && conservative && asked.unwrap_or_else(|| card::radeon() == Some(Radeon::Rdna3) && !crate::panels::on_wine())
 }
 
@@ -2059,7 +2139,7 @@ pub(crate) mod tests {
     #[test]
     fn a_pc_with_more_memory_keeps_more_of_them() {
         // Windows says a little less than there is.
-        assert_eq!([8, 16, 32, 64].map(|gb: u64| kept_with((gb << 30) - (900 << 20))), [KEPT, KEPT, 2 * KEPT, 4 * KEPT]);
+        assert_eq!([8, 12, 16, 32, 64].map(|gb: u64| kept_with((gb << 30) - (900 << 20))), [KEPT, KEPT, 2 * KEPT, 2 * KEPT, 4 * KEPT]);
         assert!(kept_here() >= KEPT);
         // A thread that sleeps is not at work.
         let at_work = AtWork::now();
@@ -2087,6 +2167,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_state_is_among_those_that_are_there_before_anybody_has_it() {
+        let (Some(device), Some(pack)) = (device(), small_pack("listed")) else { return };
+        let pipelines = Pipelines::new(&device, pack, 1).unwrap();
+        let long = Duration::from_secs(20);
+        // As long as the test has the list the thread cannot put it there.
+        let list = lock(&pipelines.shared.there);
+        let made = pipelines.prepare(&described(V_TRIANGLE, None, depth_alone()), false);
+        let began = Instant::now();
+        while pipelines.stats().made == 0 {
+            assert!(began.elapsed() < long, "nobody makes it");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(made.wait(Duration::from_millis(100)).is_none(), "who waits has it, and the list does not");
+        drop(list);
+        assert!(made.wait(long).is_some());
+        assert_eq!(lock(&pipelines.shared.there).len(), 1);
+    }
+
+    #[test]
     fn what_nobody_wanted_for_long_goes_and_comes_again() {
         let (Some(device), Some(pack)) = (device(), small_pack("idle")) else { return };
         // (One thread makes them in their order. Of those wanted at the same time the first made goes first.)
@@ -2095,11 +2194,6 @@ pub(crate) mod tests {
         let long = Duration::from_secs(20);
         let all: Vec<_> = (0..6).map(|n| pipelines.prepare(&with_mask(n), false)).collect();
         assert!(all.iter().all(|m| m.wait(long).is_some()));
-        // (The last is done a moment before it is among those that are there.)
-        let began = Instant::now();
-        while lock(&pipelines.shared.there).len() < all.len() && began.elapsed() < long {
-            std::thread::sleep(Duration::from_millis(1));
-        }
         let there = || all.iter().map(|m| u32::from(m.state().is_some())).collect::<Vec<_>>();
         let going = || lock(&pipelines.shared.going).iter().map(|g| g.1.len()).sum::<usize>();
         // SAFETY: nothing here has a state in a list.
@@ -2374,6 +2468,43 @@ pub(crate) mod tests {
         drop(idle);
         assert_eq!(never.failed(), Some("given up: the renderer ends"));
         assert!(never.wait(Duration::from_secs(20)).is_none());
+    }
+
+    #[test]
+    fn what_the_driver_refuses_for_a_moment_is_there_soon_after() {
+        // (A program of its own: other tests run beside this one.)
+        const V_MOMENT: u64 = 0x77;
+        let (Some(device), Some(code)) = (device(), compiled("vs_6_0", TRIANGLE)) else { return };
+        let words = Data { words: vec![[1, 1, 0, 3]], ..Data::of(VERTEX) }.written();
+        let pack = Arc::new(pack("moment", &[(V_MOMENT, 1, 0, words, code)]));
+        let of = described(V_MOMENT, None, depth_alone());
+        assert!(may_pass("x: the card refuses it: Not enough memory (0x8007000E)") && !may_pass("x: the card refuses it: wrong (0x80070057)"));
+        assert!(!may_pass("x: this card goes without it"));
+        for (times, comes) in [(2, true), (u8::MAX, false)] {
+            *lock(&REFUSED) = Some((V_MOMENT, times));
+            let pipelines = Pipelines::new(&device, pack.clone(), 1).unwrap();
+            let began = Instant::now();
+            let made = pipelines.get(&of, false);
+            // A draw goes on without it at once, and asks for it again and again.
+            assert!(made.wait(Duration::from_secs(20)).is_none() && made.failed().is_none() && began.elapsed() < Duration::from_secs(10));
+            if !comes {
+                // (Without the long waits: each time its time has come.)
+                while made.failed().is_none() && began.elapsed() < Duration::from_secs(20) {
+                    made.again.store(0, Ordering::Release);
+                    let _ = pipelines.get(&of, false);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                assert!(made.failed().is_some_and(|why| why.contains("a test's")) && usize::from(made.tries.load(Ordering::Acquire)) == AGAIN.len() + 1);
+                continue;
+            }
+            while made.state().is_none() && began.elapsed() < Duration::from_secs(20) {
+                let _ = pipelines.get(&of, false);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(made.state().is_some() && made.failed().is_none() && began.elapsed() >= AGAIN[0] + AGAIN[1]);
+            assert_eq!((made.tries.load(Ordering::Acquire), pipelines.stats().waiting), (2, 0));
+        }
+        *lock(&REFUSED) = None;
     }
 
     #[test]

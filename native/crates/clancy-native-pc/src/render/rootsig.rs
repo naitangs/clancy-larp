@@ -101,7 +101,7 @@ pub fn build(stages: &[(Stage, &Bindings)], inputs: bool) -> Result<Signature, S
     let slot_ranges = ranges(&slot_entries);
     let samplers: Vec<D3D12_STATIC_SAMPLER_DESC> = stages.iter().flat_map(|&(stage, b)| static_samplers(b, visibility(stage))).collect();
     let bytes = serialize(&params, &samplers, flags(stages, inputs))?;
-    Ok(Signature { bytes, plan: Plan { slot_entries, slot_ranges, system, stages: plans, dwords } })
+    Ok(Signature { bytes, plan: Plan { slot_entries, slot_ranges, system, stages: plans, dwords, inputs } })
 }
 
 /// The stages whose words have to go behind a constant view for the rest to fit: the longest block first.

@@ -1194,7 +1194,6 @@ impl Space {
     }
 
     /// The card sees the title's own memory at an address.
-    #[cfg(test)]
     pub(crate) fn is_shown(&self, address: u64) -> bool {
         address < SPAN && self.shown(address).is_some()
     }
@@ -1556,6 +1555,9 @@ impl Space {
     fn let_heaps_go(&self, gone: Vec<Heap>) {
         self.counts.heaps.fetch_sub(HEAP * gone.len() as u64, Relaxed);
         self.counts.heaps_gone.fetch_add(gone.len() as u64, Relaxed);
+        if !gone.is_empty() {
+            super::slow::freed(gone);
+        }
     }
 
     /// The granules of a heap are there for whoever needs some.

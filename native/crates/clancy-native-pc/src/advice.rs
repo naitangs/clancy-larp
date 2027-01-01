@@ -48,16 +48,16 @@ pub(crate) fn begins() {
         return;
     }
     if LITTLE_ROOM.load(Relaxed) {
-        crate::panels::notice(i18n::text("notice.driver.title"), little_room(PROFILE.get().map(String::as_str)));
+        crate::panels::warning_notice(i18n::text("notice.driver.title"), little_room(PROFILE.get().map(String::as_str)));
     }
     if CLOSED.load(Relaxed) {
-        crate::panels::notice(i18n::text("notice.driver.title"), i18n::text("notice.driver.closed"));
+        crate::panels::warning_notice(i18n::text("notice.driver.title"), i18n::text("notice.driver.closed"));
     }
     if NO_FILES.load(Relaxed) {
-        crate::panels::notice(i18n::text("notice.driver.title"), i18n::text("notice.driver.no_files"));
+        crate::panels::warning_notice(i18n::text("notice.driver.title"), i18n::text("notice.driver.no_files"));
     }
     if let Some((runs, made_for)) = slow_memory() {
-        crate::panels::notice(i18n::text("notice.memory.title"), i18n::format("notice.memory.slow", &[&runs, &made_for]));
+        crate::panels::warning_notice(i18n::text("notice.memory.title"), i18n::format("notice.memory.slow", &[&runs, &made_for]));
     }
 }
 

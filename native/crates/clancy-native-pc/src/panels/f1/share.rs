@@ -135,8 +135,9 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
     out.push(entry(CONTROLS_SECTION, "lmb_melee", mouse::lmb_melee().ini_value()));
     out.push(entry(CONTROLS_SECTION, "vehicle_auto_center", mouse::auto_center_text(mouse::vehicle_auto_center_mode())));
     out.push(entry(CONTROLS_SECTION, "keyboard_driving", if mouse::keyboard_driving_wanted() { "1" } else { "0" }));
-    out.push(entry(CONTROLS_SECTION, vibration::STRENGTH_KEY, vibration::text(vibration::strength())));
-    out.push(entry(CONTROLS_SECTION, vibration::TRIGGER_KEY, vibration::text(vibration::trigger_strength())));
+    for (key, default) in vibration::STRENGTH_DEFAULTS {
+        out.push(entry(CONTROLS_SECTION, key, vibration::text(vibration::strength_value(key).unwrap_or(default))));
+    }
     for (source, key) in vibration::SOURCES {
         out.push(entry(CONTROLS_SECTION, key, if vibration::on(source) { "1" } else { "0" }));
     }
@@ -367,8 +368,8 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                     Some(m) => plan.controls.vehicle_auto_center = Some(m),
                     None => bad(&mut plan),
                 },
-                key @ (vibration::STRENGTH_KEY | vibration::TRIGGER_KEY) => {
-                    let key = if key == vibration::STRENGTH_KEY { vibration::STRENGTH_KEY } else { vibration::TRIGGER_KEY };
+                key if vibration::strength_key(key).is_some() => {
+                    let key = vibration::strength_key(key).expect("known vibration strength");
                     match vibration::parse(&l.value) {
                         Some(percent) => plan.controls.vibration.push((key, vibration::text(percent))),
                         None => bad(&mut plan),

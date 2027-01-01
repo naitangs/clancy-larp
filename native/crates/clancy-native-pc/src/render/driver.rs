@@ -14,6 +14,7 @@ use std::ffi::c_void;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{CloseHandle, FILETIME};
@@ -28,6 +29,29 @@ use crate::d3d::err;
 const WAKE: &[u8] = include_bytes!("../../shaders/wake.dxil");
 /// Where such files are, below the user's `AppData\Local`.
 const FOLDERS: [&str; 5] = [r"NVIDIA\DXCache\", r"D3DSCache\", r"AMD\DxCache\", r"AMD\DxcCache\", r"Intel\ShaderCache\"];
+
+/// Parses `CLANCY_WORKER_STACK_MB` into a stack size in bytes for pipeline compiler threads.
+/// Returns `None` when `0` is specified (Rust's default stack), defaults to 64 MiB, and caps at 1024 MiB.
+fn worker_stack_bytes(raw: Option<&str>) -> Option<usize> {
+    match raw.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(0) => None,
+        Some(mib) => Some(mib.min(1024) << 20),
+        None => Some(64 << 20),
+    }
+}
+
+/// Returns a thread builder sized for D3D12 shader/pipeline compilation.
+/// Drivers compile on the calling thread's stack, and the 2 MiB Rust default can overflow
+/// on complex shaders. Windows reserves virtual address space without committing unused pages.
+pub(super) fn pipeline_worker_builder() -> std::thread::Builder {
+    static STACK: OnceLock<Option<usize>> = OnceLock::new();
+    let stack = *STACK.get_or_init(|| worker_stack_bytes(std::env::var("CLANCY_WORKER_STACK_MB").ok().as_deref()));
+    let builder = std::thread::Builder::new();
+    match stack {
+        Some(bytes) => builder.stack_size(bytes),
+        None => builder,
+    }
+}
 
 /// Where the PC is set up for developers a program can switch Windows' copy and the driver's own off, and v2026.12.23.01 did. Then nothing keeps the finished
 /// code: 12 runs of three PCs took 33 to 72 ms for a pipeline from disk, 8 where Windows had refused it 2 to 6. So they are switched on, in case that lasts;
@@ -355,6 +379,22 @@ mod tests {
         }
         assert!(!Place { name: "..".into(), made: 0, bytes: 0 }.is_in(&local));
         let _ = std::fs::remove_dir_all(&local);
+    }
+
+    #[test]
+    fn pipeline_worker_threads_use_large_stack() {
+        assert_eq!(
+            [None, Some("invalid"), Some("0"), Some(" 8 "), Some("4096")].map(worker_stack_bytes),
+            [Some(64 << 20), Some(64 << 20), None, Some(8 << 20), Some(1 << 30)]
+        );
+        let stack_span = || {
+            let (mut low, mut high) = (0usize, 0usize);
+            // SAFETY: queries the calling thread's stack range into two valid stack variables.
+            unsafe { windows::Win32::System::Threading::GetCurrentThreadStackLimits(&mut low, &mut high) };
+            high - low
+        };
+        let actual = pipeline_worker_builder().spawn(stack_span).unwrap().join().unwrap();
+        assert!(actual >= 64 << 20, "expected >= 64 MiB stack, got {actual:#x}");
     }
 
     #[test]

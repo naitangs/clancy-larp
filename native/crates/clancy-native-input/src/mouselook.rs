@@ -35,6 +35,9 @@ const ENGINE_TIME_MS: usize = 0x0abb_ef40;
 const UI_FRONTEND_ACTIVE: usize = 0x0984_8c01;
 const USER_PAUSE: usize = 0x0abb_e2e0;
 const MENU_PAUSE: usize = 0x0abb_e2e1;
+/// A byte of the engine's, new every frame: its bit 5 says that the camera of the photo mode is open.
+const PHOTO_MODE_FLAGS: usize = 0x0a02_cf1c;
+const PHOTO_MODE_BIT: u8 = 0x20;
 const SYS_PAUSE: usize = 0x0744_6278;
 const EXTRA_PAUSE: usize = 0x0745_3ed0;
 const UI_MODAL_MGR: usize = 0x09e2_4df8;
@@ -1081,6 +1084,15 @@ pub(crate) fn wheel_at(base: usize) -> bool {
         }
         hud_comp_visible(base, entries, count, HUD_QUICK_SELECT)
     }
+}
+
+/// Whether the camera of the photo mode is open.
+///
+/// # Safety
+/// `base` is the mapped title image.
+pub(crate) unsafe fn photo_mode(base: usize) -> bool {
+    // SAFETY: a byte of the image's data (the caller).
+    unsafe { ((base + PHOTO_MODE_FLAGS) as *const u8).read_volatile() & PHOTO_MODE_BIT != 0 }
 }
 
 /// The title is paused, by its own flags or its pause menu, or shows its map, with somebody playing.

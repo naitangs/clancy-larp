@@ -60,6 +60,8 @@ fn run() -> Result<(), String> {
             "--rdna2" => card = Card { nvidia: false, amd: true, rdna2: true, rdna3: false, lanes: 64, ..card },
             "--rdna3" => card = Card { nvidia: false, amd: true, rdna2: false, rdna3: true, lanes: 64, ..card },
             "--other" => card = Card { nvidia: false, amd: false, rdna2: false, rdna3: false, lanes: 32, ..card },
+            // (AMD's later cards with the clean-up of the RX 6000 kind, on trial.)
+            "--cleaned" => clancy_native_pack::set_cleaned(true),
             "--no-rays" => card.rays = false,
             _ => files.push(a),
         }

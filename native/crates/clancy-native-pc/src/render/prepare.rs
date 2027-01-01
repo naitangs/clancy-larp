@@ -895,7 +895,7 @@ fn each_while(n: usize, threads: usize, may: &(dyn Fn(usize) -> bool + Sync), lo
                 done.fetch_add(1, Relaxed);
             }
         };
-        let all: Vec<_> = (0..threads.max(1)).map(|thread| s.spawn(move || work(thread))).collect();
+        let all: Vec<_> = (0..threads.max(1)).map(|thread| driver::pipeline_worker_builder().spawn_scoped(s, move || work(thread)).expect("a thread for pipelines")).collect();
         while all.iter().any(|t| !t.is_finished()) {
             if !look(done.load(Relaxed)) {
                 goes_on.store(false, Relaxed);

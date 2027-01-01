@@ -315,6 +315,11 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::rename(&new, path)
 }
 
+/// Whether one of our windows is in front.
+pub(crate) fn in_front() -> bool {
+    look::our_window().is_some()
+}
+
 /// What the menu calls the benchmark's goal `i`: a key of the texts.
 pub(super) fn bench_goal(i: usize) -> &'static str {
     look::studio::GOALS[i % look::studio::GOALS.len()]

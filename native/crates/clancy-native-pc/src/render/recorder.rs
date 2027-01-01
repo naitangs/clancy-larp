@@ -31,7 +31,7 @@ use super::fast::{Map, Rows};
 use super::kept::Kept;
 use super::clock;
 use super::crash;
-use super::layouts::{Bound, Range, Tracker};
+use super::layouts::{self, Bound, Range, Tracker};
 use super::listing;
 use super::many;
 use super::pipelines::{Made, Rectangles};
@@ -100,8 +100,18 @@ impl Inbox {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).extend(said);
         self.1.store(true, Release);
     }
+    /// Those that wait in the engine's block at `b`.
+    ///
+    /// # Safety
+    /// As [`waiting`].
+    pub(crate) unsafe fn put_waiting(&self, b: usize) {
+        // SAFETY: the caller's.
+        unsafe { waiting(b, &mut self.0.lock().unwrap_or_else(|e| e.into_inner())) };
+        self.1.store(true, Release);
+    }
     fn take(&self, said: &mut Vec<Said>) {
-        if self.1.swap(false, Acquire) {
+        // (Asked first: to exchange it takes the line from whoever has it, before every draw.)
+        if self.1.load(Relaxed) && self.1.swap(false, Acquire) {
             said.append(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()));
         }
     }
@@ -1404,6 +1414,9 @@ impl Recorder {
             if sums_exposure(self.hashes()[0]) || waits_for_blocks(self.hashes(), true) {
                 self.tracker.memory();
             }
+            if indirect.is_none() {
+                self.mark_depth_full_overwrite(pipe, groups);
+            }
             self.tracker.emit(&list);
             let role = self.role();
             if role == Some(Role::Misses) && self.misses_nothing(pipe) {
@@ -1460,6 +1473,53 @@ impl Recorder {
             }
             self.smooth(pipe);
         }
+    }
+
+    /// Marks depth/stencil twin planes overwritten in full by this dispatch so the preceding copy is skipped.
+    ///
+    /// # Safety
+    /// As [`Self::dispatch`], called right before emitting barriers.
+    #[inline]
+    unsafe fn mark_depth_full_overwrite(&mut self, pipe: Pipe, groups: [u32; 3]) {
+        let Some(whole) = self.hashes()[0].and_then(layouts::full_overwrite) else { return };
+        if layouts::force_all_copies() {
+            return;
+        }
+        // SAFETY: the caller's.
+        let Some(within) = (unsafe { self.overwrite_bounds(pipe, groups, &whole) }) else { return };
+        let mut found: Vec<(Arc<Tex>, [bool; 2])> = Vec::with_capacity(whole.entries.len());
+        for &entry in whole.entries {
+            // SAFETY: the caller's.
+            let Some(Says::Unordered { resource, desc }) = (unsafe { self.says(pipe, 1, entry) }) else { continue };
+            let Some(tex) = self.r.textures.get(resource.object).filter(|t| t.twins[0].is_some()) else { continue };
+            let Some((_, part)) = tex.view(desc.as_ref(), true) else { continue };
+            if u64::from(within[0]) < tex.title.width || within[1] < tex.title.height || part.plane > 1 {
+                continue;
+            }
+            let idx = found.iter().position(|f| f.0.id == tex.id).unwrap_or_else(|| {
+                found.push((tex, [false; 2]));
+                found.len() - 1
+            });
+            found[idx].1[part.plane as usize] = true;
+        }
+        for (tex, planes) in found {
+            self.tracker.mark_full_overwrite(&tex, planes);
+        }
+    }
+
+    /// Returns the `[width, height]` fully covered by `groups` and optional CBV bounds.
+    ///
+    /// # Safety
+    /// As [`Self::mark_depth_full_overwrite`].
+    unsafe fn overwrite_bounds(&mut self, pipe: Pipe, groups: [u32; 3], whole: &layouts::FullOverwrite) -> Option<[u32; 2]> {
+        let covers = [0, 1].map(|n| groups[n].saturating_mul(whole.texels));
+        let Some(entry) = whole.within else { return Some(covers) };
+        // SAFETY: the caller's.
+        let (address, bytes) = unsafe { self.bytes_said(pipe, 1, entry) }?;
+        let space = &self.r.space;
+        let mut raw = [[0u8; 4]; 2];
+        let readable = bytes >= 8 && (space.in_arena(address) || space.is_shown(address)) && super::files::copied(address, raw.as_flattened_mut());
+        readable.then(|| [0, 1].map(|n| covers[n].min(u32::from_le_bytes(raw[n]))))
     }
 
     /// The work of a draw begins: into these targets, and by these programs if that is asked for.
@@ -1825,10 +1885,11 @@ impl Recorder {
                 self.fixed.blend = Some(blend);
                 list.OMSetBlendFactor(Some(&blend.map(f32::from_bits)));
             }
-            let stencil: u32 = ctx!(self, at::STENCIL);
+            // (The byte the card takes: what else is in the word may change without it.)
+            let stencil = ctx!(self, at::STENCIL, u32) & 0xff;
             if self.fixed.stencil != Some(stencil) {
                 self.fixed.stencil = Some(stencil);
-                list.OMSetStencilRef(stencil & 0xff);
+                list.OMSetStencilRef(stencil);
             }
             let bounds = r.engine.depth_bounds(self.ctx).map(f32::to_bits);
             if self.fixed.bounds != Some(bounds) {
@@ -1838,7 +1899,10 @@ impl Recorder {
             if let Work::Groups { .. } | Work::Indirect { kind: 3, .. } = work {
                 return Some(work);
             }
-            self.vertex_buffers(list);
+            // (A program that takes its corners out of buffers by itself has no use for what is bound besides.)
+            if made.plan.inputs {
+                self.vertex_buffers(list);
+            }
             let topology: u8 = ctx!(self, at::TOPOLOGY);
             let (card, work) = match (topology, work) {
                 (engine::RECTANGLES, w) => (4, rectangles(made.rectangles, w).or_else(|| why(&r, "rectangles drawn in a way we cannot"))?),
@@ -1911,14 +1975,12 @@ impl Recorder {
             };
             n += 1;
         }
-        if self.vertices != views[..n] {
+        // (What lies in places behind them is not read, and with none the list keeps what it has.)
+        if n != 0 && self.vertices != views[..n] {
             self.vertices.clear();
             self.vertices.extend_from_slice(&views[..n]);
-            // (What lies in places behind them is not read.)
-            if n != 0 {
-                // SAFETY: views on our stack.
-                unsafe { list.IASetVertexBuffers(0, Some(&views[..n])) };
-            }
+            // SAFETY: views on our stack.
+            unsafe { list.IASetVertexBuffers(0, Some(&views[..n])) };
         }
     }
 

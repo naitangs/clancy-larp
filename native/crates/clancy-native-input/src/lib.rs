@@ -279,6 +279,12 @@ pub fn paused() -> bool {
     HOST.get().is_some_and(|host| unsafe { mouselook::paused(host.image.base()) })
 }
 
+/// Whether the camera of the game's photo mode is open.
+pub fn photo_mode() -> bool {
+    // SAFETY: the program this library was installed in.
+    HOST.get().is_some_and(|host| unsafe { mouselook::photo_mode(host.image.base()) })
+}
+
 /// Whether somebody presses something this very moment, whatever the frames do. (While they go on, [`untouched_for`] says it.)
 pub fn stirs() -> bool {
     frame::stirs()

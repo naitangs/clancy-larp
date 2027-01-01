@@ -102,6 +102,24 @@ fn half(h: u16) -> f32 {
 }
 
 #[test]
+fn retiring_textures_are_rejected_by_ray_reconstruction() {
+    let gpu = Gpu::software();
+    let all = Textures::new(&gpu.device).unwrap();
+    let [colour, facing, head_on] = [0x100usize, 0x200, 0x300].map(|o| Arc::downgrade(&made(&all, o, SIZE, 28, 5)));
+    let (depth, vectors) = (made(&all, 0x400, SIZE, 20, 2), made(&all, 0x500, SIZE, 34, 5));
+    let mut told = Told::default();
+    told.surfaces.push_back(Surfaces { frame: 100, depth: depth.id, size: SIZE, textures: [colour, facing.clone(), head_on] });
+    let wanted = Wanted { render: SIZE, jitter: [0.0; 2], depth: &depth, vectors: &vectors, hdr: true, vectors_at_output: false };
+    let why = |told: &Told| look(told, &wanted, 101, false).err().unwrap_or_default();
+    assert!(why(&told).contains("camera"), "active surfaces should be accepted");
+
+    // Replacing the object at a new size retires the old texture while keeping it alive for in-flight lists.
+    made(&all, 0x200, [64, 64], 28, 5);
+    assert!(facing.upgrade().is_some());
+    assert!(why(&told).contains("surfaces are gone"));
+}
+
+#[test]
 fn what_was_told_becomes_the_guides_of_the_picture_it_fits() {
     let Some(gpu) = Gpu::get() else { return };
     let all = Textures::new(&gpu.device).unwrap();

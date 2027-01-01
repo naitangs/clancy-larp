@@ -859,6 +859,21 @@ impl Module {
         }
     }
 
+    /// The pack's own clean-up ([`lean`]) behind [`Self::optimise_for`]; `narrow` with what it does to addresses and wrapped sums, `skips` as in
+    /// [`Self::optimise_lean`]. It leaves new negations on branches, so on AMD's (`amd`) every branch is put on the plain condition once more.
+    pub(crate) fn clean_up_for(&mut self, skips: bool, narrow: bool, amd: bool) {
+        self.optimise_lean(u32::MAX, skips);
+        self.lean_divide();
+        if narrow {
+            self.drop_idle_wraps();
+            self.share_address_bounds();
+            self.lean_wraps_as_max();
+        }
+        if amd && self.branch_on_plain_conditions() {
+            self.optimise_in(DEAD, false);
+        }
+    }
+
     /// Exchanges the targets of a branch on a negated condition, once per negation, and says
     /// whether any was. Edges and so the joins' predecessors stay as they are.
     fn branch_on_plain_conditions(&mut self) -> bool {
@@ -4231,6 +4246,34 @@ mod tests {
             m.optimise_for(passes, false, amd);
             assert!(!matches!(m.blocks[head].term, Some(Term::CondBr(c, ..)) if c == cond), "{passes} {amd}");
         }
+    }
+
+    /// The clean-up shortens `select c, false, true` to a negation, behind the pass that takes those off the branches. In the title's
+    /// `CS_ShadowTileClassify` (`9991e29feaa26e3e`) an RX 6600's driver then took the wrong side: no sunlight anywhere.
+    #[test]
+    fn amd_branches_are_on_the_plain_condition_behind_the_clean_up_too() {
+        let branch = |amd: bool| {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let (b, i32t, void) = (s.entry, s.t.i32, s.t.void);
+            let uav = s.root_uav_handle(0);
+            let zero = s.m.i32(0);
+            let x = s.op(b, "threadId.i32", Attr::ReadNone, i32t, 93, &[zero]);
+            let cond = s.m.cmp(b, pred::NE, x, zero);
+            let (yes, no) = (s.m.bool(true), s.m.bool(false));
+            let not = s.m.select(b, cond, no, yes);
+            let [held, other] = [(); 2].map(|_| s.m.new_block());
+            s.m.terminate(b, Term::CondBr(not, other, held));
+            for (block, value) in [(held, 7), (other, 9)] {
+                let (at, v, u, mask, align) = (s.m.i32(0), s.m.i32(value), s.m.undef(i32t), s.m.i8(1), s.m.i32(4));
+                s.op(block, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, at, u, v, u, u, u, mask, align]);
+                s.m.terminate(block, Term::Ret);
+            }
+            s.m.clean_up_for(true, true, amd);
+            let Some(Term::CondBr(c, t, f)) = s.m.blocks[b].term else { panic!("no branch") };
+            (s.m.negated(c).is_some(), (t, f) == (held, other), (t, f) == (other, held))
+        };
+        assert_eq!(branch(false), (true, false, true), "another host's keeps the negation");
+        assert_eq!(branch(true), (false, true, false));
     }
 
     #[test]

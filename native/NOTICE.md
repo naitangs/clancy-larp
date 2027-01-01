@@ -824,6 +824,7 @@ switches are those of today).
 - From Mandy by OreoFR (GPL-3.0-or-later; `crates/leonida-loader/src/title_faults.rs` at `aced9d161`). There: `slot` and `names` after KittenSX (`known_faults.rs`),
   `nameless` after Darner by way of LarpSandwich Native (MochaMishu) and Tequila, `part` after PengVIn by way of Suspect Native (DKSus17) and Tequila, `collector`
   and `helper` after larpcity/larp 1.4.1 and WingVIn, all GPL-3.0-or-later.
+- `dirt` and `look` (a vehicle without the part with its items): from Mandy (GPL-3.0-or-later; `8aa5ec8e3`, `56024e93f`).
 
 `crates/clancy-native-pc/src/engine/unheld.rs` (a search without end in the last job of a view):
 - From Mandy by OreoFR (GPL-3.0-or-later; `b15a15056`), after Fidelity's `heap_events.rs`, by way of Hustler AMD (GPL-3.0-or-later).
@@ -849,3 +850,47 @@ switches are those of today).
 
 `crates/clancy-native-pc/src/render/programs.rs` (`InTurn`: plants thrown up in a field and the lamps' shadows of power cables drawn in turn on RX 7000 cards):
 - From Mandy by OreoFR (GPL-3.0-or-later; `74ead144d`, `6fb4b75af`), after Coroq (`020ea0c9`) and larp (`85004632c`, gamingwithhomie, after BoogieWoogie23, Sauce and RYUKI; which draws wait is Hustler AMD's count).
+
+
+`crates/clancy-native-pc/src/engine/water_clock.rs` (small water goes on by the time a frame took):
+- After Xiaohu 4.2.0 (larpxiaohu, GPL-3.0-or-later; `2cd9da2`, `engine/water_clock.rs`), by way of Mandy by OreoFR (GPL-3.0-or-later; `762c88a6f`): the three calls and the step. Written anew.
+
+
+`crates/clancy-native-pc/src/render/submit.rs` (`Signals`: a word the card writes wakes who follows the queues), `src/system/streamed.rs` (`Kept`: what came back last goes last) and `src/render/pipelines.rs` (a finished pipeline is listed before its waiters are woken), with their tests:
+- From Mandy by OreoFR (GPL-3.0-or-later; `1609d4fdf`, `5ea9ace99`, `bb95fe4e7`).
+
+
+`crates/clancy-native-formats/src/texture.rs` (the small levels of a texture are copied in runs: `walk`, `copy_runs`), with its test:
+- From Mandy by OreoFR (GPL-3.0-or-later; `e316f6294`).
+
+
+`pack/crates/clancy-native-shader/src/emit/mod.rs` (`set_tidy`), `shader.rs`, `bitcode/opt.rs` (`clean_up_for`) and `pack/crates/clancy-native-pack/src/lib.rs` (`Card::tidied`): the pack's clean-up stage for AMD's RX 6000 cards too:
+- From TrustNo1/Darner (GPL-3.0-or-later; `b91b513a`, PR #1401).
+
+
+`crates/clancy-native-sound/src/endpoint.rs` (`Breaks`), `crates/clancy-native-formats/src/xma.rs` (bits read eight bytes at once, `pcm`, `pcm_sse2`), `crates/clancy-native-pc/src/render/transfer.rs` (`Uploads::take` outside the lock) and `recorder.rs`, `hooks.rs`, `plan.rs` (vertex buffers only for programs that read them, barriers straight into the inbox):
+- From Mandy by OreoFR (GPL-3.0-or-later; `5de450f92`, `b59ebd0b9`, `bf9cc3889`, `fc29ba4b7`); the output in 16 bits eight samples at a time after VODKA by skuza (GPL-3.0-or-later; `fcffdc1`).
+
+
+`pack/crates/clancy-native-shader/src/emit/by_hash.rs` (`CABLES`: a power cable keeps all of its pixels) and `by_hash/code.rs` ("the overhead cables' sun shadows"), with their tests:
+- From Mandy by OreoFR (GPL-3.0-or-later; `f6e329b8f`, `4fc9fdc39`); the noise that takes a thin cable's pixels away after WingVIn 0.1.17 (`246e034a`, GPL-3.0-or-later).
+
+
+`crates/clancy-native-pc/src/render/behind.rs` and its row in F10 (frame limit in the background), `src/screenshot.rs` (the names of screenshots) and `src/panels/overlay/look.rs` (`End`: the figures in the middle), with their texts:
+- From TrustNo1/Darner (GPL-3.0-or-later; `c97ee726`, `5942d006`, `e775e489`).
+
+
+`crates/clancy-native-pc/src/engine/photo_mode.rs`, `crates/clancy-native-input/src/mouselook.rs` (`photo_mode`), `panels/mod.rs` (`hidden_for_a_photo`) and `render/canvas.rs` (`beside`): shadows, reflections and panels in the game's photo mode:
+- From Tequila by recompdev, by Jorge (GPL-3.0-or-later; `49cf3d80`, `57185419`, `f88df93c`).
+
+
+`crates/clancy-native-input/src/impulse/guns` and `impulse/mod.rs`, `vibration.rs` (gunfire, aiming and driving on an Xbox pad's triggers), with their rows in F10 and their texts:
+- From TrustNo1/Darner, by ywyw2811 and trustno1-coder (GPL-3.0-or-later; `ef0cf67c`, `fcb7af29`, `ef6aed37`, `a6980324`, `1137e48d`).
+
+
+`crates/clancy-native-pc/src/render/slow.rs` (`freed`: memory of the card's goes back on a thread of its own):
+- From Mandy by OreoFR (GPL-3.0-or-later; `4a09fed13`, `73c903dde`).
+
+
+`crates/clancy-native-loader/src/title_faults.rs` (`gone`, `junction`), `crates/clancy-native-pc/src/engine/wheel_contacts.rs` and `drawn_beside.rs`:
+- From Mandy by OreoFR (GPL-3.0-or-later; `d12057681`, `29c90f52c`, `ac613d16b`), which has them after Tequila by recompdev (GPL-3.0-or-later; `2bbae26c` by Elinchi, `eee046ad` and `173a6399` by napfkuchen1, `340a3b4c` by r3d).

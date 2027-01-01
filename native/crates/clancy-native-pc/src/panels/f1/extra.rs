@@ -205,6 +205,41 @@ const VIBRATION_STRENGTHS: &[(&str, &str)] = &[
     ("0", "0%"),
 ];
 
+/// The added trigger feedback options use 10-percentage-point menu steps.
+const VIBRATION_FEEDBACK_STEPS: &[(&str, &str)] = &[
+    ("100", "100%"), ("90", "90%"), ("80", "80%"), ("70", "70%"), ("60", "60%"), ("50", "50%"), ("40", "40%"), ("30", "30%"), ("20", "20%"), ("10", "10%"), ("0", "0%"),
+];
+
+/// Preserve the exact saved percentage if it was set outside the menu.
+pub(super) fn feedback_strength_value(o: &Start) -> Option<f32> {
+    if o.values == VIBRATION_FEEDBACK_STEPS {
+        clancy_native_input::vibration::strength_value(o.key)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn trigger_feedback_menu_uses_ten_percent_steps() {
+    for key in [
+        "vibration_gunfire_strength", "vibration_gunfire_duration", "vibration_aim_strength", "vibration_vehicle_strength", "vibration_driving_strength",
+    ] {
+        let row = STARTS.iter().find(|o| o.key == key).unwrap();
+        assert_eq!(row.values.len(), 11);
+        for (i, (value, label)) in row.values.iter().enumerate() {
+            let expected = 100 - i * 10;
+            assert_eq!(value.parse::<usize>().unwrap(), expected);
+            assert_eq!(*label, format!("{expected}%"));
+        }
+        assert_eq!(row.values[default_of(row)].0.parse::<f32>().unwrap(),
+            clancy_native_input::vibration::strength_default(key).unwrap());
+    }
+    for key in ["vibration_strength", "trigger_vibration_strength"] {
+        assert_eq!(STARTS.iter().find(|o| o.key == key).unwrap().values.len(), 101);
+    }
+}
+
 /// The step keys' steps: 5 % (the default) first.
 const STRENGTH_STEPS: &[(&str, &str)] = &[("5", "5%"), ("1", "1%"), ("2", "2%"), ("10", "10%"), ("20", "20%"), ("25", "25%")];
 
@@ -280,6 +315,11 @@ pub(super) const STARTS: &[Start] = &[
     // switches of what makes the pads vibrate (`gameinput::vibration`).
     Start { key: "vibration_strength", store: Store::Controls, values: VIBRATION_STRENGTHS, first: None },
     Start { key: "trigger_vibration_strength", store: Store::Controls, values: VIBRATION_STRENGTHS, first: None },
+    Start { key: "vibration_gunfire_strength", store: Store::Controls, values: VIBRATION_FEEDBACK_STEPS, first: None },
+    Start { key: "vibration_gunfire_duration", store: Store::Controls, values: VIBRATION_FEEDBACK_STEPS, first: None },
+    Start { key: "vibration_aim_strength", store: Store::Controls, values: VIBRATION_FEEDBACK_STEPS, first: None },
+    Start { key: "vibration_vehicle_strength", store: Store::Controls, values: VIBRATION_FEEDBACK_STEPS, first: None },
+    Start { key: "vibration_driving_strength", store: Store::Controls, values: VIBRATION_FEEDBACK_STEPS, first: None },
     Start { key: "vibration_game", store: Store::Controls, values: ON_OFF, first: None },
     Start { key: "vibration_braking", store: Store::Controls, values: ON_OFF, first: None },
     Start { key: "vibration_traction", store: Store::Controls, values: ON_OFF, first: None },
@@ -287,6 +327,7 @@ pub(super) const STARTS: &[Start] = &[
     Start { key: "vibration_damage", store: Store::Controls, values: ON_OFF, first: None },
     Start { key: "vibration_crashes", store: Store::Controls, values: ON_OFF, first: None },
     Start { key: "vibration_landings", store: Store::Controls, values: ON_OFF, first: None },
+    Start { key: "vibration_gunfire", store: Store::Controls, values: OFF_ON, first: None },
     Start { key: "wheel_invert", store: Store::Controls, values: OFF_ON, first: Some("CLANCY_WHEEL_SCROLL_INVERT") },
     // No stick acceleration for mouse (live): `crate::mousehook::linearlook`.
     Start { key: "mouse_linear_look", store: Store::Controls, values: ON_OFF, first: Some("CLANCY_MOUSE_LINEAR_LOOK") },
@@ -449,8 +490,10 @@ pub(super) const STARTS: &[Start] = &[
         store: Store::Menu,
         values: &[
             ("top-left", "look.corner.top_left"),
+            ("top-center", "look.corner.top_center"),
             ("top-right", "look.corner.top_right"),
             ("bottom-left", "look.corner.bottom_left"),
+            ("bottom-center", "look.corner.bottom_center"),
             ("bottom-right", "look.corner.bottom_right"),
         ],
         first: Some("CLANCY_PANEL_CORNER"),
@@ -638,7 +681,11 @@ pub(super) const STARTS: &[Start] = &[
     // The small window while the picture waits for shaders (`crate::panels::building`).
     // The game is silent while another window is in front (`clancy_native_sound::quiet_behind`).
     Start { key: "quiet_behind", store: Store::Menu, values: OFF_ON, first: None },
+    // Fewer frames while another window is in front (`crate::render::behind`).
+    Start { key: "fps_behind", store: Store::Menu, values: &[("0", "menu.choice.off"), ("60", "60 FPS"), ("30", "30 FPS")], first: None },
     Start { key: "building_notice", store: Store::Menu, values: SHOWN_HIDDEN, first: None },
+    // What holds the game back (`crate::panels::warns`).
+    Start { key: "perf_warnings", store: Store::Menu, values: SHOWN_HIDDEN, first: None },
     Start { key: "cutscene_gate", store: Store::Menu, values: OFF_ON, first: Some("CLANCY_CUTSCENE_GATE") },
     Start { key: "force_mfg_rtx40", store: Store::Menu, values: OFF_ON, first: Some("CLANCY_FORCE_MFG_RTX40") },
     Start { key: "what_limits_fps", store: Store::Menu, values: OFF_ON, first: Some("CLANCY_ADVISOR") },
@@ -977,9 +1024,27 @@ fn vibration_now(o: &Start, key: &str) -> usize {
     use crate::panels::f1::base::modules::gameinput::vibration;
     let _ = mouse::look_sensitivity(); // reads controls.ini the first time
     match vibration::source_of(key) {
-        Some(source) => usize::from(!vibration::on(source)),
-        None if key == vibration::TRIGGER_KEY => nearest(o, vibration::trigger_strength()),
-        None => nearest(o, vibration::strength()),
+        Some(source) => vibration_switch_index(o.values, vibration::on(source)),
+        None => nearest(o, vibration::strength_value(key).unwrap_or_else(vibration::strength)),
+    }
+}
+
+/// Look up the value rather than assuming that every switch is ordered On, Off.
+fn vibration_switch_index(values: &[(&str, &str)], on: bool) -> usize {
+    let value = if on { "1" } else { "0" };
+    values.iter().position(|(v, _)| *v == value).unwrap_or(0)
+}
+
+#[cfg(test)]
+#[test]
+fn vibration_switch_indices_follow_the_row_order() {
+    for (choices, off, on) in [(OFF_ON, 0, 1), (ON_OFF, 1, 0)] {
+        assert_eq!(vibration_switch_index(choices, false), off);
+        assert_eq!(vibration_switch_index(choices, true), on);
+        let next = (vibration_switch_index(choices, false) + 1) % choices.len();
+        assert_eq!(choices[next].0, "1");
+        let next = (vibration_switch_index(choices, true) + 1) % choices.len();
+        assert_eq!(choices[next].0, "0");
     }
 }
 
@@ -997,8 +1062,14 @@ fn nearest(o: &Start, now: f32) -> usize {
 
 /// The value an option has when the file has none: the first, but for the panels' size, whose
 /// default (100 %) is in the middle so that smaller sizes come before it.
-fn default_of(o: &Start) -> usize {
-    if o.key == "panel_scale" { o.values.iter().position(|(v, _)| *v == "100").unwrap_or(0) } else { 0 }
+pub(super) fn default_of(o: &Start) -> usize {
+    if let Some(default) = clancy_native_input::vibration::strength_default(o.key) {
+        nearest(o, default)
+    } else if o.key == "panel_scale" {
+        o.values.iter().position(|(v, _)| *v == "100").unwrap_or(0)
+    } else {
+        0
+    }
 }
 
 /// Whether what goes first (the environment, the command line) fixes the option.
@@ -1162,7 +1233,9 @@ pub(super) const LIVE_ROWS: &[&str] = &[
     "view_notice",
     "view_key",
     "quiet_behind",
+    "fps_behind",
     "building_notice",
+    "perf_warnings",
     "pace",
     "screenshot_folder",
     "pause_idle",
@@ -1370,6 +1443,10 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         crate::engine::cutscene_bars::show(value == "1");
         return;
     }
+    if o.key == "perf_warnings" {
+        crate::panels::warns::tell(value == "1");
+        return;
+    }
     if o.key == "building_notice" {
         crate::panels::building::tell(value == "1");
         return;
@@ -1380,6 +1457,10 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     }
     if o.key == "view_key" {
         crate::settings::let_f7(value == "1");
+        return;
+    }
+    if o.key == "fps_behind" {
+        crate::render::behind::limit(value.parse().ok());
         return;
     }
     if o.key == "quiet_behind" {

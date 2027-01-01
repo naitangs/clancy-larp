@@ -8,10 +8,10 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{
-    AtomicU8, AtomicU32, AtomicU64,
+    AtomicBool, AtomicU8, AtomicU32, AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed},
 };
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -196,6 +196,8 @@ pub(crate) struct Tex {
     /// How the title lays it out in its memory (`D3D12_TEXTURE_LAYOUT`, its own numbers and all).
     pub(crate) laid: u32,
     pub(super) used: stale::Used,
+    /// Set when the texture is retired or put to sleep so consumers do not start new work with it.
+    retiring: AtomicBool,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -213,6 +215,11 @@ fn twin_format(format: u32, plane: u32) -> u32 {
 }
 
 impl Tex {
+    /// Upgrades a weak texture reference only if it has not been retired or put to sleep.
+    pub(super) fn active(weak: &Weak<Tex>) -> Option<Arc<Tex>> {
+        weak.upgrade().filter(|t| !t.retiring.load(Relaxed))
+    }
+
     /// Something is written into it or copied out of it from here on ([`stale`]).
     #[inline]
     pub(super) fn touch(&self) {
@@ -485,12 +492,70 @@ struct Asleep {
     out: bool,
 }
 
+const TEXTURE_SHARDS: usize = 32;
+
+#[repr(align(64))]
+struct TextureShard(RwLock<Map<usize, Arc<Tex>>>);
+
+impl Default for TextureShard {
+    fn default() -> Self {
+        Self(RwLock::default())
+    }
+}
+
+/// Cache-line-aligned sharded map of live textures keyed by title object address.
+struct ShardedTextures {
+    shards: [TextureShard; TEXTURE_SHARDS],
+}
+
+impl Default for ShardedTextures {
+    fn default() -> Self {
+        Self { shards: std::array::from_fn(|_| TextureShard::default()) }
+    }
+}
+
+impl ShardedTextures {
+    #[inline]
+    fn shard(&self, object: usize) -> &RwLock<Map<usize, Arc<Tex>>> {
+        let idx = ((object as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59) as usize;
+        &self.shards[idx & (TEXTURE_SHARDS - 1)].0
+    }
+
+    #[inline]
+    fn get(&self, object: usize) -> Option<Arc<Tex>> {
+        self.shard(object).read().unwrap_or_else(|e| e.into_inner()).get(&object).cloned()
+    }
+
+    fn snapshot(&self) -> Vec<(usize, Arc<Tex>)> {
+        let mut out = Vec::new();
+        for shard in &self.shards {
+            let map = shard.0.read().unwrap_or_else(|e| e.into_inner());
+            out.extend(map.iter().map(|(&o, t)| (o, t.clone())));
+        }
+        out
+    }
+
+    fn total_bytes(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| s.0.read().unwrap_or_else(|e| e.into_inner()).values().map(|t| t.bytes).sum::<u64>())
+            .sum()
+    }
+
+    fn count_and_bytes(&self) -> (usize, u64) {
+        self.shards.iter().fold((0usize, 0u64), |(count, bytes), s| {
+            let map = s.0.read().unwrap_or_else(|e| e.into_inner());
+            map.values().fold((count, bytes), |(c, b), t| (c + 1, b + t.bytes))
+        })
+    }
+}
+
 type StandsIn = dyn Fn(usize, Arc<Tex>) + Send + Sync;
 
 /// See the module.
 pub(crate) struct Textures {
     cards: Cards,
-    by_object: RwLock<Map<usize, Arc<Tex>>>,
+    by_object: ShardedTextures,
     /// Objects of textures the card writes, by the address of their memory: the last that was made there.
     targets: RwLock<Map<u64, usize>>,
     /// Objects of textures that are only copied into, by the address of their memory or their handle.
@@ -557,7 +622,7 @@ impl Textures {
         });
         Ok(Textures {
             cards: Cards { stand_in, one_queue: false, device: device.cast().map_err(err("the device is no ID3D12Device10"))? },
-            by_object: RwLock::default(),
+            by_object: ShardedTextures::default(),
             targets: RwLock::default(),
             copied: RwLock::default(),
             next: AtomicU32::new(1),
@@ -657,6 +722,7 @@ impl Textures {
             in_place: None,
             laid: t.laid,
             used: stale::Used::now(),
+            retiring: AtomicBool::new(false),
         }
     }
 
@@ -715,11 +781,12 @@ impl Textures {
     pub(super) fn sleeps(&self, object: usize, t: &Arc<Tex>, last: u32, beside: Arc<Tex>) {
         {
             let mut asleep = self.asleep.lock().unwrap_or_else(|e| e.into_inner());
-            let mut all = self.by_object.write().unwrap_or_else(|e| e.into_inner());
+            let mut all = self.by_object.shard(object).write().unwrap_or_else(|e| e.into_inner());
             if t.used.last() != last || all.get(&object).is_none_or(|its| its.id != t.id) {
                 return;
             }
             all.remove(&object);
+            t.retiring.store(true, Relaxed);
             asleep.insert(object, Asleep { tex: t.clone(), last, since: self.frame.load(Relaxed), out: false });
         }
         self.counts.sleeps.fetch_add(1, Relaxed);
@@ -746,7 +813,8 @@ impl Textures {
             return None;
         }
         let t = asleep.remove(&object)?.tex;
-        self.by_object.write().unwrap_or_else(|e| e.into_inner()).insert(object, t.clone());
+        t.retiring.store(false, Relaxed);
+        self.by_object.shard(object).write().unwrap_or_else(|e| e.into_inner()).insert(object, t.clone());
         self.counts.awake.fetch_add(1, Relaxed);
         self.counts.bytes.fetch_add(t.bytes, Relaxed);
         Some(t)
@@ -852,7 +920,7 @@ impl Textures {
                 let _ = unsafe { r.SetName(&name) };
             }
         }
-        Ok(Tex { resource, near: near(flags), id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twins, bytes: all, in_place: None, laid: 0, used: stale::Used::now() })
+        Ok(Tex { resource, near: near(flags), id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twins, bytes: all, in_place: None, laid: 0, used: stale::Used::now(), retiring: AtomicBool::new(false) })
     }
 
     /// `one`: everything that uses these textures runs on the graphics queue. Targets and depth then rest in its own layout ([`Tex::near`]): on an
@@ -902,7 +970,7 @@ impl Textures {
     pub(crate) fn of(&self, object: usize, words: &[u32; 14]) -> Option<Arc<Tex>> {
         let shape = Shape::of(words);
         let there = |all: &Map<usize, Arc<Tex>>| all.get(&object).filter(|t| t.fits(&shape)).cloned();
-        let known = there(&self.by_object.read().unwrap_or_else(|e| e.into_inner()));
+        let known = there(&self.by_object.shard(object).read().unwrap_or_else(|e| e.into_inner()));
         if known.is_some() {
             return known;
         }
@@ -919,7 +987,7 @@ impl Textures {
                 #[cfg(test)]
                 tests::MEANWHILE.take().into_iter().for_each(|f| f());
                 let before = {
-                    let mut all = self.by_object.write().unwrap_or_else(|e| e.into_inner());
+                    let mut all = self.by_object.shard(object).write().unwrap_or_else(|e| e.into_inner());
                     if let Some(first) = there(&all) {
                         // (Nobody has seen this one.)
                         self.counts.given_up.fetch_add(t.bytes, Relaxed);
@@ -986,7 +1054,7 @@ impl Textures {
 
     /// Texture `id` is an object's no longer: it goes as said above. (The object may have another by now.)
     fn released(&self, object: usize, id: u32) {
-        let mut all = self.by_object.write().unwrap_or_else(|e| e.into_inner());
+        let mut all = self.by_object.shard(object).write().unwrap_or_else(|e| e.into_inner());
         if all.get(&object).is_some_and(|t| t.id == id)
             && let Some(t) = all.remove(&object)
         {
@@ -1022,6 +1090,7 @@ impl Textures {
     }
 
     fn retire(&self, t: Arc<Tex>) {
+        t.retiring.store(true, Relaxed);
         if let Some(p) = &t.in_place {
             // (Nobody reads it there any more, and by the frame's end the memory may be somebody else's.)
             self.wrote.lock().unwrap_or_else(|e| e.into_inner()).retain(|o| o.id != t.id);
@@ -1099,7 +1168,7 @@ impl Textures {
     /// The texture of an object, if it has one.
     #[inline]
     pub(crate) fn get(&self, object: usize) -> Option<Arc<Tex>> {
-        self.by_object.read().unwrap_or_else(|e| e.into_inner()).get(&object).cloned()
+        self.by_object.get(object)
     }
 
     /// A texture in memory at `address` is ours because something is copied into it.
@@ -1128,7 +1197,9 @@ impl Textures {
         self.waiting.fetch_sub(done.iter().filter(|g| !g.held).map(|g| g.tex.bytes).sum(), Relaxed);
         self.tell_of_many(done.iter().map(|g| g.tex.bytes).sum());
         // (Freed outside the lock.)
-        drop(done);
+        if !done.is_empty() {
+            super::slow::freed(done);
+        }
         if let Some(now) = stale::frame() {
             self.put_behind(now);
         }
@@ -1189,17 +1260,17 @@ impl Textures {
 
     /// Every texture there is, for the debug view.
     pub(crate) fn all(&self) -> Vec<(usize, Arc<Tex>)> {
-        self.by_object.read().unwrap_or_else(|e| e.into_inner()).iter().map(|(&o, t)| (o, t.clone())).collect()
+        self.by_object.snapshot()
     }
 
     /// The bytes of those that are there.
     pub(super) fn bytes_there(&self) -> u64 {
-        self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().map(|t| t.bytes).sum()
+        self.by_object.total_bytes()
     }
 
     pub(crate) fn line(&self) -> String {
         let c = &self.counts;
-        let (there, bytes) = self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().fold((0, 0), |(n, all), t| (n + 1, all + t.bytes));
+        let (there, bytes) = self.by_object.count_and_bytes();
         let [sleeps, sleep_bytes, awake] = [&c.sleeps, &c.sleep_bytes, &c.awake].map(|n| n.load(Relaxed));
         format!(
             "textures: {there} there with {} MiB; {} made ({} at a used address, {} released, {} failed, {} depth ones with another for shaders to write, {} in place of a file's), {} MiB asked for in all; {} the title's processor \
@@ -1492,5 +1563,27 @@ mod tests {
         let mut buf = [0, 1, 0, 0, 10, 4, 0, 0, 0, 0];
         clamp_srv_mips(&mut buf, 2);
         assert_eq!((buf[4], buf[5]), (10, 4));
+    }
+
+    #[test]
+    fn sharded_textures_keeps_counts_and_bytes_consistent() {
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        let textures = Textures::new(&gpu.device).unwrap();
+        let w = words(3, 64, 64, 1, 1, 28, 1, TARGET);
+        let objects: Vec<usize> = (0..96).map(|i| 0x10_0000 + i * 0x100).collect();
+        let mut expected_bytes = 0u64;
+        for &obj in &objects {
+            let t = textures.of(obj, &w).expect("texture");
+            expected_bytes += t.bytes;
+        }
+        assert_eq!(textures.all().len(), objects.len());
+        assert_eq!(textures.bytes_there(), expected_bytes);
+        assert_eq!(textures.by_object.count_and_bytes(), (objects.len(), expected_bytes));
+        for &obj in objects.iter().step_by(2) {
+            textures.let_go(obj, 0);
+        }
+        let half = objects.len() / 2;
+        assert_eq!(textures.all().len(), half);
+        assert_eq!(textures.by_object.count_and_bytes().0, half);
     }
 }

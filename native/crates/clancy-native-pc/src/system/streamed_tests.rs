@@ -267,6 +267,41 @@ fn retaken_blocks_do_not_split_the_next_release() {
 }
 
 #[test]
+fn what_came_back_last_goes_last() {
+    let gone = RefCell::new(Vec::new());
+    let give = |kept: &mut Kept, page, pages| kept.give(page, pages, |page, pages| gone.borrow_mut().push((page, pages)));
+    let mut kept = Kept::new(200, 2);
+    give(&mut kept, 0, 1);
+    give(&mut kept, 1, 1);
+    // The first is used again and comes back: the other has waited longer now.
+    assert!(kept.take(0, 1));
+    give(&mut kept, 0, 1);
+    assert!(gone.borrow().is_empty());
+    give(&mut kept, 2, 1);
+    assert_eq!((gone.take(), kept.pages), (vec![(1, 1)], 2));
+    // The same for a part of a block, over the end of a word.
+    let mut kept = Kept::new(200, 8);
+    give(&mut kept, 60, 8);
+    assert!(kept.take(63, 2));
+    give(&mut kept, 63, 2);
+    give(&mut kept, 100, 6);
+    assert_eq!((gone.take(), kept.pages), (vec![(60, 3), (65, 3)], 8));
+    assert!(kept.take(63, 2) && kept.take(100, 6) && kept.pages == 0);
+}
+
+#[test]
+fn what_is_used_again_and_again_does_not_pile_up() {
+    let mut kept = Kept::new(256, 128);
+    kept.give(200, 1, |_, _| panic!("there is room"));
+    for n in 0..100_000 {
+        kept.give(n % 16 * 8, 8, |_, _| panic!("there is room"));
+        assert!(kept.take(n % 16 * 8, 8));
+    }
+    assert!(kept.order.len() <= 2 * OVER, "{}", kept.order.len());
+    assert!(kept.pages == 1 && kept.order.front() == Some(&(200, 1, 1)), "what still waits has kept its place");
+}
+
+#[test]
 fn runs_of_slots() {
     assert_eq!([0, 0xFFFF, 0b1111_0000_0011_1111, 0x7FFF, 0x5555].map(longest_run), [16, 0, 6, 1, 1]);
     assert_eq!((first_run(0b1011, 1), first_run(0b1011, 2), first_run(0, 16), first_run(1, 16)), (Some(2), Some(4), Some(0), None));

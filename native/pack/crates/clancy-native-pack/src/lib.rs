@@ -204,6 +204,20 @@ pub fn hash(container: &[u8]) -> u64 {
     u64::from_be_bytes(*blake3::hash(container).as_bytes().first_chunk().expect("thirty-two are more"))
 }
 
+static CLEANED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether AMD's cards after the RX 7000 get the shorter programs of the RX 6000 and RX 7000 kinds too ([`Card::tidied`]): on trial, for the tool alone.
+pub fn set_cleaned(on: bool) {
+    CLEANED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+impl Card {
+    /// Whether its programs go through the clean-up alone (`emit::set_tidy`).
+    fn tidied(self) -> bool {
+        self.rdna2 || self.rdna3 || self.amd && CLEANED.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// Says for which card programs are made from now on, in the whole process, and how the renderer lays out its heap.
 pub fn set_card(card: Card) {
     emit::set_view_heap_limit(LAST_VIEW);
@@ -213,11 +227,13 @@ pub fn set_card(card: Card) {
     emit::set_host_nvidia(card.nvidia);
     emit::set_host_amd(card.amd);
     emit::set_radeon(card.amd.then_some(if card.rdna2 { emit::Radeon::Rdna2 } else { emit::Radeon::Later }));
+    emit::set_wider_cables(card.rdna3);
     // (Intel's Arc A series has none, and refused two programs in five for asking.)
     emit::set_host_sparing_barycentrics(!card.nvidia && !card.amd);
     emit::set_host_max_wave(card.lanes);
     // (Compared with a ready pack's on this kind of card alone.)
     emit::set_lean(card.nvidia);
+    emit::set_tidy(card.tidied());
     // (Without them such a card refuses a program that has one, whatever else that does.)
     emit::set_host_ray_queries(card.rays);
 }
@@ -354,9 +370,15 @@ const PROBES: u64 = 0x39f0_e9ae_b156_a61c;
 /// converter's prints told them apart for four kinds of card.
 static LOOPS: [u64; 1310] = include!("loops.rs");
 
+/// The overhead cables in the sun's shadow maps: thicker than the title has them ("the overhead cables' sun shadows" in the converter's `by_hash/code.rs`).
+const CABLE_SHADOWS: [u64; 3] = [0x7eef_b872_d56b_b1d8, 0x86d0_6db8_8ef2_7ba7, 0x926e_9592_2941_5c17];
+
+/// The overhead cables themselves, their straight pieces: wider on RX 7000 cards (`WIDER_CABLES` in the converter's `by_hash.rs`).
+const CABLE: u64 = 0x38ad_582f_523f_d7cf;
+
 /// Whether the converter makes program `hash` otherwise than for the pack of a version before.
 fn anew(hash: u64) -> bool {
-    hash == LIGHTS || hash == PROBES || LOOPS.binary_search(&hash).is_ok() || emit::host_amd() && (HALVES.contains(&hash) || SHORT_PLACES.contains(&hash) || RADEONS.contains(&hash)) || COUNTS.contains(&hash) || TILES.contains(&hash) || AGREED.contains(&hash) || ROUNDS.contains(&hash) || EXACT.contains(&hash) || hash == GRID || emit::has_thirds(hash) || emit::has_wide_lens(hash) || emit::has_told_strands(hash)
+    hash == LIGHTS || hash == PROBES || hash == CABLE || emit::draws_cables(hash) || CABLE_SHADOWS.contains(&hash) || LOOPS.binary_search(&hash).is_ok() || emit::host_amd() && (HALVES.contains(&hash) || SHORT_PLACES.contains(&hash) || RADEONS.contains(&hash)) || COUNTS.contains(&hash) || TILES.contains(&hash) || AGREED.contains(&hash) || ROUNDS.contains(&hash) || EXACT.contains(&hash) || hash == GRID || emit::has_thirds(hash) || emit::has_wide_lens(hash) || emit::has_told_strands(hash)
 }
 
 /// Runs `f` with the rules for program `hash` alone.

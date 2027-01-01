@@ -514,7 +514,7 @@ fn camera(told: &Told, w: &Wanted, now: u64) -> Option<View> {
 fn mirrored(told: &Told, w: &Wanted, now: u64) -> Option<[Arc<Tex>; 2]> {
     let one = told.mirrored.iter().rev().find(|m| m.depth == w.depth.id && m.size == w.render && now.abs_diff(m.frame) <= FRESH)?;
     let [far, whose] = &one.textures;
-    let (far, whose) = (far.upgrade()?, whose.upgrade()?);
+    let (far, whose) = (Tex::active(far)?, Tex::active(whose)?);
     // (One for each pixel, or for each four.)
     let half = w.render.map(|s| s.div_ceil(2));
     let fits = size(&far) == size(&whose) && [w.render, half].contains(&size(&far));
@@ -533,7 +533,7 @@ fn look(told: &Told, w: &Wanted, now: u64, used: bool) -> Result<Found, String> 
     if surfaces.size != w.render {
         return Err(format!("the engine's surfaces are {:?}, the picture is {:?}", surfaces.size, w.render));
     }
-    let [a, b, c] = surfaces.textures.each_ref().map(Weak::upgrade);
+    let [a, b, c] = surfaces.textures.each_ref().map(Tex::active);
     let textures = a.zip(b).zip(c).map(|((a, b), c)| [a, b, c]).ok_or("the engine's surfaces are gone")?;
     let view = camera(told, w, now).ok_or("the engine's camera is not found")?;
     static WITHOUT: AtomicU32 = AtomicU32::new(0);
@@ -594,7 +594,7 @@ pub(super) fn find_surfaces_and_camera(r: &Renderer, render: [u32; 2], depth: &A
     if surfaces.size != render {
         return None;
     }
-    let [a, b, c] = surfaces.textures.each_ref().map(Weak::upgrade);
+    let [a, b, c] = surfaces.textures.each_ref().map(Tex::active);
     let textures = a.zip(b).zip(c).map(|((a, b), c)| [a, b, c])?;
     let fits = |c: &&Camera| c.depth == depth.id && c.size == render && now.abs_diff(c.frame) <= FRESH;
     let of = |ok: &dyn Fn(&&Camera) -> bool| told.cameras.iter().rev().filter(fits).find(ok).map(|c| c.view);

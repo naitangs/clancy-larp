@@ -73,10 +73,7 @@ pub(crate) fn most() -> Option<u32> {
         return Some(super::idle::RATE);
     }
     let asked = Some(MOST.load(Relaxed)).filter(|&n| n > 0).map(|n| in_a_menu(n, MENU.load(Relaxed)));
-    match for_screen() {
-        Some(few) => Some(asked.map_or(few, |n| n.min(few))),
-        None => asked,
-    }
+    [asked, for_screen(), super::behind::most()].into_iter().flatten().min()
 }
 
 /// How many pictures the window's screen shows a second; nought: not known.
@@ -108,7 +105,7 @@ fn for_screen() -> Option<u32> {
 
 /// The screen's rate is what holds the frames back, and not the limit the player set.
 pub(crate) fn screen_holds() -> bool {
-    !super::idle::rests() && for_screen().is_some_and(|few| match MOST.load(Relaxed) {
+    !super::idle::rests() && super::behind::most().is_none() && for_screen().is_some_and(|few| match MOST.load(Relaxed) {
         0 => true,
         asked => few < asked,
     })

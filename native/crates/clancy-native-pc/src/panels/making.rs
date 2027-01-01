@@ -5,13 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use super::f1::i18n;
-use super::page::{Colour, How, Page, Side};
+use super::overlay::card::Says;
 use super::{Event, lock, tell};
-
-const RED: Colour = [229, 57, 53];
-const WHITE: Colour = [242, 243, 246];
-const QUIET: Colour = [148, 153, 162];
-const TRACK: Colour = [36, 37, 41];
 
 /// Of fewer nobody is told.
 const SHOWN_FROM: u64 = 10;
@@ -137,62 +132,40 @@ impl Card {
         std::mem::replace(&mut self.0, far) != far
     }
 
-    pub(super) fn page(&self) -> Option<Page> {
-        self.0.map(page)
+    pub(super) fn says(&self) -> Option<Says> {
+        self.0.map(says)
     }
 }
 
-fn page(Far { made, of, part, left }: Far) -> Page {
-    const MARGIN: f32 = 1.0;
-    const WIDE: f32 = 30.0;
-    const ROOM: f32 = WIDE - 2.0 * MARGIN;
+fn says(Far { made, of, part, left }: Far) -> Says {
     let share = part as f32 / 1000.0;
-    let mut p = Page::wide(WIDE);
-    p.more(0.6);
-    let y = p.more(1.6);
-    p.words([MARGIN, y], [5.0, 1.6], "CLANCY", How::of(RED).em(0.85).bold());
-    p.words([MARGIN + 4.6, y], [14.4, 1.6], i18n::text("making.title"), How::of(WHITE).bold());
-    if of > 0 {
-        p.words([WIDE - MARGIN - 9.0, y], [9.0, 1.6], format!("{made} / {of}  {:.0}%", (share * 100.0).floor()), How::of(WHITE).at(Side::Right));
+    let known = of > 0;
+    let mut hints = vec![i18n::text("making.hint").to_owned()];
+    if known {
+        // (Its line is there before it is known, or the card would jump.)
+        hints.push(left.map_or("\u{a0}".into(), |left| i18n::format("preload.progress.minutes_left", &[&left])));
     }
-    p.more(0.3);
-    let y = p.more(0.34);
-    p.fill([MARGIN, y], [ROOM, 0.34], TRACK);
-    if share > 0.0 {
-        p.fill([MARGIN, y], [ROOM * share, 0.34], RED);
+    Says {
+        title: i18n::text("making.title").to_owned(),
+        count: if known { format!("{made} / {of}") } else { String::new() },
+        percent: if known { format!("{:.0}%", (share * 100.0).floor()) } else { String::new() },
+        bar: Some(share),
+        hints,
+        ..Says::default()
     }
-    p.more(0.3);
-    let y = p.more(1.4);
-    p.words([MARGIN, y], [ROOM, 1.4], i18n::text("making.hint"), How::of(QUIET).em(0.8));
-    // (On a line of its own: beside the hint there is no room for it in most languages. Kept free until it is known, or the card would jump.)
-    if of > 0 {
-        let y = p.more(1.3);
-        if let Some(left) = left {
-            p.words([MARGIN, y], [ROOM, 1.3], i18n::format("preload.progress.minutes_left", &[&left]), How::of(QUIET).em(0.8));
-        }
-    }
-    p.more(0.5);
-    p
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::panels::page::Mark;
 
     #[test]
     fn it_says_how_far_it_is() {
-        let bar = |p: &Page| p.marks.iter().find_map(|m| if let Mark::Box { size, colour: RED, .. } = m { Some(size[0]) } else { None });
-        let half = page(Far::new(1999, 4000, 0.4999, Some(Duration::from_secs(61))));
-        assert!(half.text().contains(&"CLANCY") && half.text().contains(&"1999 / 4000  49%"), "{:?}", half.text());
-        assert!(half.text().iter().any(|t| t.contains('2') && !t.contains("1999")), "two minutes: {:?}", half.text());
-        // No two texts share a line but the title's, whose three have a place each.
-        let mut lines: Vec<f32> = half.marks.iter().filter_map(|m| if let Mark::Words { at, .. } = m { Some(at[1]) } else { None }).collect();
-        lines.dedup();
-        assert_eq!(lines.len(), 3, "{lines:?}");
-        assert_eq!(bar(&page(Far::new(0, 4000, 0.0, None))), None);
-        assert_eq!(bar(&page(Far::new(7, 4000, 0.5, None))), Some(14.0));
-        assert_eq!(bar(&page(Far::new(4000, 4000, 1.0, None))), Some(28.0));
+        let half = says(Far::new(1999, 4000, 0.4999, Some(Duration::from_secs(61))));
+        assert_eq!((&*half.count, &*half.percent, half.bar), ("1999 / 4000", "49%", Some(0.499)));
+        assert!(half.hints.len() == 2 && half.hints[1].contains('2'), "two minutes: {half:?}");
+        // The card does not jump when it is known how long it takes.
+        assert_eq!(says(Far::new(0, 4000, 0.0, None)).hints.len(), 2);
     }
 
     /// (One test for all of it: there is one card.)
@@ -208,7 +181,7 @@ mod tests {
         let ago = |past: Duration| lock(&NOW).as_mut().unwrap().since = Instant::now().checked_sub(past).unwrap();
         ago(QUIET_FOR);
         assert!(uncounted() && *lock(&SHOWN) == Some(Far::default()));
-        assert!(!page(Far::default()).text().iter().any(|t| t.contains('%')), "no numbers nobody knows");
+        assert!(!format!("{:?}", says(Far::default())).contains('%'), "no numbers nobody knows");
         ago(STUCK);
         assert!(!uncounted() && !holds() && lock(&SHOWN).is_none());
         over();
@@ -220,7 +193,7 @@ mod tests {
         at(5, 4000, false);
         assert_eq!(*lock(&SHOWN), Some(Far::new(5, 4000, 0.0, None)));
         let mut card = Card::default();
-        assert!(card.turn() && !card.turn() && card.page().is_some());
+        assert!(card.turn() && !card.turn() && card.says().is_some());
         // It stands still.
         lock(&NOW).as_mut().unwrap().since = Instant::now().checked_sub(STUCK).unwrap();
         at(5, 4000, false);
@@ -233,19 +206,5 @@ mod tests {
         over();
         at(6, 4000, false);
         assert_eq!((holds(), *lock(&SHOWN)), (false, None));
-    }
-
-    /// The card as a PPM picture (`CLANCY_NATIVE_TEST_PICTURE`), on grey, at 1440 lines.
-    #[test]
-    #[ignore = "a picture to look at"]
-    fn its_picture() {
-        let (size, texels) = crate::panels::paint::paint(&page(Far::new(161, 11418, 0.24, Some(Duration::from_secs(290)))), 1440.0 / 64.0).unwrap();
-        let over = |t: u32| {
-            let of = |shift: u32| t >> shift & 255;
-            let left = 255 - of(24);
-            [16, 8, 0].map(|shift| (of(shift) + 90 * left / 255).min(255) as u8)
-        };
-        let head = format!("P6 {} {} 255\n", size[0], size[1]).into_bytes();
-        std::fs::write(std::env::var("CLANCY_NATIVE_TEST_PICTURE").unwrap(), head.into_iter().chain(texels.iter().flat_map(|&t| over(t))).collect::<Vec<u8>>()).unwrap();
     }
 }

@@ -127,9 +127,12 @@ pub(crate) fn rows(settings: &Path) {
     }
     crate::engine::budget::configure(kept.get("ultrawide").map(String::as_str), kept.get("ultrawide_scale").map(String::as_str));
     super::at_once::begins(&kept);
+    crate::screenshot::set_names(kept.get(super::super::look::SHOT_NAME).map(String::as_str));
     crate::settings::say_the_view(kept.get("view_notice").is_none_or(|v| v != "0"));
     crate::panels::building::tell(kept.get("building_notice").is_none_or(|v| v != "0"));
+    crate::panels::warns::tell(kept.get("perf_warnings").is_none_or(|v| v != "0"));
     super::super::look::quiet_behind(kept.get("quiet_behind").is_some_and(|v| v == "1"));
+    crate::render::behind::limit(kept.get("fps_behind").and_then(|v| v.parse().ok()));
     crate::settings::let_f7(kept.get("view_key").is_none_or(|v| v != "0"));
     crate::render::generate::rest_in_cutscenes(kept.get("cutscene_gate").is_some_and(|v| v == "1"));
 }

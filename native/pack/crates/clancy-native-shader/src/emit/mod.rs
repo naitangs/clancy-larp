@@ -103,7 +103,7 @@ mod bitcode;
 #[cfg(test)]
 mod buffer_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for};
+pub use by_hash::{code_key, draws_cables, rules_for};
 pub mod sites;
 mod container;
 mod counted;
@@ -364,6 +364,19 @@ pub fn set_lean(on: bool) {
     LEAN.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+static TIDY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For the programs of the native renderer's pack on an AMD card, in this process: the clean-up stage of [`set_lean`] and no more of it. What else
+/// that gives up or writes otherwise (the bounds of slots in the heap, programs of ours, mesh programs' groups, the early depth test) stays.
+pub fn set_tidy(on: bool) {
+    TIDY.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a program goes through the clean-up stage: [`set_tidy`] or [`lean`].
+pub fn tidy() -> bool {
+    lean() || TIDY.load(std::sync::atomic::Ordering::Relaxed) && !PLAIN.get()
+}
+
 pub fn lean() -> bool {
     LEAN.load(std::sync::atomic::Ordering::Relaxed) && !PLAIN.get()
 }
@@ -435,6 +448,24 @@ pub fn without_lean<R>(f: impl FnOnce() -> R) -> R {
 pub(crate) fn cbuf_dword() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| on_by_default(std::env::var("CLANCY_CBUF_DWORD").ok().as_deref()))
+}
+
+static WIDER_CABLES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether cables are made half a pixel wider on either side, for a card that draws them without conservative rasterization (`by_hash::WIDER_CABLES`).
+pub fn set_wider_cables(wider: bool) {
+    WIDER_CABLES.store(wider, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn wider_cables() -> bool {
+    WIDER_CABLES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `CLANCY_NATIVE_SHADER_CABLES` (on; `0` off, [`on_by_default`]): a power cable keeps all of its pixels (`by_hash::CABLES`).
+/// In [`crate::SWITCHES`].
+fn cables() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on_by_default(std::env::var("CLANCY_NATIVE_SHADER_CABLES").ok().as_deref()))
 }
 
 /// `CLANCY_LOOP_ALIKE` (on; `0` off, [`on_by_default`]): what every lane holds alike is followed

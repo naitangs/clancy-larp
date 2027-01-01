@@ -4,6 +4,7 @@
 //! All of it happens on the panels' thread, twice a second while it is open ([`EVERY`]); what a hardware monitor shows comes from a thread of its own
 //! ([`sensors`]).
 pub(in crate::panels) mod canvas;
+pub(super) mod card;
 pub(super) mod line;
 mod look;
 pub(in crate::panels) mod medium;
@@ -31,7 +32,7 @@ use super::page::Colour;
 use crate::{player, render, settings};
 use canvas::Canvas;
 pub(crate) use look::set;
-use look::{Look, Part};
+use look::{End, Look, Part};
 use told::{Told, Vram};
 
 /// How often there are new figures.
@@ -73,12 +74,9 @@ impl Frame {
 
     /// Where a card of this size lies in the picture.
     fn place(&self, size: [u32; 2], picture: [u32; 2]) -> [u32; 2] {
-        let corner = self.look.corner.unwrap_or([!settings::panel_left(), false]);
+        let corner = self.look.corner.unwrap_or([if settings::panel_left() { End::Near } else { End::Far }, End::Near]);
         let margin = (14 * picture[1]).div_ceil(941);
-        std::array::from_fn(|i| {
-            let free = picture[i].saturating_sub(size[i]);
-            if corner[i] { free.saturating_sub(margin) } else { margin.min(free) }
-        })
+        std::array::from_fn(|i| corner[i].begins(picture[i].saturating_sub(size[i]), margin))
     }
 
     fn pane(&self, card: &Canvas, picture: [u32; 2]) -> Pane {

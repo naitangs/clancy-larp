@@ -102,6 +102,20 @@ fn it_lies_in_the_picture() {
     assert_eq!(overlay.painted(&sample(false), false, &frame, [1920, 1080]).size[0], wide);
 }
 
+#[test]
+fn the_middle_is_a_place_as_the_corners_are() {
+    let at = |place: &str| {
+        let mut look = Look::default();
+        assert!(look.set("panel_corner", place));
+        Frame::of(look).place([400, 200], [1920, 1080])
+    };
+    let [left, top] = at("top-left");
+    assert_eq!((at("top-center"), at("bottom-center")), ([760, top], [760, 880 - top]));
+    assert_eq!(at("top-right"), [1520 - left, top]);
+    // (Nothing free: it begins where the picture does.)
+    assert_eq!([look::End::Near, look::End::Middle, look::End::Far].map(|e| e.begins(0, 16)), [0; 3]);
+}
+
 /// This PC and nothing drawn: every question has an answer or none, and the cards are there.
 #[test]
 fn they_are_there_before_the_first_frame() {

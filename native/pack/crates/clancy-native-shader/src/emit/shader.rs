@@ -1057,7 +1057,7 @@ impl Shader {
                 .filter(|(_, o)| super::bitcode::strict_kind(u32::from(o.kind)))
                 .map(|(id, _)| id as u32);
             self.m.set_strict_outputs(strict.collect());
-            if !super::lean() && super::class_cone() {
+            if !super::tidy() && super::class_cone() {
                 self.m.relax_products();
             }
         }
@@ -1075,14 +1075,9 @@ impl Shader {
             if super::host_amd() && super::by_hash::current_hash() == 0xdd24_ff46_af3a_e6ee && self.m.fold_repeated_count_test() {
                 self.m.optimise_for(passes, wave32, true);
             }
-            if super::lean() {
-                self.m.optimise_lean(u32::MAX, self.threads.is_some() && self.mesh.is_none());
-                self.m.lean_divide();
-            }
-            if super::lean() && passes & super::bitcode::opt::NARROW != 0 {
-                self.m.drop_idle_wraps();
-                self.m.share_address_bounds();
-                self.m.lean_wraps_as_max();
+            if super::tidy() {
+                let narrow = passes & super::bitcode::opt::NARROW != 0;
+                self.m.clean_up_for(self.threads.is_some() && self.mesh.is_none(), narrow, super::host_amd());
             }
             if super::lean() {
                 self.fold_mesh();

@@ -50,10 +50,31 @@ const COLOURS: [(&str, [Colour; 4]); 10] = [
     ("midnight", [[10, 12, 30], [26, 30, 64], [6, 8, 22], [14, 16, 38]]),
 ];
 
+/// Where they lie along one side of the picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum End {
+    /// Left, or at the top.
+    Near,
+    Middle,
+    /// Right, or at the bottom.
+    Far,
+}
+
+impl End {
+    /// Where something begins that leaves `free` of the picture, `margin` from its edge.
+    pub(super) fn begins(self, free: u32, margin: u32) -> u32 {
+        match self {
+            End::Near => margin.min(free),
+            End::Middle => free / 2,
+            End::Far => free.saturating_sub(margin),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Look {
-    /// Whether they are on the right side, and at the bottom; none: `panel_side` of the settings says the side.
-    pub(super) corner: Option<[bool; 2]>,
+    /// Where they lie across and down; none: `panel_side` of the settings says the side.
+    pub(super) corner: Option<[End; 2]>,
     /// How dark their ground is (0 to 1).
     pub(super) opacity: f32,
     colour: usize,
@@ -90,10 +111,12 @@ impl Look {
         match key {
             "panel_corner" => {
                 self.corner = match value {
-                    "top-left" | "left" => Some([false, false]),
-                    "top-right" | "right" => Some([true, false]),
-                    "bottom-left" => Some([false, true]),
-                    "bottom-right" => Some([true, true]),
+                    "top-left" | "left" => Some([End::Near, End::Near]),
+                    "top-right" | "right" => Some([End::Far, End::Near]),
+                    "bottom-left" => Some([End::Near, End::Far]),
+                    "bottom-right" => Some([End::Far, End::Far]),
+                    "top-center" => Some([End::Middle, End::Near]),
+                    "bottom-center" => Some([End::Middle, End::Far]),
                     _ => None,
                 }
             }
@@ -147,7 +170,9 @@ mod tests {
         assert_eq!(Look::of(|_| None), Look::default());
         let says = [("CLANCY_PANEL_CORNER", "bottom-right"), ("CLANCY_PANEL_OPACITY", "75"), ("CLANCY_PANEL_GRAPHS", "0")];
         let mut look = Look::of(|name| says.iter().find(|s| s.0 == name).map(|s| s.1.to_owned()));
-        assert_eq!((look.corner, look.opacity, look.percent), (Some([true, true]), 0.75, None));
+        assert_eq!((look.corner, look.opacity, look.percent), (Some([End::Far, End::Far]), 0.75, None));
+        assert!(look.set("panel_corner", "top-center"));
+        assert_eq!(look.corner, Some([End::Middle, End::Near]));
         assert!(!look.has(Part::Graphs) && look.has(Part::Fps));
         assert!(look.set("panel_color", "navy") && look.set("stats_graphs", "") && look.set("panel_opacity", "much"));
         assert_eq!((look.colours()[0], look.has(Part::Graphs), look.opacity), ([14, 24, 58], true, 0.5));

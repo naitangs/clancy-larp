@@ -230,6 +230,7 @@ fn set_up() -> Result<Option<usize>, String> {
         clancy_native_sound::install(base, clancy_native_sound::Host::from_env())?;
         engine::install(base)?;
         engine::water_order::install(title::BUILD, base, image.info().size_of_image as usize);
+        engine::water_clock::install(base);
         render::watch_scene_bars(base);
         settings::install(base)?;
         render::install(base, &places)?;

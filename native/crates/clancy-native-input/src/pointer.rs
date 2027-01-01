@@ -60,7 +60,10 @@ pub(crate) fn frame(window: Option<HWND>, out: bool, was_out: bool, pad_used: bo
 /// The window's messages about the pointer. Whether it was hidden for this one.
 pub(crate) fn window_message(message: u32, lparam: isize) -> bool {
     match message {
-        wm::WM_MOUSEMOVE if moved(AT.swap(lparam, Relaxed), lparam) => WANTED.store(true, Relaxed),
+        wm::WM_MOUSEMOVE if moved(AT.swap(lparam, Relaxed), lparam) => {
+            WANTED.store(true, Relaxed);
+            crate::frame::touched();
+        }
         wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN | wm::WM_XBUTTONDOWN => WANTED.store(true, Relaxed),
         wm::WM_SETCURSOR if lparam as u16 == wm::HTCLIENT as u16 && hides(crate::held_out(), pads_only(), WANTED.load(Relaxed), last_input()) && keys::window().is_some() => {
             // SAFETY: a plain call on the window's thread.

@@ -393,6 +393,11 @@ pub(super) fn memory_line([used, room, beside]: [u64; 3]) -> String {
     format!("{} of {} MiB on the card, {} beside it{moved}", used >> 20, room >> 20, beside >> 20)
 }
 
+/// Filters out a zero DXGI video-memory budget so transient driver/OS misses do not mark VRAM as full.
+pub(super) fn valid_budget(room: u64) -> Option<u64> {
+    (room != 0).then_some(room)
+}
+
 /// What this process has of one kind of memory, and what Windows gives it.
 fn memory_of(kind: DXGI_MEMORY_SEGMENT_GROUP) -> Option<[u64; 2]> {
     static ADAPTER: OnceLock<Option<IDXGIAdapter3>> = OnceLock::new();
@@ -405,7 +410,8 @@ fn memory_of(kind: DXGI_MEMORY_SEGMENT_GROUP) -> Option<[u64; 2]> {
     let mut said = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
     // SAFETY: as above.
     unsafe { adapter.as_ref()?.QueryVideoMemoryInfo(0, kind, &mut said) }.ok()?;
-    Some([said.CurrentUsage, said.Budget])
+    let room = if kind == DXGI_MEMORY_SEGMENT_GROUP_LOCAL { valid_budget(said.Budget)? } else { said.Budget };
+    Some([said.CurrentUsage, room])
 }
 
 /// The cards of this PC, the one Windows (or the player, in its settings) wants for a game first.
@@ -759,6 +765,12 @@ mod tests {
             assert!(radeon_under_windows(), "{card:?}");
         }
         TEST_RADEON.set(None);
+    }
+
+    #[test]
+    fn zero_dxgi_budget_is_ignored() {
+        assert_eq!(valid_budget(0), None);
+        assert_eq!(valid_budget(8192 << 20), Some(8192 << 20));
     }
 
     #[test]

@@ -22,6 +22,8 @@ const LARGE: u64 = 61_442;
 const ORDERS: usize = 21;
 /// How much of what came back keeps its memory for those who come next: Windows takes its time to give some and to take it.
 const KEPT: usize = 256 << 20;
+/// So many entries of what came back and is in use again may always wait for their turn ([`Kept::order`]).
+const OVER: usize = 1024;
 /// How often in a row a list may be refused before the thread that asks waits for something to come back, and how long it does. (It asks again at
 /// once, and those who would give something back have to get their turn.)
 const PATIENCE: u32 = 16;
@@ -149,14 +151,18 @@ impl Free {
 struct Kept {
     is: Box<[u64]>,
     pages: u32,
-    /// As they came. (What is no longer kept stays in here until its turn comes.)
-    order: VecDeque<(u32, u32)>,
+    /// As they came: from which page, how many, and the how manieth it was. (What is no longer kept stays in here until its turn comes, or until most of
+    /// them are such.)
+    order: VecDeque<(u32, u32, u32)>,
+    /// Which time each page came back last. An entry of an earlier time says nothing about it any more: it has not waited since then.
+    came: Box<[u32]>,
+    times: u32,
     most: u32,
 }
 
 impl Kept {
     fn new(pages: u32, most: u32) -> Kept {
-        Kept { is: vec![0; (pages as usize).div_ceil(64)].into(), pages: 0, order: VecDeque::new(), most }
+        Kept { is: vec![0; (pages as usize).div_ceil(64)].into(), pages: 0, order: VecDeque::new(), came: vec![0; pages as usize].into(), times: 0, most }
     }
 
     /// A mask for each word touched by the half-open page range.
@@ -200,29 +206,56 @@ impl Kept {
             }
         }
         self.pages += pages;
-        self.order.push_back((page, pages));
+        self.times = self.times.wrapping_add(1);
+        self.came[page as usize..][..pages as usize].fill(self.times);
+        self.order.push_back((page, pages, self.times));
+        self.forget();
         while self.pages > self.most {
-            let Some((from, n)) = self.order.pop_front() else { return };
+            let Some((from, n, time)) = self.order.pop_front() else { return };
             if n == 1 {
-                if self.take(from, n) {
+                if self.came[from as usize] == time && self.take(from, n) {
                     gone(from, 1);
                 }
                 continue;
             }
-            self.release(from, n, &mut gone);
+            self.release(from, n, time, &mut gone);
         }
     }
 
-    /// A queued range may be partly or entirely in use again. Release each
+    /// Those of a word's pages in `mask` that are kept since `time`, and not since a later one.
+    fn since(&self, word: usize, mask: u64, time: u32) -> u64 {
+        let mut live = self.is[word] & mask;
+        let mut left = live;
+        while left != 0 {
+            let bit = left.trailing_zeros();
+            left &= left - 1;
+            if self.came[word * 64 + bit as usize] != time {
+                live &= !(1 << bit);
+            }
+        }
+        live
+    }
+
+    /// Entries that say nothing any more go once they are half of all. (Each other one has a page of its own, so there are no more of those than pages.)
+    fn forget(&mut self) {
+        if self.order.len() <= 2 * (self.pages as usize).max(OVER) {
+            return;
+        }
+        let mut order = std::mem::take(&mut self.order);
+        order.retain(|&(from, n, time)| Self::masks(from, n).any(|(word, mask)| self.since(word, mask, time) != 0));
+        self.order = order;
+    }
+
+    /// A queued range may be partly or entirely in use again, or back since a later `time`. Release each
     /// remaining run once, even if it crosses several words.
-    fn release(&mut self, from: u32, n: u32, gone: &mut impl FnMut(u32, u32)) {
+    fn release(&mut self, from: u32, n: u32, time: u32, gone: &mut impl FnMut(u32, u32)) {
         let (mut start, mut end) = (0, 0);
         for (word, mask) in Self::masks(from, n) {
-            let mut live = self.is[word] & mask;
+            let mut live = self.since(word, mask, time);
             if live == 0 {
                 continue;
             }
-            self.is[word] &= !mask;
+            self.is[word] &= !live;
             self.pages -= live.count_ones();
             // Each run begins at the lowest set bit left in this word.
             while live != 0 {

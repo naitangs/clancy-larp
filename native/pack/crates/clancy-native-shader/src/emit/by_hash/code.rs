@@ -2637,5 +2637,35 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0xBE80_200C, // +0x130 s_setpc_b64 s[12:13]
         ],
     },
+    // the overhead cables' sun shadows (b12378ffe9f04728, 3387be8088dd650d, 29eeed3da617c470)
+    // MSNC_VS_Cable_Cascade and the two builds of cable:MSTS_VS_PNTri_Cascade draw the overhead
+    // cables into the sun's shadow maps. They hold a cable's radius to 2 cm at most
+    // (`v_min_f32 radius, 0.02, radius`), which the programs that draw the cable itself do not: past
+    // the first cascade that is thinner than a texel of the map, and the shadow comes out in dashes,
+    // then not at all. The radius is held to 3 cm at least instead.
+    Code {
+        len: 1856,
+        fnv: 0xb12378ffe9f04728,
+        from: 0x460,
+        to: 0x468,
+        every_host: true,
+        words: &[0x200A0AFF, 0x3CF5C28F], // v_max_f32 v5, lit(0.03), v5
+    },
+    Code {
+        len: 3648,
+        fnv: 0x3387be8088dd650d,
+        from: 0x464,
+        to: 0x46c,
+        every_host: true,
+        words: &[0x201E08FF, 0x3CF5C28F], // v_max_f32 v15, lit(0.03), v4
+    },
+    Code {
+        len: 3648,
+        fnv: 0x29eeed3da617c470,
+        from: 0x464,
+        to: 0x46c,
+        every_host: true,
+        words: &[0x201E08FF, 0x3CF5C28F], // v_max_f32 v15, lit(0.03), v4
+    },
 ]
 }

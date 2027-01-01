@@ -44,6 +44,9 @@ impl Opt {
     /// cuts the edges of leaves with is the same in every one: DLSS and FSR average nothing then, and what moves flickers. So 0 is for the engine's own
     /// upscaler alone (its pass for that does not run under DLSS and FSR anyway).
     fn for_engine(&self, upscaled: bool) -> Option<f64> {
+        if idle(self.def) {
+            return Some(0.0);
+        }
         self.value().filter(|&v| !(upscaled && self.def.key == TAA && v == 0.0))
     }
 
@@ -62,6 +65,8 @@ impl Opt {
 
 /// The row of the engine's own temporal anti-aliasing ([`Opt::for_engine`]).
 const TAA: &str = "taa";
+/// Forced off when recording runs on a single graphics queue so the engine skips async-compute barriers.
+const SINGLE_QUEUE_OFF: &str = "async_compute_enabled";
 
 /// Whether DLSS or FSR upscales, as far as the player's choice goes (nothing chosen: one of them does).
 fn upscaled(opts: &[Opt]) -> bool {
@@ -673,10 +678,9 @@ fn in_vain(target: Target, (width, height): (u32, u32)) -> bool {
     }
 }
 
-/// This program has nothing for it to change (yet).
-fn idle(_of: &Setting) -> bool {
-    // (Every option has something by now.)
-    false
+/// This option has no effect in the current configuration.
+fn idle(of: &Setting) -> bool {
+    of.key == SINGLE_QUEUE_OFF && crate::engine::threads::one_queue()
 }
 
 /// The player chooses for an option: one of its choices, or none. It counts at once where that is possible; the file keeps it. An error says why it
@@ -1798,5 +1802,21 @@ mod tests {
         world = 1.0;
         assert_eq!(restore_world_lod(&s, &mut world), None);
         assert_eq!(world, 1.0);
+    }
+
+    #[test]
+    fn async_compute_is_forced_off_on_single_queue() {
+        let mut all = opts("[untested]\nasync_compute_enabled = on\n");
+        let async_opt = opt(&mut all, SINGLE_QUEUE_OFF);
+        crate::engine::threads::TEST_ONE_QUEUE.set(Some(true));
+        assert_eq!(async_opt.for_engine(false), Some(0.0));
+        assert_eq!(async_opt.for_engine(true), Some(0.0));
+        assert_eq!(opt(&mut opts(""), SINGLE_QUEUE_OFF).for_engine(true), Some(0.0));
+        assert!(idle(setting(SINGLE_QUEUE_OFF)));
+        assert!(!idle(setting("vignette")));
+        crate::engine::threads::TEST_ONE_QUEUE.set(Some(false));
+        assert_eq!(async_opt.for_engine(true), Some(1.0));
+        assert!(!idle(setting(SINGLE_QUEUE_OFF)));
+        crate::engine::threads::TEST_ONE_QUEUE.set(None);
     }
 }

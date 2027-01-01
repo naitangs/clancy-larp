@@ -44,28 +44,37 @@ impl Uploads {
 
     /// Room for bytes of one list: the buffer and the place in it.
     fn take(&self, bytes: u64, align: u64) -> Result<(Arc<Mapped>, u64), String> {
-        let now = self.frame.load(Relaxed);
-        let mut c = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
         if bytes > CHUNK {
+            // (Under no lock: it takes the driver a while, and the other lists want theirs.)
             let m = Arc::new(Mapped::new(&self.device, bytes.next_multiple_of(65536))?);
-            c.used.push_back((now, m.clone()));
+            let mut c = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+            c.used.push_back((self.frame.load(Relaxed), m.clone()));
             return Ok((m, 0));
         }
-        if let Some((m, used)) = &mut c.open {
-            let at = used.next_multiple_of(align);
-            if at + bytes <= CHUNK {
-                *used = at + bytes;
-                return Ok((m.clone(), at));
+        let mut made: Option<Arc<Mapped>> = None;
+        loop {
+            let mut c = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((m, used)) = &mut c.open {
+                let at = used.next_multiple_of(align);
+                if at + bytes <= CHUNK {
+                    *used = at + bytes;
+                    let m = m.clone();
+                    // (Another list had a new one meanwhile: ours is for the next that wants one.)
+                    c.free.extend(made);
+                    return Ok((m, at));
+                }
             }
+            let Some(next) = made.take().or_else(|| c.free.pop()) else {
+                drop(c);
+                // (Under no lock, as above. Most lists still have room in what is open.)
+                made = Some(Arc::new(Mapped::new(&self.device, CHUNK)?));
+                continue;
+            };
+            if let Some((full, _)) = c.open.replace((next.clone(), bytes)) {
+                c.used.push_back((self.frame.load(Relaxed), full));
+            }
+            return Ok((next, 0));
         }
-        let next = match c.free.pop() {
-            Some(m) => m,
-            None => Arc::new(Mapped::new(&self.device, CHUNK)?),
-        };
-        if let Some((full, _)) = c.open.replace((next.clone(), bytes)) {
-            c.used.push_back((now, full));
-        }
-        Ok((next, 0))
     }
 
     pub(super) fn frame(&self) {
@@ -296,9 +305,9 @@ impl Recorder {
             let stencil = stencil && of_depth != 0 && matches!(get::<u8>(get::<usize>(of_depth + 8) + 0x3f), 0x14 | 0x76);
             let depth = depth && of_depth != 0;
             let count = ctx!(self, at::TARGET_COUNT, u32).min(8);
-            let targets: Vec<usize> =
-                (0..count).filter(|i| targets_of >> i & 1 != 0).map(|i| ctx!(self, at::TARGETS + 8 * i as usize)).filter(|&v| v != 0).collect();
-            if targets.is_empty() && !depth && !stencil || !self.begin() {
+            let mut targets = [0usize; 8];
+            (0..count).filter(|i| targets_of >> i & 1 != 0).for_each(|i| targets[i as usize] = ctx!(self, at::TARGETS + 8 * i as usize));
+            if targets == [0; 8] && !depth && !stencil || !self.begin() {
                 return;
             }
             self.put(at::WORKED, 1u8);
@@ -315,7 +324,7 @@ impl Recorder {
                 let tracker = get::<usize>(get::<usize>(r.engine.trackers) + 8 * usize::from(get::<u16>(texture + 0x12)) - 8);
                 tracker + 0x84 + 0x60 * usize::from(get::<u16>(tracker + 0x80))
             };
-            for view in targets {
+            for view in targets.into_iter().filter(|&v| v != 0) {
                 match self.targets.get(&r.textures, view, false) {
                     Ok((_, t)) => list.ClearRenderTargetView(t.at, &get::<[f32; 4]>(value(view)), None),
                     Err(why) => r.why(&format!("a clear: {why}")),
@@ -1052,6 +1061,26 @@ impl Recorder {
             self.worked = true;
         }
     }
+}
+
+/// Lists on many threads take room at once: no two get the same bytes, and no more is made than they need.
+#[cfg(test)]
+#[test]
+fn room_for_many_lists_at_once_is_everybodys_own() {
+    let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+    const EACH: u64 = CHUNK / 5;
+    let uploads = Uploads::new(&gpu.device);
+    let mut all: Vec<(Arc<Mapped>, u64)> = std::thread::scope(|s| {
+        let threads: Vec<_> = (0..8).map(|_| s.spawn(|| (0..10).map(|_| uploads.take(EACH, 256).unwrap()).collect::<Vec<_>>())).collect();
+        threads.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    all.sort_by_key(|(m, at)| (Arc::as_ptr(m) as usize, *at));
+    assert!(all.iter().all(|(_, at)| at + EACH <= CHUNK && at % 256 == 0));
+    assert!(all.windows(2).all(|w| !Arc::ptr_eq(&w[0].0, &w[1].0) || w[0].1 + EACH <= w[1].1), "two have the same bytes");
+    let c = uploads.chunks.lock().unwrap();
+    // (Each full one has all it can hold; one that was made and not needed waits for the next: at most one of each other thread's.)
+    assert!((80usize.div_ceil(5)..=80 / 4).contains(&(c.used.len() + 1)), "{} full", c.used.len());
+    assert!(c.free.len() < 8 && c.free.iter().all(|f| !all.iter().any(|(m, _)| Arc::ptr_eq(m, f))), "{} beside", c.free.len());
 }
 
 #[cfg(test)]

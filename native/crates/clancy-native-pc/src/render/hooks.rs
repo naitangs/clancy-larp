@@ -335,11 +335,11 @@ fn barriers(b: usize, back: usize) {
     if unsafe { get::<u32>(b + block::GROUP_COUNT) } == 0 {
         return;
     }
-    let mut said = Vec::new();
-    // SAFETY: as above.
-    unsafe { waiting(b, &mut said) };
-    if let Some(c) = STATE.get().and_then(|s| s.context(b - back)) {
-        c.inbox.put(said);
+    match STATE.get().and_then(|s| s.context(b - back)) {
+        // SAFETY: as above.
+        Some(c) => unsafe { c.inbox.put_waiting(b) },
+        // SAFETY: as above. (Nobody hears of them, and they are over all the same.)
+        None => unsafe { waiting(b, &mut Vec::new()) },
     }
 }
 

@@ -29,6 +29,12 @@ const KEPT: usize = 8;
 /// So long others may come with the first.
 const GATHER: Duration = Duration::from_micros(300);
 
+/// Whether consecutive copy batches pack into a shared 8 MiB staging chunk (`CLANCY_NATIVE_COPY_ROOM_SHARED=0` reverts to one chunk per batch).
+fn shared_copy_room() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("CLANCY_NATIVE_COPY_ROOM_SHARED").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
+}
+
 struct Chunk {
     buffer: ID3D12Resource,
     cpu: usize,
@@ -48,8 +54,8 @@ struct Piece {
 /// What goes with the next list.
 #[derive(Default)]
 struct Batch {
-    chunks: Vec<Chunk>,
-    /// Of the last one.
+    chunks: Vec<Arc<Chunk>>,
+    /// Byte offset inside the last chunk.
     used: u64,
     pieces: Vec<Piece>,
     /// Where the pieces go since the last one that lay over another, by title address. None of them lies over another.
@@ -75,7 +81,9 @@ impl Batch {
 #[derive(Default)]
 struct Books {
     batch: Batch,
-    free: Vec<Chunk>,
+    /// Currently open staging chunk kept across batches when `shared_copy_room` is enabled.
+    open: Option<(Arc<Chunk>, u64)>,
+    free: Vec<Arc<Chunk>>,
     /// The thread that sends sleeps until somebody wakes it.
     asleep: bool,
 }
@@ -88,7 +96,7 @@ struct List {
 struct Sent {
     value: u64,
     bytes: u64,
-    chunks: Vec<Chunk>,
+    chunks: Vec<Arc<Chunk>>,
     lists: Vec<List>,
 }
 
@@ -108,6 +116,8 @@ pub(super) struct Carrier {
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     books: Mutex<Books>,
+    /// Serializes staging chunk allocations outside `books` so recording threads are never stalled.
+    makes: Mutex<()>,
     some: Condvar,
     /// The frames' data, where the card has its like of them: each part of it.
     mirrors: OnceLock<Vec<Mirror>>,
@@ -117,6 +127,7 @@ pub(super) struct Carrier {
     told: AtomicU64,
     /// Lists for this queue have barriers in them ([`super::card::copy_barriers`]).
     barriers: bool,
+    shares: bool,
     /// Handed in.
     lists: AtomicU64,
     pieces: AtomicU64,
@@ -124,6 +135,8 @@ pub(super) struct Carrier {
     over: AtomicU64,
     waits: AtomicU64,
     held_up: AtomicU64,
+    made: AtomicU64,
+    made_most: AtomicU64,
     /// Of the frames' data.
     stretches: AtomicU64,
     their_bytes: AtomicU64,
@@ -142,17 +155,21 @@ impl Carrier {
             queue,
             fence,
             books: Mutex::default(),
+            makes: Mutex::default(),
             some: Condvar::new(),
             mirrors: OnceLock::new(),
             under: Mutex::default(),
             told: AtomicU64::new(0),
             barriers: super::card::copy_barriers(),
+            shares: shared_copy_room(),
             lists: AtomicU64::new(0),
             pieces: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             over: AtomicU64::new(0),
             waits: AtomicU64::new(0),
             held_up: AtomicU64::new(0),
+            made: AtomicU64::new(0),
+            made_most: AtomicU64::new(0),
             stretches: AtomicU64::new(0),
             their_bytes: AtomicU64::new(0),
         })
@@ -180,25 +197,56 @@ impl Carrier {
         let (mut done, mut full) = (0, false);
         while done < len {
             let (cpu, n, writers, wake) = {
-                let mut b = self.books();
-                let b = &mut *b;
-                if b.batch.chunks.is_empty() || b.batch.used >= CHUNK {
-                    let chunk = b.free.pop().map_or_else(|| self.chunk(), Ok)?;
-                    b.batch.chunks.push(chunk);
-                    b.batch.used = 0;
+                let mut spare: Option<Arc<Chunk>> = None;
+                let (mut b, chunk_idx, from) = loop {
+                    let mut b = self.books();
+                    let need_new = b.batch.chunks.is_empty() || b.batch.used >= CHUNK;
+                    if need_new {
+                        let next = if self.shares {
+                            if let Some((open, used)) = b.open.take() {
+                                if used < CHUNK {
+                                    b.batch.chunks.push(open);
+                                    b.batch.used = used;
+                                    let idx = b.batch.chunks.len() - 1;
+                                    break (b, idx, used);
+                                }
+                            }
+                            spare.take().or_else(|| b.free.pop())
+                        } else {
+                            spare.take().or_else(|| b.free.pop())
+                        };
+                        let Some(chunk) = next else {
+                            drop(b);
+                            // Allocate outside `self.books` so other threads keep recording copies.
+                            let _making = self.makes.lock().unwrap_or_else(|e| e.into_inner());
+                            let made = self.chunk()?;
+                            self.made.fetch_add(1, Relaxed);
+                            spare = Some(Arc::new(made));
+                            continue;
+                        };
+                        b.batch.chunks.push(chunk);
+                        b.batch.used = 0;
+                    }
+                    let idx = b.batch.chunks.len() - 1;
+                    let from = b.batch.used;
+                    break (b, idx, from);
+                };
+                if let Some(extra) = spare {
+                    if b.free.len() < KEPT {
+                        b.free.push(extra);
+                    }
                 }
                 let batch = &mut b.batch;
-                let (chunk, from) = (batch.chunks.len() - 1, batch.used);
                 let n = (CHUNK - from).min(len - done);
                 let behind = batch.lies_over(address + done, n);
                 self.over.fetch_add(behind.into(), Relaxed);
-                batch.pieces.push(Piece { to: to.clone(), at: at + done, chunk, from, len: n, behind });
+                batch.pieces.push(Piece { to: to.clone(), at: at + done, chunk: chunk_idx, from, len: n, behind });
                 batch.used = (from + n).next_multiple_of(16);
                 batch.bytes += n;
                 full |= batch.bytes >= FULL;
                 // (Under the lock: who takes the batch waits until these bytes are there.)
                 batch.writers.fetch_add(1, Relaxed);
-                (batch.chunks[chunk].cpu + from as usize, n, batch.writers.clone(), std::mem::take(&mut b.asleep))
+                (batch.chunks[chunk_idx].cpu + from as usize, n, batch.writers.clone(), std::mem::take(&mut b.asleep))
             };
             if wake {
                 self.some.notify_one();
@@ -218,6 +266,7 @@ impl Carrier {
     }
 
     fn chunk(&self) -> Result<Chunk, String> {
+        let began = std::time::Instant::now();
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: CHUNK,
@@ -240,6 +289,8 @@ impl Carrier {
             buffer.Map(0, None, Some(&mut cpu)).map_err(err("its mapping"))?;
             buffer
         };
+        let micros = began.elapsed().as_micros() as u64;
+        self.made_most.fetch_max(micros, Relaxed);
         Ok(Chunk { buffer, cpu: cpu as usize })
     }
 
@@ -279,10 +330,15 @@ impl Carrier {
             u.bytes -= s.bytes;
             u.lists.extend(s.lists);
             let mut b = self.books();
-            b.free.extend(s.chunks);
+            for chunk in s.chunks {
+                // Only recycle chunks no longer shared by any open or in-flight batch.
+                if Arc::strong_count(&chunk) == 1 {
+                    b.free.push(chunk);
+                }
+            }
             // (What is left over goes here, and not under the lock.)
             let more = b.free.len().saturating_sub(KEPT);
-            let gone: Vec<Chunk> = b.free.drain(..more).collect();
+            let gone: Vec<Arc<Chunk>> = b.free.drain(..more).collect();
             drop(b);
             drop(gone);
         }
@@ -298,7 +354,13 @@ impl Carrier {
             if b.batch.pieces.is_empty() && frames.iter().all(Vec::is_empty) {
                 return Ok(());
             }
-            std::mem::take(&mut b.batch)
+            let taken = std::mem::take(&mut b.batch);
+            if self.shares && taken.used < CHUNK {
+                if let Some(last) = taken.chunks.last() {
+                    b.open = Some((last.clone(), taken.used));
+                }
+            }
+            taken
         };
         while batch.writers.load(Acquire) != 0 {
             std::thread::yield_now();
@@ -428,13 +490,18 @@ impl Carrier {
     pub(super) fn line(&self) -> String {
         let n = |v: &AtomicU64| v.load(Relaxed);
         format!(
-            "copies in place of Resizable BAR: {} with {} MiB in {} lists, {} over another; a queue waited for them {} times, a writer for the card {} times",
+            "copies in place of Resizable BAR: {} with {} MiB in {} lists, {} over another; a queue waited for them {} times, a writer for the card {} times; \
+             {} pieces of {} MiB were made for them, the longest in {:.1} ms, for {}",
             n(&self.pieces),
             n(&self.bytes) >> 20,
             n(&self.lists),
             n(&self.over),
             n(&self.waits),
-            n(&self.held_up)
+            n(&self.held_up),
+            n(&self.made),
+            CHUNK >> 20,
+            n(&self.made_most) as f64 / 1000.0,
+            if self.shares { "as many lists as have room in one" } else { "one list each" }
         ) + &self.mirrors.get().map_or(String::new(), |_| {
             format!("; the frames' data to the card's own memory: {} MiB in {} stretches", n(&self.their_bytes) >> 20, n(&self.stretches))
         })
@@ -564,6 +631,48 @@ mod tests {
         assert_eq!(gpu.read_buffer(&to, 0, 4096), [0; 4096]);
         // (Of the open list's memory: that is ours to hear, not the next test's.)
         gpu.complaints();
+    }
+
+    #[test]
+    fn shared_chunks_pack_consecutive_batches_and_keep_books_unlocked() {
+        const LEN: u64 = 2 * CHUNK;
+        let Some(gpu) = Gpu::get() else { return };
+        for shares in [false, true] {
+            let mut carrier = Carrier::new(&gpu.device).expect("a carrier");
+            carrier.shares = shares;
+            let to = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, LEN, D3D12_RESOURCE_FLAG_NONE);
+            gpu.write_buffer(&to, 0, &vec![0; LEN as usize]);
+            let mut model = vec![0; LEN as usize];
+            let writes: [(u64, u8, usize); 6] = [(0, 1, 150), (100, 2, 150), (200, 3, 150), (3 << 20, 77, CHUNK as usize + 5), (50, 78, 5000), (60, 79, 10)];
+            for (at, value, len) in writes {
+                put(&carrier, &to, &mut model, at, &vec![value; len]);
+                carrier.send(|_| Ok(())).expect("sent");
+            }
+            carrier.settle();
+            assert!(gpu.read_buffer(&to, 0, LEN) == model, "shared: {shares}");
+            let mut u = carrier.under();
+            carrier.land(&mut u);
+            drop(u);
+            if shares {
+                assert_eq!(carrier.made.load(Relaxed), 2, "{}", carrier.line());
+            }
+            assert_eq!(gpu.complaints(), Vec::<String>::new());
+        }
+
+        let mut carrier = Carrier::new(&gpu.device).expect("a carrier");
+        carrier.shares = true;
+        let to = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 4096, D3D12_RESOURCE_FLAG_NONE);
+        std::thread::scope(|s| {
+            let making = carrier.makes.lock().unwrap();
+            let writer = s.spawn(|| put(&carrier, &to, &mut [0; 4096], 0, &[1; 256]));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!writer.is_finished() && carrier.books.try_lock().is_ok());
+            drop(making);
+        });
+        assert_eq!((carrier.made.load(Relaxed), carrier.books().batch.pieces.len()), (1, 1));
+        carrier.send(|_| Ok(())).expect("sent");
+        carrier.settle();
+        assert_eq!(gpu.read_buffer(&to, 0, 256), [1; 256]);
     }
 
     #[test]

@@ -10,7 +10,7 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::f1::i18n;
-use super::page::{ACCENT, How, Page, QUIET, TEXT};
+use super::overlay::card;
 use super::waiting;
 
 /// How often it is looked how far it is.
@@ -87,19 +87,26 @@ impl Looks {
     }
 }
 
-const SIZE_OF: [f32; 2] = [30.0, 7.4];
+fn card_of(says: Says) -> card::Says {
+    card::Says {
+        title: i18n::text(if says.builds { "building.build" } else { "building.load" }).to_owned(),
+        body: i18n::text("building.why").to_owned(),
+        hints: vec![i18n::format("building.done", &[&says.done])],
+        ..card::Says::default()
+    }
+}
 
-fn page(says: Says) -> Page {
-    const MARGIN: f32 = 1.6;
-    const ROOM: f32 = SIZE_OF[0] - 2.0 * MARGIN;
-    let mut page = Page::wide(SIZE_OF[0]);
-    page.more(SIZE_OF[1]);
-    page.covers = 1.0;
-    page.fill([0.0, 0.0], [0.3, SIZE_OF[1]], ACCENT);
-    page.words([MARGIN, 0.8], [ROOM, 1.8], i18n::text(if says.builds { "building.build" } else { "building.load" }), How::of(TEXT).em(1.25).bold());
-    page.words([MARGIN, 2.7], [ROOM, 2.7], i18n::text("building.why"), How::of(QUIET).em(0.92).wrap());
-    page.words([MARGIN, 5.5], [ROOM, 1.4], i18n::format("building.done", &[&says.done]), How::of(TEXT));
-    page
+/// Paints it in the window, in the middle of the top of the game's, where the notices are.
+fn show(window: HWND, says: &card::Says) {
+    // SAFETY: plain questions about a window, and this thread's own is moved.
+    unsafe {
+        let mut r: RECT = std::mem::zeroed();
+        GetWindowRect(crate::system::window::handle().map_or(null_mut(), |w| w as HWND), &mut r);
+        let [w, h] = [r.right - r.left, r.bottom - r.top].map(|n| n.max(1) as u32);
+        let painted = card::paint(says, card::scale(h), w);
+        waiting::put_texels(window, [painted.w, painted.h], &painted.texels());
+        SetWindowPos(window, null_mut(), r.left + (w.saturating_sub(painted.w) / 2) as i32, r.top + card::margin(h) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
 }
 
 /// Looks for ever, and shows and hides the window. `each` is asked at every look.
@@ -119,7 +126,7 @@ pub(crate) fn turns(each: &mut dyn FnMut() -> Counts) -> ! {
         match says {
             Some(says) if painted != Some(says) => {
                 painted = Some(says);
-                waiting::put(w, &page(says), waiting::em(w));
+                show(w, &card_of(says));
                 // SAFETY: this thread's window.
                 unsafe { ShowWindow(w, SW_SHOWNOACTIVATE) };
             }
@@ -141,7 +148,7 @@ pub(crate) fn turns(each: &mut dyn FnMut() -> Counts) -> ! {
 }
 
 /// Whether the player looks at the game. (Windows puts one of its own in the place of a window that has not answered for a while.)
-fn in_front() -> bool {
+pub(super) fn in_front() -> bool {
     // SAFETY: plain questions, with room for the answer.
     unsafe {
         let front = GetForegroundWindow();
@@ -159,17 +166,11 @@ fn make() -> Option<HWND> {
         let of = WNDCLASSEXW { cbSize: size_of::<WNDCLASSEXW>() as u32, lpfnWndProc: Some(procedure), hInstance: module, lpszClassName: class.as_ptr(), ..std::mem::zeroed() };
         // (It may be there from the last time.)
         RegisterClassExW(&of);
-        let mut r: RECT = std::mem::zeroed();
-        GetWindowRect(crate::system::window::handle().map_or(null_mut(), |w| w as HWND), &mut r);
         let more = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
-        let window = CreateWindowExW(more, class.as_ptr(), class.as_ptr(), WS_POPUP, r.left, r.top, 1, 1, null_mut(), null_mut(), module, null());
+        let window = CreateWindowExW(more, class.as_ptr(), class.as_ptr(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), module, null());
         if window.is_null() {
             return None;
         }
-        // (How large everything is shown is the screen's, so the window is there first.)
-        let [w, h] = SIZE_OF.map(|n| (n * waiting::em(window)).ceil() as i32);
-        let at = [(r.left + r.right - w) / 2, r.bottom - h - (r.bottom - r.top) / 12];
-        SetWindowPos(window, null_mut(), at[0], at[1], 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         Some(window)
     }
 }
@@ -211,15 +212,8 @@ mod tests {
     #[test]
     fn it_says_which_of_the_two_it_is() {
         for builds in [true, false] {
-            let page = page(Says { builds, done: 312 });
-            let text = page.text().join("|");
-            assert!(text.contains("312") && !text.contains("building."), "{text}");
-            let ([w, h], texels) = super::super::paint::paint(&page, 24.0).unwrap();
-            // (To be looked at.)
-            if let Ok(path) = std::env::var("CLANCY_NATIVE_TEST_PICTURE") {
-                let rgb: Vec<u8> = texels.iter().flat_map(|t| [(t >> 16) as u8, (t >> 8) as u8, *t as u8]).collect();
-                std::fs::write(format!("{path}.{builds}"), [format!("P6 {w} {h} 255\n").as_bytes(), &rgb].concat()).unwrap();
-            }
+            let says = format!("{:?}", card_of(Says { builds, done: 312 }));
+            assert!(says.contains("312") && !says.contains("building."), "{says}");
         }
     }
 }

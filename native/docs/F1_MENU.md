@@ -391,6 +391,7 @@ and for the RTX 20 and 30 `mods.rs`, which loads the other maker's file only whe
 | Row | Setting key | Native program |
 | --- | --- | --- |
 | KEEP SCREEN ON | menu `keep_awake` | works |
+| FRAME LIMIT IN THE BACKGROUND | menu `fps_behind` | works: OFF, 60 or 30 while another window is in front (`render/behind.rs`) |
 | IDLE POWER SAVER | menu `pause_idle` | works: fewer frames, nothing of the card's is touched |
 | RENDER THREAD PRIORITY BOOST | menu `record_side` | works |
 | One chiplet for the game | menu `cores` | works (`rows::set`, at once): `CLANCY_CORES`, `system/cores.rs`; dim on a processor that is not made of two pieces of six cores or more |
@@ -526,6 +527,7 @@ and for the RTX 20 and 30 `mods.rs`, which loads the other maker's file only whe
 | Steady trigger resistance | menu `ds_stiffness` | works at once (`clancy-native-input/src/dualsense.rs`) |
 | Controller speaker | menu `ds_speaker` | works at once (`clancy-native-input/src/dualsense.rs`) |
 | Controller speaker volume | menu `ds_speaker_volume` | works at once (`clancy-native-input/src/dualsense.rs`) |
+| Screenshot names | menu `screenshot_name` | works: a typed pattern with `[date]`, `[time]` and `[number]` (`src/screenshot.rs`); no picture is written over |
 | Phone and GPS on the controller | menu `ds_phone` | works at once (`clancy-native-input/src/dualsense.rs`) |
 | Police radio on the controller | menu `ds_police_radio` | works at once (`clancy-native-input/src/dualsense.rs`) |
 | Mute button | menu `ds_mute_button` | works at once (`clancy-native-input/src/dualsense.rs`) |

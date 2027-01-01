@@ -868,27 +868,73 @@ impl Layout {
             return Ok(());
         }
 
-        if m.tail.is_some() {
-            // Use the same coordinates as offset() for mips sharing the tail block.
-            for z in 0..depth {
-                let (s, inner) = self.split(first + z);
-                let base = u64::from(s) * self.slice_size + m.offset;
-                let linear_z = z as usize * depth_pitch;
-                for y in 0..m.height {
-                    let tiled_row = base + self.row(m, y, inner);
-                    let linear_row = linear_z + y as usize * row_pitch;
-                    for x in 0..m.width {
-                        let tiled = (tiled_row + self.column(m, x)) as usize;
-                        copy_run::<DETILE>(src, dst, tiled, linear_row + x as usize * n, n);
-                    }
-                }
-            }
-            return Ok(());
-        }
-
         let table = self.table.ok_or(Error::Unsupported)?.0;
         let block_log2 = self.alignment.trailing_zeros();
         let block_bytes = self.alignment as usize;
+
+        if let Some(tail) = m.tail {
+            // Mip tails always lie inside a single block of `block_bytes`.
+            // The column runs are the same on every row and slice (column bits
+            // never overlap the row and depth bits they are or'ed with), so
+            // they are found once and equal aligned runs are copied as
+            // fixed-size chunks.
+            thread_local! {
+                static TAIL_RUNS: std::cell::RefCell<Vec<(usize, usize, usize)>> =
+                    const { std::cell::RefCell::new(Vec::new()) };
+            }
+            let [tx, ty, tz] = [tail.x as usize, tail.y as usize, tail.z as usize];
+            let w = m.width as usize;
+            TAIL_RUNS.with(|runs| {
+                let mut runs = runs.borrow_mut();
+                runs.clear();
+                let mut x = 0;
+                while x < w {
+                    let o = table.axes[0][tx + x] as usize;
+                    let mut k = 1;
+                    while x + k < w && table.axes[0][tx + x + k] as usize == o + k * n {
+                        k += 1;
+                    }
+                    runs.push((o, x * n, k * n));
+                    x += k;
+                }
+                // A mip can end partway through the last run. Check the other
+                // runs once so each row can copy them as fixed-size chunks.
+                let (body, last) = runs.split_at(runs.len().saturating_sub(1));
+                let chunk_size = body.first().map(|run| run.2).filter(|&size| {
+                    body.iter().all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
+                });
+                for z in 0..depth {
+                    let (s, inner) = self.split(first + z);
+                    let base = (u64::from(s) * self.slice_size + m.offset) as usize;
+                    let z_off = table.axes[2][tz + inner as usize] as usize;
+                    let linear_z = z as usize * depth_pitch;
+                    for y in 0..m.height as usize {
+                        let tiled_row = base + ((table.axes[1][ty + y] as usize) | z_off);
+                        let linear_row = linear_z + y * row_pitch;
+                        match chunk_size {
+                            Some(8) if tiled_row.is_multiple_of(8) => {
+                                copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row)
+                            }
+                            Some(16) if tiled_row.is_multiple_of(16) => {
+                                copy_runs::<16, DETILE>(src, dst, body, tiled_row, linear_row)
+                            }
+                            Some(32) if tiled_row.is_multiple_of(32) => {
+                                copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row)
+                            }
+                            Some(64) if tiled_row.is_multiple_of(64) => {
+                                copy_runs::<64, DETILE>(src, dst, body, tiled_row, linear_row)
+                            }
+                            Some(128) if tiled_row.is_multiple_of(128) => {
+                                copy_runs::<128, DETILE>(src, dst, body, tiled_row, linear_row)
+                            }
+                            _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
+                        }
+                        copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
+                    }
+                }
+            });
+            return Ok(());
+        }
 
         // Process one macro-tile at a time so each block stays hot in L1/L2
         // cache, bounds are checked once per block, and adjacent rows sharing
@@ -1038,6 +1084,35 @@ fn copy_run<const DETILE: bool>(
         (linear, tiled)
     };
     dst[to..][..len].copy_from_slice(&src[from..][..len]);
+}
+
+/// A row of equal runs is contiguous in linear memory. Treat it as a
+/// slice of arrays so only the tiled chunk needs a bounds check per copy.
+/// Use the byte ranges for irregular runs and the last run of each row.
+fn copy_runs<const N: usize, const DETILE: bool>(
+    src: &[u8],
+    dst: &mut [u8],
+    runs: &[(usize, usize, usize)],
+    tiled_row: usize,
+    linear_row: usize,
+) {
+    if N == 0 {
+        for &(tiled, linear, len) in runs {
+            copy_run::<DETILE>(src, dst, tiled_row + tiled, linear_row + linear, len);
+        }
+    } else if DETILE {
+        let tiled = src.as_chunks::<N>().0;
+        let linear = dst[linear_row..][..runs.len() * N].as_chunks_mut::<N>().0;
+        for (out, &(offset, ..)) in linear.iter_mut().zip(runs) {
+            *out = tiled[(tiled_row + offset) / N];
+        }
+    } else {
+        let tiled = dst.as_chunks_mut::<N>().0;
+        let linear = src[linear_row..][..runs.len() * N].as_chunks::<N>().0;
+        for (input, &(offset, ..)) in linear.iter().zip(runs) {
+            tiled[(tiled_row + offset) / N] = *input;
+        }
+    }
 }
 
 fn copy_block<const DETILE: bool>(
@@ -2380,6 +2455,39 @@ mod tests {
             layout.tile(&mut tiled[..short], 0, 0, &linear, 256, 0),
             too_small
         );
+    }
+
+    /// Of a part of a texture's bytes a caller moves the levels to where they lie in it, which need not be a whole
+    /// number of runs from its start.
+    #[test]
+    fn tail_levels_are_found_wherever_the_tail_block_lies() {
+        for element_bytes in [1, 2, 4, 8, 16] {
+            for moved in [0, 4, 8, 24, 4096] {
+                let d = desc(Dimension::Tex2d, [61, 64, 1], 7, element_bytes, 1, Swizzle::SW_64KB_S);
+                let mut layout = Layout::new(&d).unwrap();
+                (layout.slice_size, layout.size) = (layout.size + moved, layout.size + moved);
+                for m in &mut layout.mips {
+                    m.offset += moved;
+                }
+                let mut tiled = vec![0u8; layout.size as usize];
+                fill_pattern(&mut tiled, moved);
+                let n = element_bytes as usize;
+                for mip in layout.first_tail_mip..d.mips {
+                    let (w, h) = (layout.mips[mip as usize].width, layout.mips[mip as usize].height);
+                    let pitch = w as usize * n;
+                    let mut linear = vec![0u8; pitch * h as usize];
+                    layout.detile(&tiled, mip, 0, &mut linear, pitch, 0).unwrap();
+                    let mut back = vec![0u8; tiled.len()];
+                    layout.tile(&mut back, mip, 0, &linear, pitch, 0).unwrap();
+                    for (y, x) in (0..h).flat_map(|y| (0..w).map(move |x| (y, x))) {
+                        let at = layout.offset(mip, x, y, 0).unwrap() as usize;
+                        let row = y as usize * pitch + x as usize * n;
+                        assert_eq!(linear[row..][..n], tiled[at..][..n], "{element_bytes} bytes, {moved}, mip {mip}, {x}, {y}");
+                        assert_eq!(back[at..][..n], tiled[at..][..n], "{element_bytes} bytes, {moved}, mip {mip}, {x}, {y}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

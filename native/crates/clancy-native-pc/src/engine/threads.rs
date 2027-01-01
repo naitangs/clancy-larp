@@ -76,9 +76,18 @@ static PREPARED: std::sync::Mutex<Option<Live>> = std::sync::Mutex::new(None);
 // A pool with lent contexts still supports the title's switch.
 static FORCES_SYNC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_ONE_QUEUE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Async compute was switched off with the threads: all work goes to the graphics queue.
 /// Remains `false` when lending async contexts through [`beside`].
 pub(crate) fn one_queue() -> bool {
+    #[cfg(test)]
+    if let Some(override_on) = TEST_ONE_QUEUE.get() {
+        return override_on;
+    }
     FORCES_SYNC.load(Ordering::Acquire)
 }
 

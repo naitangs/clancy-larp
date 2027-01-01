@@ -276,13 +276,15 @@ fn show(window: HWND) {
 
 /// Paints a page into a layered window of this thread.
 pub(super) fn put(window: HWND, page: &Page, em: f32) {
-    let painted = paint(page, em);
-    let there = painted.and_then(|(size, texels)| {
-        let mut canvas = Canvas::new(size.map(|n| n as usize))?;
-        canvas.texels().copy_from_slice(&texels);
-        Ok((size, canvas))
-    });
-    let Ok((size, canvas)) = there else { return };
+    if let Ok((size, texels)) = paint(page, em) {
+        put_texels(window, size, &texels);
+    }
+}
+
+/// The same with what is painted already.
+pub(super) fn put_texels(window: HWND, size: [u32; 2], texels: &[u32]) {
+    let Ok(mut canvas) = Canvas::new(size.map(|n| n as usize)) else { return };
+    canvas.texels().copy_from_slice(texels);
     let size = SIZE { cx: size[0] as i32, cy: size[1] as i32 };
     let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
     // SAFETY: a window of this thread and a picture as large as is said.

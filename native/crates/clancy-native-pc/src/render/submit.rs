@@ -429,7 +429,11 @@ impl Submission {
                     self.signals.wake.0,
                 )
             };
-            let limit = if asked.is_err() || self.signals.any_late() { LOOK } else { INFINITE };
+            let limit = match () {
+                () if asked.is_err() || self.signals.looks() => LOOK,
+                () if self.signals.any_late() => ASLEEP,
+                () => INFINITE,
+            };
             // SAFETY: as above.
             unsafe { WaitForSingleObject(self.signals.wake.0, limit) };
         }
@@ -651,6 +655,10 @@ struct Signals {
     all: Mutex<HashMap<u64, Signal>>,
     late: Mutex<Vec<Late>>,
     any: AtomicBool,
+    /// One of them is a word that nothing wakes us for: others write it in memory, or its copies are on their way.
+    looks: AtomicBool,
+    /// What the card writes does not wake us either (`CLANCY_NATIVE_RENDER_WORDS_WAKE=0`, or Windows did not take the request).
+    deaf: AtomicBool,
     wake: Event,
     waits: AtomicU64,
     writes: AtomicU64,
@@ -670,6 +678,8 @@ impl Signals {
             all: Mutex::default(),
             late: Mutex::default(),
             any: AtomicBool::new(false),
+            looks: AtomicBool::new(false),
+            deaf: AtomicBool::new(!super::stays_on("CLANCY_NATIVE_RENDER_WORDS_WAKE")),
             wake,
             waits: AtomicU64::new(0),
             writes: AtomicU64::new(0),
@@ -709,7 +719,13 @@ impl Signals {
         let Some((fence, _)) = self.fence(address, Some(value)) else { return };
         // SAFETY: a fence that lives as long as `self`.
         let _ = unsafe { queue.Signal(&fence, value) };
-        self.is_late(Late { address, value, fence, by_card: true, behind: None });
+        self.is_late(Late { address, value, fence: fence.clone(), by_card: true, behind: None });
+        // (After that: the word may be there already, and whoever is woken has to find it in the list.)
+        // SAFETY: an event that lives as long as `self`; nobody closes it before the process ends.
+        if !self.deaf.load(Relaxed) && unsafe { fence.SetEventOnCompletion(value, self.wake.0) }.is_err() {
+            self.deaf.store(true, Relaxed);
+            self.look_from_now_on();
+        }
     }
 
     fn wait(&self, queue: &ID3D12CommandQueue, address: u64, value: u64) {
@@ -739,11 +755,24 @@ impl Signals {
     }
 
     fn is_late(&self, l: Late) {
+        let wakes = l.by_card && !self.deaf.load(Relaxed);
         lock(&self.late).push(l);
-        if !self.any.swap(true, Release) {
+        self.any.store(true, Release);
+        if !wakes {
+            self.look_from_now_on();
+        }
+    }
+
+    fn look_from_now_on(&self) {
+        if !self.looks.swap(true, Release) {
             // SAFETY: ours.
             let _ = unsafe { SetEvent(self.wake.0) };
         }
+    }
+
+    /// Whether words have to be looked at again and again.
+    fn looks(&self) -> bool {
+        self.looks.load(Acquire)
     }
 
     fn any_late(&self) -> bool {
@@ -789,6 +818,7 @@ impl Signals {
             false
         });
         self.any.store(!late.is_empty(), Release);
+        self.looks.store(!late.is_empty() && self.deaf.load(Relaxed) || late.iter().any(|l| !l.by_card), Release);
     }
 
     fn line(&self) -> String {

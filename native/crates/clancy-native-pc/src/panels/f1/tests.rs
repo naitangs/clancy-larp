@@ -426,6 +426,16 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
     extra::set(state().as_mut().unwrap(), told, 0);
     base::begin::rows(&file);
     assert!(crate::panels::building::tells());
+    // The same for the warnings of what holds the game back.
+    let warns = extra::start("perf_warnings").unwrap();
+    assert!(base::ready::not_ready(state().as_ref().unwrap(), look::Item::Start(warns)).is_none() && crate::panels::warns::tells());
+    extra::set(state().as_mut().unwrap(), warns, 1);
+    assert!(!crate::panels::warns::tells() && menus().contains("perf_warnings = 0"), "{}", menus());
+    crate::panels::warns::tell(true);
+    base::begin::rows(&file);
+    assert!(!crate::panels::warns::tells());
+    extra::set(state().as_mut().unwrap(), warns, 0);
+    assert!(crate::panels::warns::tells());
     // F7 changes the view unless the player wants it left alone, now and at the next start.
     let switch = extra::start("view_key").unwrap();
     assert!(base::ready::not_ready(state().as_ref().unwrap(), look::Item::Start(switch)).is_none() && crate::settings::f7_counts());

@@ -543,8 +543,12 @@ extern "system" fn first_in(name: *const u16, out: *mut WIN32_FIND_DATAW) -> HAN
     // SAFETY: the engine's text.
     let path = unsafe { wide(name) };
     if !is_kept(kept(), &path) {
-        // (It says the same to the player when its saves or photos lie somewhere else than we think: the log names the place.)
-        said(format_args!("the folder {path} could not be listed: {why}"));
+        // (It says the same to the player when its saves or photos lie somewhere else than we think: the log names the place. No error of ours: every
+        // game asks for a few folders that no installation has, and the launcher takes a log's last error for the reason why a game did not open.)
+        static NAMED: AtomicU64 = AtomicU64::new(0);
+        if NAMED.fetch_add(1, Relaxed) < 32 {
+            tracing::info!("files: the folder {path} could not be listed: {why}");
+        }
         // SAFETY: the engine may ask for it.
         unsafe { SetLastError(why.raw_os_error().unwrap_or_default() as u32) };
         return found;

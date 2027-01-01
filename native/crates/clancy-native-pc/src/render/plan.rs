@@ -167,6 +167,8 @@ pub struct Plan {
     pub stages: Vec<StagePlan>,
     /// The words of the root signature all this takes (at most 64).
     pub dwords: u32,
+    /// Its vertex program reads vertex buffers.
+    pub inputs: bool,
 }
 
 impl Plan {
@@ -213,7 +215,7 @@ mod tests {
     #[test]
     fn a_slots_entries_are_found_by_its_range() {
         let entries = [(1, 9), (2, 1), (2, 4)];
-        let plan = Plan { slot_entries: entries.to_vec(), slot_ranges: ranges(&entries), system: None, stages: Vec::new(), dwords: 0 };
+        let plan = Plan { slot_entries: entries.to_vec(), slot_ranges: ranges(&entries), system: None, stages: Vec::new(), dwords: 0, inputs: false };
         assert!(plan.entries_of(0).is_empty());
         assert_eq!(plan.entries_of(1), &[(1, 9)][..]);
         assert_eq!(plan.entries_of(2), &[(2, 1), (2, 4)][..]);

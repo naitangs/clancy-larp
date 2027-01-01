@@ -10,6 +10,10 @@
 //! A second pool ends the same way, at +0x3e425da: 40,000 entries of 16 bytes, one for each thing the engine has by its name while something names it.
 //! Three players' games ended there with 40,000 of 40,000 in use, two of them with details drawn four times as far and more (of the third it is
 //! not known). It has 60,000 now (0.3 MiB more); the table beside it is made after the pool's own number. Places have 16 bits.
+//!
+//! A third ends at +0x5248f91: 55,000 objects of 192 bytes that the engine's worker threads take. A player's game (16 GB of
+//! memory, a card with 8) ended there after an hour and 24 minutes, with 55,000 of 55,000 in use and four workers at the empty pool at once. It has
+//! 100,000 now (8.4 MiB more), and all who use it go by its own number. Whether they were many or never given back the log says from now on.
 
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 
@@ -24,9 +28,15 @@ const NAMED_AT: usize = 0x05DC_1020;
 const NAMED_ASKS: [u8; 5] = [0xE8, 0x1B, 0xDF, 0x30, 0xFF]; // call +0x50cef40
 const NAMED_PLACES: u32 = 60_000;
 
+/// Where the engine asks for the third pool's, and how many there are now. (A place has 17 bits, too.)
+const TASKS_AT: usize = 0x05AB_B940;
+const TASKS_ASKS: [u8; 5] = [0xE8, 0xFB, 0x35, 0x61, 0xFF]; // call +0x50cef40
+const TASKS_PLACES: u32 = 100_000;
+
 /// Where the engine has the pools' addresses, and in a pool: how many places there are, and how many are in use.
 const POOL: usize = 0x098F_1478;
 const NAMED_POOL: usize = 0x098D_26A0;
+const TASKS_POOL: usize = 0x098F_14D0;
 const COUNT: usize = 0xC;
 const USED: usize = 0x10;
 
@@ -36,6 +46,8 @@ static MOST: AtomicU32 = AtomicU32::new(0);
 static EVER: AtomicU32 = AtomicU32::new(0);
 /// Of the second pool, in all.
 static NAMED_EVER: AtomicU32 = AtomicU32::new(0);
+/// Of the third.
+static TASKS_EVER: AtomicU32 = AtomicU32::new(0);
 
 /// How many places are in use in the pool whose address is at `pool`, and how many there are; none before the engine has made it.
 ///
@@ -65,6 +77,10 @@ pub(super) fn look() {
     if let Some((used, _)) = unsafe { used(base, NAMED_POOL) } {
         NAMED_EVER.fetch_max(used, Relaxed);
     }
+    // SAFETY: as above.
+    if let Some((used, _)) = unsafe { used(base, TASKS_POOL) } {
+        TASKS_EVER.fetch_max(used, Relaxed);
+    }
 }
 
 /// How full the pool is, for the log.
@@ -78,7 +94,9 @@ pub(crate) fn line() -> Option<String> {
     let most = MOST.swap(0, Relaxed).max(now);
     // SAFETY: as above.
     let named = unsafe { used(base, NAMED_POOL) }.map_or_else(String::new, |(now, of)| format!("; things by name: {now} of {of}, at most {}", NAMED_EVER.load(Relaxed).max(now)));
-    Some(format!("the world's objects there in full: {now} of {of}, at most {most} since the last line and {} in all{named}", EVER.load(Relaxed).max(most)))
+    // SAFETY: as above.
+    let tasks = unsafe { used(base, TASKS_POOL) }.map_or_else(String::new, |(now, of)| format!("; the workers' objects: {now} of {of}, at most {}", TASKS_EVER.load(Relaxed).max(now)));
+    Some(format!("the world's objects there in full: {now} of {of}, at most {most} since the last line and {} in all{named}{tasks}", EVER.load(Relaxed).max(most)))
 }
 
 /// The answer instead of the question.
@@ -94,6 +112,8 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     unsafe { super::mend(base, AT, &ASKS, &says(PLACES), "room for the world's objects") }?;
     // SAFETY: as above.
     unsafe { super::mend(base, NAMED_AT, &NAMED_ASKS, &says(NAMED_PLACES), "room for things by name") }?;
+    // SAFETY: as above.
+    unsafe { super::mend(base, TASKS_AT, &TASKS_ASKS, &says(TASKS_PLACES), "room for the workers' objects") }?;
     BASE.store(base, Relaxed);
     Ok(())
 }
@@ -113,6 +133,11 @@ mod tests {
         const { assert!(super::NAMED_PLACES > 40_000 && super::NAMED_PLACES < 0xFFFE) };
         let by = i32::from_le_bytes(super::NAMED_ASKS[1..].try_into().unwrap());
         assert_eq!((super::NAMED_AT + 5).wrapping_add_signed(by as isize), 0x050C_EF40);
+        // The third's.
+        assert_eq!(super::says(super::TASKS_PLACES), [0xB8, 0xA0, 0x86, 0x01, 0]);
+        const { assert!(super::TASKS_PLACES > 55_000 && super::TASKS_PLACES < 0x1_FFFE) };
+        let by = i32::from_le_bytes(super::TASKS_ASKS[1..].try_into().unwrap());
+        assert_eq!((super::TASKS_AT + 5).wrapping_add_signed(by as isize), 0x050C_EF40);
     }
 
     #[test]

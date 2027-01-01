@@ -5,7 +5,8 @@
 //! Together that can be more than the frame took, for many threads work on one; and what the engine itself was slow with is not in it: a long frame
 //! with next to nothing noted is the engine's (or Windows').
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// What can hold a frame up.
@@ -45,10 +46,12 @@ pub(crate) enum On {
     TextureBooks,
     /// Somebody else has the books of the engine's memory on the card.
     SpaceBooks,
+    /// Memory of the card's goes back to Windows.
+    Freeing,
 }
 
 /// How many kinds there are.
-pub(crate) const KINDS: usize = 17;
+pub(crate) const KINDS: usize = 18;
 
 const NAMES: [&str; KINDS] = [
     "waiting for graphics programs",
@@ -68,6 +71,7 @@ const NAMES: [&str; KINDS] = [
     "lines for the log",
     "waiting for the textures' books",
     "waiting for the memory's books",
+    "giving the card's memory back",
 ];
 /// How many of the longest are told of at a time.
 const TOLD: usize = 4;
@@ -85,9 +89,65 @@ const FELT: Duration = Duration::from_millis(50);
 /// A frame may have been held up for so long.
 pub(crate) fn spent(on: On, time: Duration) {
     LONGEST[on as usize].fetch_max(time.as_nanos() as u64, Relaxed);
+    beside(on, time);
+}
+
+/// The same for a thread that no frame waits for: it is in the sum of all threads alone.
+fn beside(on: On, time: Duration) {
     let [all, times] = &SPENT[on as usize];
     all.fetch_add(time.as_nanos() as u64, Relaxed);
     times.fetch_add(1, Relaxed);
+}
+
+/// So much waits to go back at the most. With more, whoever has the next one lets it go himself: the card is to have its memory.
+const GOES_BACK: usize = 64;
+/// How many wait.
+static GOING: AtomicUsize = AtomicUsize::new(0);
+
+/// Lets go of memory of the card's, on a thread for that. Windows takes a few milliseconds to take a heap back, and some hundred or more while it moves
+/// memory about; the threads that find out that nothing uses one any more are those a frame waits for. While the card's memory is short it goes at
+/// once: what is made next is to find the room, and not to be put beside the card for a heap that is about to go.
+pub(super) fn freed<T: Send + 'static>(it: T) {
+    // (Tests count what is there right behind.)
+    if cfg!(test) || super::card::short() {
+        let began = Instant::now();
+        drop(it);
+        spent(On::Freeing, began.elapsed());
+    } else {
+        goes_beside(it);
+    }
+}
+
+/// [`freed`] on the thread for that.
+fn goes_beside<T: Send + 'static>(it: T) {
+    static BACK: OnceLock<Option<mpsc::Sender<Box<dyn Send>>>> = OnceLock::new();
+    let back = BACK.get_or_init(|| {
+        let (back, gone) = mpsc::channel::<Box<dyn Send>>();
+        let goes = move || {
+            for it in gone {
+                let began = Instant::now();
+                drop(it);
+                GOING.fetch_sub(1, Relaxed);
+                beside(On::Freeing, began.elapsed());
+            }
+        };
+        std::thread::Builder::new().name("pc-frees".into()).spawn(goes).ok().map(|_| back)
+    });
+    let mut it: Option<Box<dyn Send>> = Some(Box::new(it));
+    if let Some(back) = back
+        && GOING.load(Relaxed) < GOES_BACK
+    {
+        GOING.fetch_add(1, Relaxed);
+        it = back.send(it.take().expect("just put there")).err().map(|e| e.0);
+        if it.is_some() {
+            GOING.fetch_sub(1, Relaxed);
+        }
+    }
+    if it.is_some() {
+        let began = Instant::now();
+        drop(it);
+        spent(On::Freeing, began.elapsed());
+    }
 }
 
 /// Locks books, and counts the time if somebody else has them.
@@ -248,6 +308,21 @@ fn ms(time: Duration) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whoever finds out that something is used no more does not let it go himself.
+    #[test]
+    fn what_goes_back_goes_on_a_thread_of_its_own() {
+        struct Heap(mpsc::Sender<std::thread::ThreadId>);
+        impl Drop for Heap {
+            fn drop(&mut self) {
+                self.0.send(std::thread::current().id()).unwrap();
+            }
+        }
+        let (gone, by) = mpsc::channel();
+        goes_beside(vec![Heap(gone.clone()), Heap(gone)]);
+        let by = [(); 2].map(|()| by.recv_timeout(Duration::from_secs(20)).expect("it goes"));
+        assert!(by[0] == by[1] && by[0] != std::thread::current().id());
+    }
 
     #[test]
     fn a_long_call_into_the_driver_is_told_of_once_somebody_asks() {

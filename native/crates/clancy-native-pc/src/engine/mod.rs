@@ -14,7 +14,10 @@ mod patch_pair;
 mod joinwake;
 mod futex;
 mod spins;
+mod drawn_beside;
 mod hair;
+mod title_code;
+mod wheel_contacts;
 mod hotspots;
 mod detail_points;
 mod node_lock;
@@ -41,6 +44,7 @@ pub(crate) mod object_room;
 pub(crate) mod order;
 mod phase_room;
 mod split;
+mod photo_mode;
 mod picture_fixes;
 mod pool_empty;
 mod queue_put;
@@ -71,6 +75,7 @@ mod uploads;
 pub(crate) mod title_exe;
 mod vehicle_pool;
 pub mod view_angle;
+pub mod water_clock;
 pub mod water_order;
 mod weather;
 mod weathers;
@@ -223,6 +228,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     pool_empty::install(crate::title::BUILD, base);
     slot_pools::install(crate::title::BUILD, base);
     vehicle_pool::install(crate::title::BUILD, base);
+    wheel_contacts::install(crate::title::BUILD, base);
     queue_put::install(crate::title::BUILD, base);
     phase_room::install(crate::title::BUILD, base);
     node_lock::install(crate::title::BUILD, base);
@@ -231,6 +237,9 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     // (Mistakes of the game's own in its picture; each has its switch.)
     picture_fixes::install(crate::title::BUILD, base);
     near_detail::install(crate::title::BUILD, base);
+    drawn_beside::install(crate::title::BUILD, base);
+    // SAFETY: image mapped at `base` and idle.
+    unsafe { photo_mode::install(crate::title::BUILD, base) };
     tracing::info!("the engine: every change is in place");
     Ok(())
 }

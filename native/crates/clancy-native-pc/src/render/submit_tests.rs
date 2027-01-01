@@ -168,6 +168,45 @@ fn queues_wait_for_each_others_words_whichever_comes_first() {
     b.quiet();
 }
 
+/// A word the card writes is in memory as soon as the card has come to it: nobody looks for it again and again until then, and no batch has to end.
+#[test]
+fn a_word_the_card_writes_wakes_who_follows_it() {
+    let Some(b) = Bench::new() else { return };
+    let s = b.s.clone();
+    // (It ends with the process.)
+    std::thread::spawn(move || s.work());
+    let words = [const { AtomicU64::new(0) }; 2];
+    let at = words.each_ref().map(|w| w.as_ptr() as u64);
+    let signals = &b.s.signals;
+    let comes = |what: &str, f: &dyn Fn() -> bool| {
+        let began = Instant::now();
+        while !f() {
+            assert!(began.elapsed() < Duration::from_secs(5), "{what}");
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    };
+    // SAFETY: a plain creation.
+    let gate: ID3D12Fence = unsafe { b.gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    // SAFETY: a queue and a fence of the same device.
+    unsafe { b.s.queue(1).Wait(&gate, 1) }.unwrap();
+    b.s.go(1, vec![Order::Write { address: at[0], value: 3 }, Order::Write { address: at[0], value: 4 }]);
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(signals.any_late() && !signals.looks() && words[0].load(Relaxed) == 0);
+    // SAFETY: a plain call.
+    unsafe { gate.Signal(1) }.unwrap();
+    comes("the word is not in memory", &|| words[0].load(Acquire) == 4 && !signals.any_late());
+    // One nobody is seen to write is looked at, also beside one the card writes.
+    b.s.go(2, vec![Order::Wait { address: at[1], value: 1 }]);
+    assert!(signals.looks());
+    words[1].store(1, Release);
+    comes("the other word was not looked at", &|| !signals.any_late() && !signals.looks());
+    // Where Windows would not wake us all are looked at.
+    signals.deaf.store(true, Relaxed);
+    b.s.go(1, vec![Order::Write { address: at[0], value: 5 }]);
+    comes("the word was not looked at", &|| words[0].load(Acquire) == 5 && !signals.any_late());
+    b.quiet();
+}
+
 #[test]
 fn a_queue_waits_for_what_the_processor_writes() {
     for which in [0, 3] {

@@ -73,7 +73,7 @@ fn bars_in() -> f32 {
 /// How much of the height is black, from above and from below, beside an interface that is narrower than the picture: all of it if a menu stops
 /// the game; as much as the engine's bars take, which it draws into the interface only (for a picture of 2:1, a ninth of the height in all).
 pub(super) fn beside() -> f32 {
-    if PAUSE_BARS.load(Relaxed) && clancy_native_input::paused() { 1.0 } else { bars_in() / 18.0 }
+    if PAUSE_BARS.load(Relaxed) && clancy_native_input::paused() && !clancy_native_input::photo_mode() { 1.0 } else { bars_in() / 18.0 }
 }
 
 /// The window's buffers and where the picture lies in them.

@@ -17,13 +17,14 @@ use crate::d3d::err;
 const EVERY: Duration = Duration::from_secs(5);
 /// Read of each, at its beginning, its middle and its end.
 const STRETCH: u64 = 1 << 20;
-const MANY: usize = 4096;
+const MANY: usize = 8192;
 const ACROSS: u32 = 1024;
 
 /// A piece of memory: a heap, or a buffer with memory of its own.
 enum What {
     Heap(ID3D12Heap, Option<ID3D12Resource>),
     Buffer(ID3D12Resource),
+    Picture(ID3D12Resource),
 }
 
 struct Piece {
@@ -37,7 +38,7 @@ unsafe impl Send for Piece {}
 
 static ALL: Mutex<Vec<Piece>> = Mutex::new(Vec::new());
 
-fn on() -> bool {
+pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("CLANCY_NATIVE_PROBE").is_ok_and(|v| v.trim() == "1"))
 }
@@ -95,6 +96,23 @@ pub(super) fn crowds(device: &ID3D12Device) {
         }
         std::mem::forget(held);
     });
+}
+
+/// The same of a picture with memory of its own. (Read while others may draw into it: only the time counts.)
+pub(super) fn picture(device: &ID3D12Device, picture: &ID3D12Resource, bytes: u64) {
+    // SAFETY: a plain question.
+    if on() && bytes >= 4 << 20 && unsafe { picture.GetDesc() }.SampleDesc.Count == 1 {
+        // SAFETY: as above.
+        let flags = unsafe { picture.GetDesc() }.Flags;
+        let kind = if flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
+            "depths"
+        } else if flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) {
+            "targets"
+        } else {
+            "written"
+        };
+        add(device, Piece { kind, bytes, what: What::Picture(picture.clone()) });
+    }
 }
 
 /// This heap of the card's is one of those looked at.
@@ -168,7 +186,7 @@ impl Probe {
     fn new(device: &ID3D12Device) -> Result<Probe, String> {
         // SAFETY: plain creations.
         unsafe {
-            let of = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() };
+            let of = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() };
             let queue: ID3D12CommandQueue = device.CreateCommandQueue(&of).map_err(err("a queue"))?;
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(of.Type).map_err(err("an allocator"))?;
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, of.Type, &allocator, None).map_err(err("a list"))?;
@@ -189,7 +207,8 @@ impl Probe {
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err("a fence"))?,
                 event: CreateEventW(None, false, false, None).map_err(err("an event"))?,
                 answers: make(D3D12_HEAP_TYPE_READBACK, (MANY as u64 + 1) * 8, D3D12_RESOURCE_STATE_COPY_DEST)?,
-                sink: make(D3D12_HEAP_TYPE_DEFAULT, 8 << 20, D3D12_RESOURCE_STATE_COMMON)?,
+                // (It would go out of a full card itself, and what is read whole would look slow.)
+                sink: make(D3D12_HEAP_TYPE_DEFAULT, 256 << 20, D3D12_RESOURCE_STATE_COMMON).inspect(|s| super::card::stays_whole(device, s))?,
                 marks: marks.ok_or("no timestamps")?,
                 device: device.clone(),
                 queue,
@@ -232,7 +251,7 @@ impl Probe {
         all.retain(|p| {
             let one: Option<windows::core::IUnknown> = match &p.what {
                 What::Heap(h, _) => h.cast().ok(),
-                What::Buffer(b) => b.cast().ok(),
+                What::Buffer(b) | What::Picture(b) => b.cast().ok(),
             };
             // (Ours, and the one the question itself holds.)
             one.is_none_or(|u| !is_gone_but_for(&u, 2))
@@ -255,7 +274,7 @@ impl Probe {
             .filter_map(|(i, p)| {
                 let r = match &p.what {
                     What::Heap(_, over) => over.as_ref()?,
-                    What::Buffer(b) => b,
+                    What::Buffer(b) | What::Picture(b) => b,
                 };
                 Some([0, p.bytes / 2, p.bytes.saturating_sub(STRETCH)].map(|at| (i, at & !0xffff, r)))
             })
@@ -267,9 +286,28 @@ impl Probe {
         for _ in 0..3 {
             self.run(&read, &mut best)?;
         }
+        // (A depth picture is only read whole.)
+        for (b, (.., r)) in best.iter_mut().zip(&read) {
+            // SAFETY: a plain question.
+            let of = unsafe { r.GetDesc() };
+            if of.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
+                *b *= STRETCH as f64 / (of.Width * u64::from(of.Height) * 4).max(STRETCH) as f64;
+            }
+        }
         let mut sorted = best.clone();
         sorted.sort_by(f64::total_cmp);
         let usual = sorted.get(sorted.len() / 4).copied().unwrap_or_default();
+        let mut named = Vec::new();
+        for (n, &(i, _, r)) in read.iter().enumerate() {
+            if n % 3 == 0 && matches!(all[i].what, What::Picture(_)) && best[n] > usual * 4.0 && named.len() < 24 {
+                // SAFETY: a plain question.
+                let of = unsafe { r.GetDesc() };
+                named.push(format!("{}x{}x{} format {} {}", of.Width, of.Height, of.DepthOrArraySize, of.Format.0, all[i].kind));
+            }
+        }
+        if !named.is_empty() {
+            tracing::info!("PC renderer: probe: pictures outside: {}", named.join(", "));
+        }
         // Per kind: how many and their bytes; a third of a piece counts for each slow stretch.
         let mut kinds: Vec<(&str, usize, u64, u64, f64)> = Vec::new();
         for (n, &(i, ..)) in read.iter().enumerate() {
@@ -310,6 +348,30 @@ impl Probe {
                 let of = from.GetDesc();
                 if of.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
                     self.list.CopyBufferRegion(&self.sink, 0, from, at, STRETCH.min(of.Width - at));
+                } else if of.Format != DXGI_FORMAT_R32_UINT || of.Width != u64::from(ACROSS) {
+                    // A picture itself: a third of its first level's rows, at its beginning, its middle and its end, for each of the three.
+                    let mut foot = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+                    self.device.GetCopyableFootprints(&of, 0, 1, 0, Some(&mut foot), None, None, None);
+                    let high = foot.Footprint.Height;
+                    let rows = ((STRETCH / u64::from(foot.Footprint.RowPitch.max(1))) as u32 & !3).clamp(4, high.max(4));
+                    let top = (((n % 3) as u32 * (high.saturating_sub(rows))) / 2) & !3;
+                    let whole = of.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+                    if !whole {
+                        foot.Footprint.Height = rows;
+                    }
+                    foot.Footprint.Depth = 1;
+                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&self.sink),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: foot },
+                    };
+                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(from),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    };
+                    let part = D3D12_BOX { left: 0, top, front: 0, right: foot.Footprint.Width, bottom: (top + rows).min(high), back: 1 };
+                    self.list.CopyTextureRegion(&to, 0, 0, 0, &from, (!whole).then_some(&part as *const _));
                 } else {
                     let rows = (STRETCH / 4 / u64::from(ACROSS)) as u32;
                     let top = ((at / 4 / u64::from(ACROSS)) as u32).min(of.Height.saturating_sub(rows));

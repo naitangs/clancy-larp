@@ -185,6 +185,33 @@ struct Change {
     to: Layout,
     /// `None`: all of it.
     range: Option<Range>,
+    /// Planes whose twin copy can be skipped because the next dispatch overwrites every texel.
+    skip_copy: [bool; 2],
+}
+
+/// Returns true when `CLANCY_NATIVE_RENDER_HAND_ALL=1`, forcing every twin copy.
+pub(crate) fn force_all_copies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("CLANCY_NATIVE_RENDER_HAND_ALL").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Metadata for a compute shader guaranteed to overwrite every texel of its bound depth targets.
+pub(crate) struct FullOverwrite {
+    /// Table 1 entries holding the target UAV descriptors.
+    pub(crate) entries: &'static [u32],
+    /// Texels covered per thread group in X and Y.
+    pub(crate) texels: u32,
+    /// Optional table 1 CBV entry whose first two u32s specify the covered width/height.
+    pub(crate) within: Option<u32>,
+}
+
+/// Returns overwrite coverage metadata for known full-screen depth/stencil writers.
+pub(crate) fn full_overwrite(program: u64) -> Option<FullOverwrite> {
+    match program {
+        0xf0c9_1b4d_2578_f5bf => Some(FullOverwrite { entries: &[2, 6], texels: 8, within: None }),
+        0x53bf_43a0_abcc_da0e => Some(FullOverwrite { entries: &[1], texels: 8, within: Some(2) }),
+        _ => None,
+    }
 }
 
 /// The texture barriers to come. Those of one batch go into one call, in no order; what changes a part a second time waits for the next.
@@ -276,6 +303,9 @@ fn hand_over(list: &ID3D12GraphicsCommandList7, c: &Change) {
     let [mips, slices] = c.of;
     for i in c.parts().each(mips, slices) {
         let (plane, of_plane) = (i as u32 / (mips * slices), i as u32 % (mips * slices));
+        if c.skips_plane(plane) {
+            continue;
+        }
         let place = |resource: usize, part: u32| D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: as in [`barrier`].
             pResource: unsafe { std::mem::transmute::<usize, std::mem::ManuallyDrop<Option<ID3D12Resource>>>(resource) },
@@ -299,6 +329,17 @@ impl Change {
     /// It hands the texels to the twins or back.
     fn hands_over(&self) -> bool {
         self.twins[0] != 0 && (self.from == Layout::Written) != (self.to == Layout::Written)
+    }
+
+    /// Returns true if copying `plane` into its twin is suppressed by a full overwrite.
+    fn skips_plane(&self, plane: u32) -> bool {
+        self.to == Layout::Written && self.skip_copy[plane as usize]
+    }
+
+    /// Returns true if at least one plane still requires a copy.
+    fn needs_copy(&self) -> bool {
+        let [first, count] = self.parts().planes;
+        self.hands_over() && !(first..first + count).all(|plane| self.skips_plane(plane))
     }
 
     /// The part it is of, of a texture with twins.
@@ -364,7 +405,7 @@ impl Tracker {
         if alike {
             if from != target {
                 let whole = range == Range::whole(&state.tex);
-                *memory |= pending.push(Change { resource, near, twins, of, from, to: target, range: (!whole).then_some(range) });
+                *memory |= pending.push(Change { resource, near, twins, of, from, to: target, range: (!whole).then_some(range), skip_copy: [false; 2] });
                 range.each(mips, slices).for_each(|i| state.now[i] = target);
             }
             return;
@@ -372,7 +413,7 @@ impl Tracker {
         for i in range.each(mips, slices) {
             let (from, to) = (state.now[i], to(&state.want, i));
             if from != to {
-                *memory |= pending.push(Change { resource, near, twins, of, from, to, range: Some(Range::one(i as u32, mips, slices)) });
+                *memory |= pending.push(Change { resource, near, twins, of, from, to, range: Some(Range::one(i as u32, mips, slices)), skip_copy: [false; 2] });
                 state.now[i] = to;
             }
         }
@@ -547,6 +588,36 @@ impl Tracker {
         self.memory || !self.pending.changes.is_empty()
     }
 
+    /// Marks pending twin transitions for `tex` so planes overwritten in full skip copying from the depth resource.
+    pub(crate) fn mark_full_overwrite(&mut self, tex: &Tex, planes: [bool; 2]) {
+        if shape(tex)[..2] != [1, 1] {
+            return;
+        }
+        let resource = windows::core::Interface::as_raw(&tex.resource) as usize;
+        let changes = &mut self.pending.changes;
+        // Leave multi-batch or ping-ponged transitions intact.
+        if changes[..self.pending.batch].iter().any(|c| c.resource == resource)
+            || changes[self.pending.batch..].iter().any(|c| c.resource == resource && !(c.to == Layout::Written && c.hands_over()))
+        {
+            return;
+        }
+        // If two separate entries in the current batch touch the same resource, leave them untouched
+        // unless each is a distinct plain transition with no overlap.
+        let matching = changes[self.pending.batch..].iter().filter(|c| c.resource == resource).count();
+        if matching != 1 {
+            return;
+        }
+        for c in &mut changes[self.pending.batch..] {
+            if c.resource == resource && c.to == Layout::Written && c.hands_over() {
+                for p in 0..2 {
+                    if planes[p] {
+                        c.skip_copy[p] = true;
+                    }
+                }
+            }
+        }
+    }
+
     /// Puts the barriers that wait into the list.
     pub(crate) fn emit(&mut self, list: &ID3D12GraphicsCommandList7) {
         if self.pending.changes.is_empty() {
@@ -573,6 +644,13 @@ impl Tracker {
                     before.push(c.barrier(c.from, c.to));
                     continue;
                 }
+                if !c.needs_copy() {
+                    if c.from != Layout::Home {
+                        before.push(c.barrier(c.from, Layout::Home));
+                    }
+                    before.extend(c.of_twins(Layout::Home, Layout::Written));
+                    continue;
+                }
                 match (c.from, c.to) {
                     (Layout::Written, to) => {
                         before.extend(c.of_twins(Layout::Written, Layout::Home));
@@ -588,10 +666,10 @@ impl Tracker {
                     }
                 }
             }
-            let hands = of.iter().filter(|c| c.hands_over()).count() as u64;
+            let hands = of.iter().filter(|c| c.needs_copy()).count() as u64;
             self.counts.emitted += u64::from(put(list, self.memory && n == 0 || hands != 0, &before));
             if hands != 0 {
-                of.iter().filter(|c| c.hands_over()).for_each(|c| hand_over(list, c));
+                of.iter().filter(|c| c.needs_copy()).for_each(|c| hand_over(list, c));
                 self.counts.handed += hands;
                 self.counts.emitted += u64::from(put(list, true, &after));
             }
@@ -1009,6 +1087,44 @@ mod tests {
             assert_eq!((row(0, y), row(1, y), row(2, y), row(3, y)), (depth(3), depth(254), vec![7; 64], vec![0x85; 64]), "row {y}");
         }
         let said = gpu.complaints();
-        assert!(said.is_empty(), "{}", said.join(" | "));
+        assert_eq!(said.is_empty(), true, "{}", said.join(" | "));
+    }
+
+    #[test]
+    fn full_overwrite_skips_only_plain_single_batch_twin_copies() {
+        let Some(gpu) = Gpu::get() else { return };
+        let textures = Textures::new(&gpu.device).expect("textures");
+        let tex = texture(&textures, 1, 1, 19, DEPTH | UNORDERED);
+        if !tex.written() {
+            return;
+        }
+        let whole = Range::whole(&tex);
+        let mut t = Tracker::default();
+        t.segment();
+        t.enter();
+        t.state(&tex, whole, true, true);
+        assert_eq!(t.pending.changes.len(), 1);
+        assert!(t.pending.changes[0].needs_copy());
+        t.mark_full_overwrite(&tex, [true, false]);
+        assert!(t.pending.changes[0].skips_plane(0));
+        assert!(!t.pending.changes[0].skips_plane(1));
+        assert!(t.pending.changes[0].needs_copy());
+        t.mark_full_overwrite(&tex, [false, true]);
+        assert!(!t.pending.changes[0].needs_copy());
+        gpu.run(|l| {
+            t.emit(l);
+            t.leave();
+            t.emit(l);
+        });
+        assert!(gpu.complaints().is_empty(), "{}", gpu.complaints().join(" | "));
+
+        // Multi-batch transition (overlapping unequal ranges before emit) must NOT skip copies.
+        let mut t2 = Tracker::default();
+        t2.segment();
+        t2.enter();
+        t2.state(&tex, whole, true, true);
+        t2.state(&tex, Range { planes: [0, 1], ..whole }, false, true);
+        t2.mark_full_overwrite(&tex, [true, true]);
+        assert!(t2.pending.changes.iter().filter(|c| c.hands_over()).all(|c| c.needs_copy()));
     }
 }

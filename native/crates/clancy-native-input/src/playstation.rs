@@ -725,8 +725,11 @@ pub(super) unsafe fn install_hook(base: usize, size: usize) {
     if INSTALLED.swap(true, Ordering::AcqRel) {
         return;
     }
+    crate::impulse::guns::begin(base);
     CONNECTED_NOW.store(present(), Ordering::Release);
-    if !hooks_enabled() {
+    // Keep the early return unless an Xbox pad's gunfire triggers are enabled.
+    let ds = hooks_enabled();
+    if !ds && !crate::impulse::guns::wanted() {
         tracing::debug!("adaptive triggers: disabled (CLANCY_DS_TRIGGERS=0 or CLANCY_DUALSENSE=0)");
         return;
     }
@@ -811,7 +814,11 @@ unsafe extern "system" fn apply_hook(
         unsafe { std::mem::transmute(original) };
     // SAFETY: forwarded from the title's call.
     let result = unsafe { original(pad, list) };
-    if (enabled() || touchpads_play()) && !RELEASING.load(Ordering::Acquire) {
+    let guns = crate::impulse::guns::wanted();
+    if (enabled() || touchpads_play() || guns) && !RELEASING.load(Ordering::Acquire) {
+        if guns {
+            crate::impulse::guns::applied();
+        }
         // SAFETY: the list is the title's, and `capture` checks every pointer.
         unsafe { capture(IMAGE.load(Ordering::Acquire), list, feedback) };
     }
@@ -896,6 +903,7 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void, feedback: super::F
         let Some(effect) = super::ps5_trigger::decode(ty, &values) else {
             continue;
         };
+        crate::impulse::guns::heard(target == 3, effect);
         // A release is no effect: the pad loop sends the pad its release.
         // One the PS5's pad library would refuse leaves the trigger as it was.
         let Some(bytes) = super::ps5_trigger::encode(effect) else {

@@ -38,8 +38,8 @@ pub(super) fn imports() -> Vec<Ours> {
 }
 
 /// Where the engine writes to address nought on purpose, to end itself: when it has made no progress for half a minute ([`super::window`]). The first
-/// is a routine that the thread with the clock calls before it would do so itself, at the other two. (It has always been the first.)
-const STOOD_STILL: [usize; 3] = [0x23C_F683, 0x221_5C35, 0x221_5DA9];
+/// two are routines that the thread with the clock calls before it would do so itself, at the other two.
+const STOOD_STILL: [usize; 4] = [0x23C_F683, 0x29E_0880, 0x221_5C35, 0x221_5DA9];
 
 /// Where the engine stops the game itself (int3), and why, as far as that is known. The launcher says the same if it was at the start.
 const KNOWN_ENDS: [(usize, &str); 4] = [
