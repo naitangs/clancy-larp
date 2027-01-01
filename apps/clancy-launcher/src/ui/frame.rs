@@ -234,7 +234,11 @@ impl App {
                         .corner_radius(CornerRadius::same(R_SM)),
                 );
                 controls_left = controls_left.min(ver_btn.rect.left());
-                if ver_btn.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                if ver_btn
+                    .on_hover_text(fmt(self.t("ver_base_clancy"), &[paths::BASE_VERSION]))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
                     if has_new {
                         self.page = SETTINGS;
                     } else if self.task.is_none() && !matches!(self.check, Check::Dev | Check::Checking { .. }) {

@@ -544,7 +544,9 @@ pub fn pick_asset<'a>(release: &'a Release, curated: Option<&Curated>) -> Option
     };
     let zips = release.assets.iter().filter(|a| lower_ext(&a.name) == "zip").filter(allowed);
     let best_zip = zips.min_by_key(|a| (!a.name.to_ascii_lowercase().contains("clancy"), a.name.len()));
-    best_zip.or_else(|| release.assets.iter().filter(|a| matches!(lower_ext(&a.name).as_str(), "asi" | "dll")).find(allowed))
+    best_zip
+        .or_else(|| release.assets.iter().filter(|a| matches!(lower_ext(&a.name).as_str(), "asi" | "dll")).find(allowed))
+        .or_else(|| release.assets.iter().filter(|a| lower_ext(&a.name) == "luau").find(allowed))
 }
 
 /// A release's checksum file (`SHA256SUMS*`, `*.sha256`), for a file the release gives no digest of.
@@ -712,8 +714,11 @@ pub fn plan(members: &[Member]) -> Result<Plan, String> {
     Ok(out)
 }
 
-/// Like [`plan`], for a user-selected local package: at the root folder it also keeps top-level
-/// config files (`.ini`, `.toml`, `.json`, `.cfg`) alongside `.asi` and `.dll`.
+/// Like [`plan`], for a user-selected local package or custom URL release:
+/// - For native `.asi`/`.dll` mods: keeps `.asi`, `.dll`, top-level config files (`.ini`, `.toml`,
+///   `.json`, `.cfg`), and companion subfolders.
+/// - For VISE `.luau` script mods (when no `.asi`/`.dll` exists): maps the script, configs, and
+///   companion folders under `vise/scripts/`.
 pub fn plan_local(members: &[Member]) -> Result<Plan, String> {
     let mut files = Vec::new();
     for m in members {
@@ -734,24 +739,41 @@ pub fn plan_local(members: &[Member]) -> Result<Plan, String> {
     }
     let depth = |n: &str| n.matches('/').count();
     let folder = |n: &str| n.rsplit_once('/').map_or(String::new(), |(d, _)| format!("{d}/"));
-    let root = ["asi", "dll"]
+    let native_root = ["asi", "dll"]
         .iter()
-        .find_map(|ext| files.iter().filter(|(_, n, _)| lower_ext(n) == *ext && !never_copied(n)).map(|(_, n, _)| n.as_str()).min_by_key(|n| depth(n)).map(folder))
-        .ok_or("the package has no .asi nor .dll to install")?;
+        .find_map(|ext| files.iter().filter(|(_, n, _)| lower_ext(n) == *ext && !never_copied(n)).map(|(_, n, _)| n.as_str()).min_by_key(|n| depth(n)).map(folder));
+    let (root, is_luau) = match native_root {
+        Some(r) => (r, false),
+        None => {
+            let luau_root = files
+                .iter()
+                .filter(|(_, n, _)| lower_ext(n) == "luau" && !never_copied(n))
+                .map(|(_, n, _)| n.as_str())
+                .min_by_key(|n| depth(n))
+                .map(folder)
+                .ok_or("the package has no .asi, .dll, nor .luau to install")?;
+            (luau_root, true)
+        }
+    };
     let mut out = Vec::new();
     let mut bytes = 0u64;
     for (kept, name, size) in &files {
         let Some(rel) = name.strip_prefix(&root) else { continue };
-        if rel.split('/').next().is_some_and(|first| first.eq_ignore_ascii_case(UNSUPPORTED_LOADER)) && rel.contains('/') {
+        if !is_luau && rel.split('/').next().is_some_and(|first| first.eq_ignore_ascii_case(UNSUPPORTED_LOADER)) && rel.contains('/') {
             return Err(format!("the package has files for VISE's folder, which only the checked list installs: {name}"));
         }
         let top = !rel.contains('/');
-        let keep_top = matches!(lower_ext(rel).as_str(), "asi" | "dll" | "ini" | "toml" | "json" | "cfg");
+        let keep_top = if is_luau {
+            matches!(lower_ext(rel).as_str(), "luau" | "ini" | "toml" | "json" | "cfg")
+        } else {
+            matches!(lower_ext(rel).as_str(), "asi" | "dll" | "ini" | "toml" | "json" | "cfg")
+        };
         if never_copied(rel) || (top && !keep_top) {
             continue;
         }
+        let dest = if is_luau { format!("vise/scripts/{rel}") } else { rel.to_owned() };
         bytes += size;
-        out.push((kept.clone(), rel.to_owned()));
+        out.push((kept.clone(), dest));
     }
     if out.len() > FILES_MOST || bytes > BYTES_MOST {
         return Err(format!("the package is too large ({} files, {} MB)", out.len(), bytes >> 20));
@@ -759,7 +781,46 @@ pub fn plan_local(members: &[Member]) -> Result<Plan, String> {
     Ok(out)
 }
 
-/// Preview of a local `.zip`, `.dll`, or `.asi` mod before copying any file into `mods\`.
+/// Chooses the destination prefix under `mods\` for a mod:
+/// - VISE and VISE scripts (`vise/...`) stay under `mods\vise\`.
+/// - Existing managed mods keep their current prefix (`packages/<pkg>/` or flat `""`).
+/// - Untracked DLLs/ASIs already sitting loosely in `mods\` are adopted in place (`""`).
+/// - Every new DLL/ASI mod is isolated in `mods\packages\<id>\` (version-independent folder name).
+fn target_prefix(home: &Path, mods: &Path, id: &str, plan: &Plan) -> String {
+    if plan.iter().any(|(_, rel)| rel.to_ascii_lowercase().starts_with("vise/")) {
+        return String::new();
+    }
+    if let Some(prev) = installed(home).into_iter().find(|r| r.id == id) {
+        let pkg_prefix = prev.files.iter().find_map(|(f, _)| {
+            let rest = f.strip_prefix("packages/")?;
+            let (pkg, _) = rest.split_once('/')?;
+            Some(format!("packages/{pkg}/"))
+        });
+        return pkg_prefix.unwrap_or_default();
+    }
+    let loose_exists = plan.iter().any(|(_, rel)| {
+        !rel.contains('/')
+            && matches!(lower_ext(rel).as_str(), "asi" | "dll")
+            && (mods.join(rel).is_file() || mods.join(format!("{rel}{}", crate::mods::OFF)).is_file())
+    });
+    if loose_exists {
+        return String::new();
+    }
+    format!("{}/{id}/", crate::mods::PACKAGES_DIR)
+}
+
+fn apply_prefix(plan: &mut Plan, prefix: &str) {
+    if prefix.is_empty() {
+        return;
+    }
+    for (_, rel) in plan.iter_mut() {
+        if !rel.starts_with(prefix) {
+            *rel = format!("{prefix}{rel}");
+        }
+    }
+}
+
+/// Preview of a local `.zip`, `.dll`, `.asi`, or `.luau` mod before copying any file into `mods\`.
 #[derive(Clone, Debug)]
 pub struct LocalPreview {
     pub source: PathBuf,
@@ -773,6 +834,7 @@ pub struct LocalPreview {
     pub skipped_count: usize,
     pub updating_existing: bool,
     pub existing_untracked: Vec<String>,
+    pub needs_vise: bool,
 }
 
 /// Normalizes a mod name or filename stem into a safe record id (`a-z`, `0-9`, `-`).
@@ -818,7 +880,7 @@ fn inspect_local_inner(home: &Path, mods: &Path, source: &Path, target_id: Optio
         bail!("{} is {} MB, more than the launcher takes", src_name, meta.len() >> 20);
     }
     let mut declared: Vec<(String, u64)> = Vec::new();
-    let (plan, skipped_count, mut version) = if ext == "zip" {
+    let (mut plan, skipped_count, mut version) = if ext == "zip" {
         let bytes = std::fs::read(source).with_context(|| format!("reading {}", source.display()))?;
         let members = zip_members_at_most(&bytes, FILES_MOST).context("the package is not a zip the launcher reads (or has a link or too many files)")?;
         declared = members.iter().map(|m| (m.name.clone(), m.size)).collect();
@@ -827,7 +889,7 @@ fn inspect_local_inner(home: &Path, mods: &Path, source: &Path, target_id: Optio
         let skipped = file_members.saturating_sub(plan.len());
         let ver = crate::mods::extract_version_token(&src_name).unwrap_or_default();
         (plan, skipped, ver)
-    } else if matches!(ext.as_str(), "dll" | "asi") {
+    } else if matches!(ext.as_str(), "dll" | "asi" | "luau") {
         if never_copied(&src_name) {
             bail!("{src_name} is not a file the launcher copies");
         }
@@ -838,24 +900,41 @@ fn inspect_local_inner(home: &Path, mods: &Path, source: &Path, target_id: Optio
             bail!("a file name the launcher does not take: {src_name}");
         }
         declared.push((src_name.clone(), meta.len()));
-        let ver = crate::mods::file_version(source).or_else(|| crate::mods::extract_version_token(&src_name)).unwrap_or_default();
-        (vec![(src_name.clone(), src_name.clone())], 0, ver)
+        let ver = if ext == "luau" {
+            crate::mods::extract_version_token(&src_name).unwrap_or_default()
+        } else {
+            crate::mods::file_version(source).or_else(|| crate::mods::extract_version_token(&src_name)).unwrap_or_default()
+        };
+        let dest = if ext == "luau" { format!("vise/scripts/{src_name}") } else { src_name.clone() };
+        (vec![(src_name.clone(), dest)], 0, ver)
     } else {
-        bail!("unsupported file type: {src_name} (choose a .zip, .dll, or .asi)");
+        bail!("unsupported file type: {src_name} (choose a .zip, .dll, .asi, or .luau)");
     };
 
+    let needs_vise = plan.iter().any(|(_, rel)| rel.to_ascii_lowercase().starts_with("vise/scripts/"));
     let entries: Vec<String> = plan
         .iter()
-        .filter(|(_, rel)| !rel.contains('/') && matches!(lower_ext(rel).as_str(), "asi" | "dll"))
+        .filter(|(_, rel)| {
+            (!rel.contains('/') && matches!(lower_ext(rel).as_str(), "asi" | "dll"))
+                || (rel.to_ascii_lowercase().starts_with("vise/scripts/")
+                    && rel.matches('/').count() == 2
+                    && lower_ext(rel) == "luau")
+        })
         .map(|(_, rel)| rel.clone())
         .collect();
     if entries.is_empty() {
-        bail!("the package has no .asi nor .dll to install");
+        bail!("the package has no .asi, .dll, nor .luau to install");
     }
 
     let mut folders: Vec<String> = plan
         .iter()
-        .filter_map(|(_, rel)| rel.split_once('/').map(|(d, _)| d.to_owned()))
+        .filter_map(|(_, rel)| {
+            if needs_vise {
+                rel.strip_prefix("vise/scripts/")?.split_once('/').map(|(d, _)| d.to_owned())
+            } else {
+                rel.split_once('/').map(|(d, _)| d.to_owned())
+            }
+        })
         .collect();
     folders.sort_by_key(|a| a.to_ascii_lowercase());
     folders.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
@@ -871,6 +950,8 @@ fn inspect_local_inner(home: &Path, mods: &Path, source: &Path, target_id: Optio
         None => slug_id(&primary_stem),
     };
     let record = record_path(home, &id).context("a mod id the launcher does not take")?;
+    let prefix = target_prefix(home, mods, &id, &plan);
+    apply_prefix(&mut plan, &prefix);
     let records = installed(home);
     let updating_existing = record.is_file();
     let ours = |rel: &str| records.iter().any(|r| r.id == id && r.files.iter().any(|(f, _)| f.eq_ignore_ascii_case(rel)));
@@ -906,6 +987,7 @@ fn inspect_local_inner(home: &Path, mods: &Path, source: &Path, target_id: Optio
         skipped_count,
         updating_existing,
         existing_untracked,
+        needs_vise,
     };
     Ok((preview, plan, declared))
 }
@@ -938,6 +1020,7 @@ pub fn install_local(home: &Path, mods: &Path, source: &Path, target_id: Option<
         dir
     };
     let entry = Entry { id: preview.id.clone(), name: preview.name.clone(), ..Entry::default() };
+    let prefix = target_prefix(home, mods, &preview.id, &plan);
     let mut ready = Prepared {
         entry,
         curated: None,
@@ -948,6 +1031,7 @@ pub fn install_local(home: &Path, mods: &Path, source: &Path, target_id: Option<
         from,
         work,
         allow_untracked: true,
+        prefix,
     };
     let mut bytes = 0u64;
     for (kept, rel) in &ready.plan {
@@ -1065,6 +1149,179 @@ pub fn set_record_repo(home: &Path, mods: &Path, id: &str, name: &str, version: 
     std::fs::create_dir_all(records_dir(home))?;
     std::fs::write(&path, rec.text())?;
     Ok(rec)
+}
+
+fn is_loose_managed(rec: &Record) -> bool {
+    !rec.files.is_empty()
+        && !rec.files.iter().any(|(f, _)| {
+            let lower = f.to_ascii_lowercase();
+            lower.starts_with("vise/") || lower.starts_with("packages/")
+        })
+}
+
+/// Managed mods whose files currently live directly at the top level of `mods\` instead of under
+/// `mods\packages\<id>\` (excluding VISE and VISE scripts).
+pub fn loose_managed_mods(home: &Path) -> Vec<Record> {
+    let mut loose: Vec<Record> = installed(home).into_iter().filter(is_loose_managed).collect();
+    loose.sort_by(|a, b| a.id.cmp(&b.id));
+    loose
+}
+
+fn move_file_safe(src: &Path, dst: &Path) -> Result<bool> {
+    if !src.is_file() {
+        return Ok(false);
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if std::fs::rename(src, dst).is_err() {
+        std::fs::copy(src, dst).with_context(|| format!("moving {} to {}", src.display(), dst.display()))?;
+        std::fs::remove_file(src).with_context(|| format!("removing {}", src.display()))?;
+    }
+    Ok(true)
+}
+
+fn move_dir_contents(src_dir: &Path, dst_dir: &Path) -> Result<usize> {
+    if !src_dir.is_dir() {
+        return Ok(0);
+    }
+    let mut moved = 0usize;
+    let Ok(entries) = std::fs::read_dir(src_dir) else {
+        return Ok(0);
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let dst = dst_dir.join(entry.file_name());
+        if p.is_dir() {
+            moved += move_dir_contents(&p, &dst)?;
+        } else if p.is_file() && move_file_safe(&p, &dst)? {
+            moved += 1;
+        }
+    }
+    let _ = std::fs::remove_dir(src_dir);
+    Ok(moved)
+}
+
+/// Moves every loose managed mod (non-VISE, not yet under `mods\packages\`) into its own
+/// version-independent folder `mods\packages\<id>\`, carrying companion folders, runtime saves,
+/// and sibling config/log/data files along, and rewrites each mod's record.
+pub fn organize_installed(home: &Path, mods: &Path) -> Result<Vec<(String, usize)>> {
+    use std::collections::HashSet;
+    const SIBLING_EXTS: &[&str] = &["ini", "log", "cfg", "toml", "json", "txt", "dat", "bak", "sav", "db", "tsv", "csv"];
+
+    let all_records = installed(home);
+    let loose: Vec<Record> = all_records.iter().filter(|r| is_loose_managed(r)).cloned().collect();
+    let mut organized = Vec::new();
+
+    for mut rec in loose {
+        let pkg_prefix = format!("{}/{}/", crate::mods::PACKAGES_DIR, rec.id);
+        let pkg_dir = mods.join(crate::mods::PACKAGES_DIR).join(&rec.id);
+
+        let mut other_owned_files: HashSet<String> = HashSet::new();
+        let mut other_owned_dirs: HashSet<String> = HashSet::new();
+        for other in &all_records {
+            if other.id == rec.id {
+                continue;
+            }
+            for (f, _) in &other.files {
+                other_owned_files.insert(f.to_ascii_lowercase());
+                if let Some((top, _)) = f.split_once('/') {
+                    other_owned_dirs.insert(top.to_ascii_lowercase());
+                } else if let Some(stem) = Path::new(f).file_stem().and_then(|s| s.to_str()) {
+                    other_owned_dirs.insert(stem.to_ascii_lowercase());
+                }
+            }
+        }
+
+        let mut rec_dirs: Vec<String> = Vec::new();
+        let mut rec_dirs_seen: HashSet<String> = HashSet::new();
+        let mut rec_stems: HashSet<String> = HashSet::new();
+        for (rel, _) in &rec.files {
+            if let Some((top, _)) = rel.split_once('/') {
+                let lower = top.to_ascii_lowercase();
+                if lower != crate::mods::PACKAGES_DIR && lower != "vise" && !other_owned_dirs.contains(&lower) && rec_dirs_seen.insert(lower) {
+                    rec_dirs.push(top.to_owned());
+                }
+            } else if matches!(lower_ext(rel).as_str(), "asi" | "dll")
+                && let Some(stem) = Path::new(rel).file_stem().and_then(|s| s.to_str())
+            {
+                rec_stems.insert(stem.to_ascii_lowercase());
+            }
+        }
+
+        let mut moved = 0usize;
+
+        // Phase A: tracked files (including disabled `.off` variants).
+        for (rel, _) in &rec.files {
+            let win_rel = rel.replace('/', "\\");
+            let src = mods.join(&win_rel);
+            let dst = pkg_dir.join(&win_rel);
+            if move_file_safe(&src, &dst)? {
+                moved += 1;
+            }
+            let off_rel = format!("{rel}{}", crate::mods::OFF);
+            let off_win = off_rel.replace('/', "\\");
+            if move_file_safe(&mods.join(&off_win), &pkg_dir.join(&off_win))? {
+                moved += 1;
+            }
+        }
+
+        // Phase B: companion folders and untracked runtime saves.
+        if let Ok(entries) = std::fs::read_dir(mods) {
+            for entry in entries.flatten() {
+                if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let lower = name.to_ascii_lowercase();
+                if lower == crate::mods::PACKAGES_DIR || lower == "vise" || other_owned_dirs.contains(&lower) {
+                    continue;
+                }
+                if rec_stems.contains(&lower) && rec_dirs_seen.insert(lower) {
+                    rec_dirs.push(name);
+                }
+            }
+        }
+        for d in &rec_dirs {
+            moved += move_dir_contents(&mods.join(d), &pkg_dir.join(d))?;
+        }
+
+        // Phase C: sibling config/log/data files at `mods\` root.
+        if let Ok(entries) = std::fs::read_dir(mods) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let lower_name = name.to_ascii_lowercase();
+                if other_owned_files.contains(&lower_name) {
+                    continue;
+                }
+                let ext = lower_ext(&name);
+                if !SIBLING_EXTS.contains(&ext.as_str()) {
+                    continue;
+                }
+                let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else { continue };
+                if rec_stems.contains(&stem.to_ascii_lowercase()) && move_file_safe(&p, &pkg_dir.join(&name))? {
+                    moved += 1;
+                }
+            }
+        }
+
+        // Phase D: rewrite record with `packages/<id>/...` paths.
+        for (rel, _) in &mut rec.files {
+            if !rel.to_ascii_lowercase().starts_with(&pkg_prefix.to_ascii_lowercase()) {
+                *rel = format!("{pkg_prefix}{rel}");
+            }
+        }
+        if let Some(path) = record_path(home, &rec.id) {
+            std::fs::create_dir_all(records_dir(home))?;
+            std::fs::write(path, rec.text())?;
+        }
+        organized.push((rec.display_name().to_owned(), moved));
+    }
+    Ok(organized)
 }
 
 /// Installs a local mod and optionally links it directly to a matched catalog entry.
@@ -1203,6 +1460,7 @@ pub struct Prepared {
     from: PathBuf,
     work: PathBuf,
     allow_untracked: bool,
+    prefix: String,
 }
 
 impl Drop for Prepared {
@@ -1252,7 +1510,7 @@ pub fn prepare_with(home: &Path, mods: &Path, entry: &Entry, use_latest: bool, a
     let work = std::env::temp_dir().join(format!("clancy-mod-{}-{}", entry.id, std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work)?;
-    let mut ready = Prepared { entry: entry.clone(), curated: cfg_curated, tag: release.tag.clone(), asset: asset.name.clone(), sha256: want.clone(), plan: Vec::new(), from: work.clone(), work: work.clone(), allow_untracked };
+    let mut ready = Prepared { entry: entry.clone(), curated: cfg_curated, tag: release.tag.clone(), asset: asset.name.clone(), sha256: want.clone(), plan: Vec::new(), from: work.clone(), work: work.clone(), allow_untracked, prefix: String::new() };
     let file = work.join(&asset.name);
     clancy_net::download_at_most(&asset.url, &file, ASSET_MOST, |done, _| say(progress, format!("{}: {} MB", asset.name, done >> 20)))?;
     let got = clancy_net::sha256_file(&file)?;
@@ -1277,8 +1535,12 @@ pub fn prepare_with(home: &Path, mods: &Path, entry: &Entry, use_latest: bool, a
         if never_copied(&asset.name) {
             bail!("{} is not a file the launcher copies", asset.name);
         }
-        ready.plan = vec![(asset.name.clone(), asset.name.clone())];
+        let dest = if lower_ext(&asset.name) == "luau" { format!("vise/scripts/{}", asset.name) } else { asset.name.clone() };
+        ready.plan = vec![(asset.name.clone(), dest)];
     }
+    let prefix = target_prefix(home, mods, &entry.id, &ready.plan);
+    apply_prefix(&mut ready.plan, &prefix);
+    ready.prefix = prefix;
     // Something that runs: a library, or a script VISE runs (a mod on it may be a script alone).
     let runs = |rel: &str| matches!(lower_ext(rel).as_str(), "asi" | "dll") || (rel.starts_with("vise/scripts/") && lower_ext(rel) == "luau");
     if !ready.plan.iter().any(|(_, rel)| runs(rel)) {
@@ -1453,16 +1715,20 @@ fn finish(home: &Path, mods: &Path, ready: &Prepared, record: &Path, before: Opt
             remove_file(mods, rel);
         }
     }
-    let cfg_files: Vec<&String> = ready.curated.map(|c| c.cfg.iter().map(|(f, _)| f).collect()).unwrap_or_default();
+    let cfg_root = if ready.prefix.is_empty() { mods.to_path_buf() } else { mods.join(ready.prefix.replace('/', "\\")) };
+    let cfg_files: Vec<String> = ready
+        .curated
+        .map(|c| c.cfg.iter().map(|(f, _)| if ready.prefix.is_empty() || f.to_ascii_lowercase().starts_with("vise/") { f.clone() } else { format!("{}{f}", ready.prefix) }).collect())
+        .unwrap_or_default();
     // Those that were there before this install (the player's, an earlier install's) are not made here.
     let there: Vec<bool> = cfg_files.iter().map(|f| mods.join(f.replace('/', "\\")).exists()).collect();
     let earlier = |f: &str| before.as_ref().is_some_and(|b| b.files.iter().any(|(n, _)| n.eq_ignore_ascii_case(f)));
-    let keys = ready.curated.map(|c| write_cfg(mods, c)).unwrap_or_default();
+    let keys = ready.curated.map(|c| write_cfg(&cfg_root, c)).unwrap_or_default();
     // The settings files the launcher made are the mod's too: Remove takes them out (never one that
     // was there before, unless an earlier install of this mod made it).
     for (file, was) in cfg_files.iter().zip(there) {
         if (!was || earlier(file)) && !files.iter().any(|(f, _)| f.eq_ignore_ascii_case(file)) && mods.join(file.replace('/', "\\")).is_file() {
-            files.push(((*file).clone(), clancy_net::sha256_file(&mods.join(file.replace('/', "\\"))).unwrap_or_default()));
+            files.push((file.clone(), clancy_net::sha256_file(&mods.join(file.replace('/', "\\"))).unwrap_or_default()));
         }
     }
     let keep_name = ready.entry.repo.is_empty()
@@ -2070,7 +2336,7 @@ mod tests {
         };
         let before = Record { id: "m".into(), files: vec![("a.asi".into(), sha(b"old")), ("b.json".into(), sha(b"old")), ("c.asi".into(), sha(b"old"))], ..Record::default() };
         let plan: Plan = vec![("a.asi".into(), "a.asi".into()), ("b.json".into(), "b.json".into()), ("c.asi".into(), "c.asi".into())];
-        let ready = Prepared { entry: Entry::default(), curated: None, tag: String::new(), asset: String::new(), sha256: String::new(), plan, from: src.clone(), work: dir.join("work-none"), allow_untracked: false };
+        let ready = Prepared { entry: Entry::default(), curated: None, tag: String::new(), asset: String::new(), sha256: String::new(), plan, from: src.clone(), work: dir.join("work-none"), allow_untracked: false, prefix: String::new() };
         let mut made = Vec::new();
         let (_, restored) = copy_plan(&mods, &ready, Some(&before), &mut made).unwrap();
         assert_eq!(std::fs::read(mods.join("a.asi")).unwrap(), b"new", "code put back");
@@ -2377,19 +2643,22 @@ mod tests {
         assert_eq!(preview.name, "MyMod");
         assert_eq!(preview.version, "v0.1.0");
         assert!(!preview.updating_existing);
+        assert!(!preview.needs_vise);
         assert_eq!(preview.file_count, 4);
 
+        let pkg = mods.join("packages").join("mymod");
         let progress = Progress::default();
         let inst1 = install_local(&home, &mods, &zip1, None, &progress).unwrap();
         assert_eq!(inst1.record.tag, "v0.1.0");
         assert!(inst1.record.is_local());
         assert_eq!(inst1.record.display_name(), "MyMod");
-        assert!(mods.join("mymod.dll").is_file());
-        assert!(mods.join("MyMod").join("old.txt").is_file());
+        assert!(pkg.join("mymod.dll").is_file(), "new mod isolated in mods/packages/mymod");
+        assert!(!mods.join("mymod.dll").exists(), "not dumped loosely at top of mods/");
+        assert!(pkg.join("MyMod").join("old.txt").is_file());
 
         // User edits ini and disables the dll (.off)
-        std::fs::write(mods.join("mymod.ini"), b"opt=user_choice\r\n").unwrap();
-        std::fs::rename(mods.join("mymod.dll"), mods.join("mymod.dll.off")).unwrap();
+        std::fs::write(pkg.join("mymod.ini"), b"opt=user_choice\r\n").unwrap();
+        std::fs::rename(pkg.join("mymod.dll"), pkg.join("mymod.dll.off")).unwrap();
 
         let preview2 = inspect_local(&home, &mods, &zip2, Some(&preview.id)).unwrap();
         assert!(preview2.updating_existing);
@@ -2397,17 +2666,31 @@ mod tests {
 
         let inst2 = install_local(&home, &mods, &zip2, Some(&preview.id), &progress).unwrap();
         assert_eq!(inst2.record.tag, "v0.2.0");
-        assert_eq!(std::fs::read_to_string(mods.join("mymod.ini")).unwrap(), "opt=user_choice\r\n", "user ini kept");
-        assert!(!mods.join("mymod.dll").exists() && mods.join("mymod.dll.off").is_file(), ".off stayed off");
-        assert_eq!(std::fs::read(mods.join("mymod.dll.off")).unwrap(), b"v2", "code updated");
-        assert!(!mods.join("MyMod").join("old.txt").exists(), "obsolete file removed");
+        assert_eq!(std::fs::read_to_string(pkg.join("mymod.ini")).unwrap(), "opt=user_choice\r\n", "user ini kept");
+        assert!(!pkg.join("mymod.dll").exists() && pkg.join("mymod.dll.off").is_file(), ".off stayed off");
+        assert_eq!(std::fs::read(pkg.join("mymod.dll.off")).unwrap(), b"v2", "code updated");
+        assert!(!pkg.join("MyMod").join("old.txt").exists(), "obsolete file removed");
+        assert_eq!(std::fs::read_dir(mods.join("packages")).unwrap().count(), 1, "single folder reused across updates");
 
         remove(&home, &mods, "mymod").unwrap();
-        assert!(!mods.join("mymod.dll.off").exists());
-        assert!(!mods.join("mymod.ini").exists());
-        assert!(!mods.join("MyMod").exists());
+        assert!(!pkg.exists());
+        assert!(!mods.join("packages").exists());
         assert!(installed(&home).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_local_places_vise_luau_scripts_and_assets_under_vise_scripts() {
+        let members = vec![
+            Member { name: "helpme.luau".into(), size: 1000 },
+            Member { name: "helpme/".into(), size: 0 },
+            Member { name: "helpme/answer.opus".into(), size: 500 },
+            Member { name: "helpme/icon911.png".into(), size: 200 },
+            Member { name: "README.md".into(), size: 50 },
+        ];
+        let p = plan_local(&members).unwrap();
+        let dests: Vec<&str> = p.iter().map(|(_, r)| r.as_str()).collect();
+        assert_eq!(dests, ["vise/scripts/helpme.luau", "vise/scripts/helpme/answer.opus", "vise/scripts/helpme/icon911.png"]);
     }
 
     #[test]
@@ -2426,14 +2709,15 @@ mod tests {
         assert_eq!(preview.file_count, 3465);
         let inst = install_local(&home, &mods, zip, None, &Progress::default()).unwrap();
         assert_eq!(inst.record.files.len(), 3465);
-        assert!(mods.join("homestead.dll").is_file());
-        assert!(mods.join("Homestead").join("MANIFEST.txt").is_file());
+        let pkg = mods.join("packages").join("homestead");
+        assert!(pkg.join("homestead.dll").is_file());
+        assert!(pkg.join("Homestead").join("MANIFEST.txt").is_file());
         // Simulate re-import with an existing user ini inside Homestead/
-        std::fs::write(mods.join("Homestead").join("user-test.ini"), b"keep=1\r\n").unwrap();
+        std::fs::write(pkg.join("Homestead").join("user-test.ini"), b"keep=1\r\n").unwrap();
         let _inst2 = install_local(&home, &mods, zip, Some("homestead"), &Progress::default()).unwrap();
-        assert_eq!(std::fs::read_to_string(mods.join("Homestead").join("user-test.ini")).unwrap(), "keep=1\r\n");
+        assert_eq!(std::fs::read_to_string(pkg.join("Homestead").join("user-test.ini")).unwrap(), "keep=1\r\n");
         remove(&home, &mods, "homestead").unwrap();
-        assert!(!mods.join("homestead.dll").exists());
+        assert!(!pkg.exists());
         assert!(installed(&home).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2491,6 +2775,7 @@ mod tests {
             skipped_count: 0,
             updating_existing: false,
             existing_untracked: Vec::new(),
+            needs_vise: false,
         };
         assert_eq!(match_catalog_entry(&mk("achievements", "Achievements.dll"), &cat).map(|e| e.id.as_str()), Some("gta-vi-achievements"));
         assert_eq!(match_catalog_entry(&mk("x3gps", "x3GPS.dll"), &cat).map(|e| e.id.as_str()), Some("x3gps"));
@@ -2536,5 +2821,114 @@ mod tests {
         assert!(p.asset_name.ends_with(".zip") && !p.asset_name.contains("pengvin"));
         assert!(!p.catalog_match);
         eprintln!("inspect_repo_url = {p:?}");
+    }
+
+    #[test]
+    #[ignore]
+    fn live_inspect_and_install_helpme_in_temp() {
+        let p = inspect_repo_url("https://github.com/keiranross/HelpMe", &[]).expect("inspect HelpMe");
+        assert_eq!(p.id, "helpme");
+        assert!(p.tag.starts_with('v'));
+        let dir = std::env::temp_dir().join(format!("clancy-helpme-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (home, mods) = (dir.join("home"), dir.join("mods"));
+        std::fs::create_dir_all(&mods).unwrap();
+        let entry = Entry { id: p.id.clone(), name: p.name.clone(), repo: p.repo.clone(), tag: p.tag.clone(), ..Entry::default() };
+        let done = install_all_with(&home, &mods, &[(entry, true, true)], &Progress::default()).expect("install HelpMe");
+        assert!(mods.join("vise").join("scripts").join("helpme.luau").is_file());
+        assert!(mods.join("vise").join("scripts").join("helpme").join("answer.opus").is_file());
+        assert_eq!(done[0].record.files.len(), 12);
+        remove(&home, &mods, "helpme").unwrap();
+        assert!(!mods.join("vise").join("scripts").join("helpme.luau").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn organize_installed_moves_flat_mods_and_companion_saves_into_packages() {
+        let dir = std::env::temp_dir().join(format!("clancy-organize-mods-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (home, mods) = (dir.join("home"), dir.join("mods"));
+        std::fs::create_dir_all(records_dir(&home)).unwrap();
+        std::fs::create_dir_all(mods.join("Homestead")).unwrap();
+        std::fs::create_dir_all(mods.join("vise")).unwrap();
+
+        // Managed flat mod with companion folder + untracked saves.
+        std::fs::write(mods.join("homestead.dll"), b"hs-dll").unwrap();
+        std::fs::write(mods.join("Homestead").join("data.bin"), b"hs-data").unwrap();
+        std::fs::write(mods.join("Homestead").join("homestead-ledger.tsv"), b"save-ledger").unwrap();
+        std::fs::write(mods.join("Homestead").join("profile.txt"), b"save-profile").unwrap();
+        let hs = Record {
+            id: "homestead".into(),
+            name: "Homestead".into(),
+            repo: "https://git.gtahub.st/seven/homestead".into(),
+            tag: "v0.6.1".into(),
+            files: vec![("homestead.dll".into(), "aaa".into()), ("Homestead/data.bin".into(), "bbb".into())],
+            ..Record::default()
+        };
+        std::fs::write(record_path(&home, "homestead").unwrap(), hs.text()).unwrap();
+
+        // Managed disabled mod with sibling log file.
+        std::fs::write(mods.join("VicePatch.dll.off"), b"vp-dll").unwrap();
+        std::fs::write(mods.join("VicePatch.log"), b"vp-log").unwrap();
+        let vp = Record {
+            id: "vice-patch".into(),
+            name: "VicePatch".into(),
+            repo: "example/vicepatch".into(),
+            tag: "v1.4.0".into(),
+            files: vec![("VicePatch.dll".into(), "ccc".into())],
+            ..Record::default()
+        };
+        std::fs::write(record_path(&home, "vice-patch").unwrap(), vp.text()).unwrap();
+
+        // Managed VISE mod: must stay under mods/vise/.
+        std::fs::write(mods.join("vise").join("vise_core.dll"), b"vise").unwrap();
+        let vise = Record {
+            id: "vise".into(),
+            name: "VISE".into(),
+            repo: "letilav0/VISE".into(),
+            tag: "v1".into(),
+            files: vec![("vise/vise_core.dll".into(), "ddd".into())],
+            ..Record::default()
+        };
+        std::fs::write(record_path(&home, "vise").unwrap(), vise.text()).unwrap();
+
+        // Untracked multi-ASI pack sharing one INI: must remain untouched!
+        std::fs::write(mods.join("rgvi-jammer.asi"), b"j").unwrap();
+        std::fs::write(mods.join("rgvi-perf.asi"), b"p").unwrap();
+        std::fs::write(mods.join("real-garages-vi.ini"), b"cfg").unwrap();
+
+        assert_eq!(loose_managed_mods(&home).len(), 2);
+        let done = organize_installed(&home, &mods).unwrap();
+        assert_eq!(done.len(), 2);
+
+        // Homestead + companion saves moved cleanly.
+        assert!(mods.join("packages").join("homestead").join("homestead.dll").is_file());
+        assert!(mods.join("packages").join("homestead").join("Homestead").join("data.bin").is_file());
+        assert!(mods.join("packages").join("homestead").join("Homestead").join("homestead-ledger.tsv").is_file());
+        assert!(mods.join("packages").join("homestead").join("Homestead").join("profile.txt").is_file());
+        assert!(!mods.join("homestead.dll").exists());
+        assert!(!mods.join("Homestead").exists());
+
+        // Disabled VicePatch.dll.off + VicePatch.log moved cleanly.
+        assert!(mods.join("packages").join("vice-patch").join("VicePatch.dll.off").is_file());
+        assert!(mods.join("packages").join("vice-patch").join("VicePatch.log").is_file());
+        assert!(!mods.join("VicePatch.dll.off").exists());
+        assert!(!mods.join("VicePatch.log").exists());
+
+        // VISE and untracked rgvi-* stayed untouched.
+        assert!(mods.join("vise").join("vise_core.dll").is_file());
+        assert!(mods.join("rgvi-jammer.asi").is_file());
+        assert!(mods.join("rgvi-perf.asi").is_file());
+        assert!(mods.join("real-garages-vi.ini").is_file());
+
+        // Records updated and no loose managed mods remain.
+        let hs_after = Record::parse(&std::fs::read_to_string(record_path(&home, "homestead").unwrap()).unwrap()).unwrap();
+        assert_eq!(hs_after.files[0].0, "packages/homestead/homestead.dll");
+        assert_eq!(hs_after.files[1].0, "packages/homestead/Homestead/data.bin");
+        let vp_after = Record::parse(&std::fs::read_to_string(record_path(&home, "vice-patch").unwrap()).unwrap()).unwrap();
+        assert_eq!(vp_after.files[0].0, "packages/vice-patch/VicePatch.dll");
+        assert!(loose_managed_mods(&home).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

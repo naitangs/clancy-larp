@@ -296,6 +296,45 @@ pub(crate) fn script_host(base: usize, size: u32) {
     }
 }
 
+/// Subfolder inside each mod directory holding one isolated folder per mod (`mods\packages\<id>\`).
+const PACKAGES_DIR: &str = "packages";
+
+/// Expands each mod directory into its own top-level `.dll`/`.asi` list plus one list per
+/// immediate subfolder under `packages\<id>\` (never recursing deeper).
+fn expand_mod_folders(dirs: &[PathBuf]) -> Vec<Vec<PathBuf>> {
+    let list_files = |d: &Path| -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(d) else { return Vec::new() };
+        entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && (has_ext(p, "dll") || has_ext(p, "asi")))
+            .collect()
+    };
+    let mut folders = Vec::new();
+    for dir in dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        folders.push(list_files(dir));
+        let pkgs_root = dir.join(PACKAGES_DIR);
+        if let Ok(pkgs) = std::fs::read_dir(&pkgs_root) {
+            let mut pkg_dirs: Vec<PathBuf> = pkgs
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|e| e.path())
+                .collect();
+            pkg_dirs.sort();
+            for pkg in pkg_dirs {
+                let files = list_files(&pkg);
+                if !files.is_empty() {
+                    folders.push(files);
+                }
+            }
+        }
+    }
+    folders
+}
+
 /// Loads the [`PROXIES`], then the `.dll` and `.asi` mods ([`dirs_of`], [`load_folders`]), the mods unless `CLANCY_NO_MODS=1`.
 pub fn load_mods() {
     let program = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_owned()));
@@ -325,17 +364,7 @@ pub fn load_mods() {
     {
         tracing::warn!("mods: {} cannot be the current folder: {e}", clancys.display());
     }
-    let folders: Vec<Vec<PathBuf>> = dirs
-        .iter()
-        .filter_map(|dir| std::fs::read_dir(dir).ok())
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_file() && (has_ext(p, "dll") || has_ext(p, "asi")))
-                .collect()
-        })
-        .collect();
+    let folders = expand_mod_folders(&dirs);
     load_folders(folders, load_library, |event| match event {
         ModEvent::Loaded(dll) => {
             let name = file_stem(&dll);
@@ -449,5 +478,33 @@ mod tests {
             events,
             vec![ModEvent::Failed("m/ViceHook.dll".into(), 126), ModEvent::Loaded("m/x.asi".into())]
         );
+    }
+
+    #[test]
+    fn expand_mod_folders_isolates_each_package_folder_one_level_deep() {
+        let dir = std::env::temp_dir().join(format!("clancy-native-expand-mods-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("packages").join("alpha").join("sub")).unwrap();
+        std::fs::create_dir_all(dir.join("packages").join("beta")).unwrap();
+        std::fs::create_dir_all(dir.join("vise")).unwrap();
+
+        std::fs::write(dir.join("top.dll"), b"").unwrap();
+        std::fs::write(dir.join("packages").join("alpha").join("a.asi"), b"").unwrap();
+        std::fs::write(dir.join("packages").join("alpha").join("ViceHook.dll"), b"").unwrap();
+        std::fs::write(dir.join("packages").join("alpha").join("sub").join("deep.dll"), b"").unwrap();
+        std::fs::write(dir.join("packages").join("beta").join("b.dll"), b"").unwrap();
+        std::fs::write(dir.join("vise").join("vise_core.dll"), b"").unwrap();
+
+        let expanded = super::expand_mod_folders(&[dir.clone()]);
+        assert_eq!(expanded.len(), 3);
+        let names = |v: &[PathBuf]| -> Vec<String> {
+            let mut n: Vec<String> = v.iter().filter_map(|p| p.file_name().map(|s| s.to_string_lossy().into_owned())).collect();
+            n.sort();
+            n
+        };
+        assert_eq!(names(&expanded[0]), vec!["top.dll"]);
+        assert_eq!(names(&expanded[1]), vec!["ViceHook.dll", "a.asi"]);
+        assert_eq!(names(&expanded[2]), vec!["b.dll"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

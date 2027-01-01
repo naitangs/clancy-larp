@@ -446,6 +446,9 @@ impl App {
         if let Some((_, ref mname, ref mrepo)) = matched {
             text = format!("{text}\n\n{}", fmt(self.t("mcat_ask_local_catalog_match"), &[mname, mrepo]));
         }
+        if p.needs_vise && !self.vise_present() {
+            text = format!("{text}\n\n{}", self.t("mcat_needs_vise_note"));
+        }
         if p.updating_existing || !p.existing_untracked.is_empty() {
             text = format!("{text}\n\n{}", self.t("mcat_ask_local_overwrite"));
         }
@@ -554,12 +557,16 @@ impl App {
                 Some((r.tag.clone(), e.clone(), tag, past))
             })
             .collect();
+        let loose = modstore::loose_managed_mods(&layer.home);
         ui.horizontal_wrapped(|ui| {
             if has_online {
                 let lbl = if self.mcat.checking_updates { self.t("mcat_checking_updates") } else { self.t("b_check_mod_updates") };
                 if ui.add_enabled_ui(!self.mcat.checking_updates && !busy, |ui| button(ui, lbl, false, 0.0, 30.0).clicked()).inner {
                     self.check_mod_updates(&installed, true);
                 }
+            }
+            if !loose.is_empty() && ui.add_enabled_ui(!busy, |ui| button(ui, self.t("b_organize_mods"), false, 0.0, 30.0).clicked()).inner {
+                self.ask_organize_mods(&loose, &list);
             }
             if due.len() > 1 && ui.add_enabled_ui(!busy, |ui| button(ui, &fmt(self.t("b_update_all"), &[&due.len().to_string()]), true, 0.0, 30.0).clicked()).inner {
                 self.ask_update_all(&due, &list, &installed);
@@ -875,6 +882,18 @@ impl App {
         self.ask(fmt(self.t("mcat_ask_remove_with"), &[&names.join(", ")]), Kind::Warning, Then::ModRemove(ids));
     }
 
+    fn ask_organize_mods(&mut self, loose: &[modstore::Record], list: &[modstore::Entry]) {
+        let names: Vec<String> = loose
+            .iter()
+            .map(|r| {
+                let name = list.iter().find(|e| e.id == r.id).map_or_else(|| r.display_name(), |e| e.name.as_str());
+                format!("- {name}  ->  mods/packages/{}/", r.id)
+            })
+            .collect();
+        let text = fmt(self.t("mcat_ask_organize"), &[&loose.len().to_string(), &names.join("\n")]);
+        self.ask(text, Kind::Question, Then::ModOrganize);
+    }
+
     /// An install or a removal started, never with this folder's game open (its files are in use).
     pub(super) fn mod_work(&mut self, work: Work) {
         if self.game_running_here() {
@@ -884,11 +903,26 @@ impl App {
         self.start_task(work);
     }
 
+    fn vise_present(&self) -> bool {
+        self.root.layer.as_ref().is_some_and(|l| {
+            let vise = mods::main_dir(l).join("vise");
+            vise.join("vise_core.dll").is_file() || vise.join("vise_core.dll.off").is_file()
+        })
+    }
+
     /// An install or a removal ended: the lists read again, and what was done said.
     pub(super) fn mod_work_done(&mut self, work: &Work, result: Result<Vec<String>, String>) {
         self.mcat.installed = None;
         self.mcat.looking = None;
         self.mods_view = None;
+        let vise_missing = !self.vise_present();
+        let has_vise_scripts = |id: &str| {
+            self.root.layer.as_ref().is_some_and(|l| {
+                modstore::installed(&l.home).into_iter().any(|r| {
+                    r.id == id && r.files.iter().any(|(f, _)| f.to_ascii_lowercase().starts_with("vise/scripts/"))
+                })
+            })
+        };
         match (work, result) {
             (Work::ModInstall(entries), Ok(lines)) => {
                 let names: Vec<&str> = entries.iter().map(|(e, _, _)| e.name.as_str()).collect();
@@ -902,20 +936,29 @@ impl App {
                     let files: Vec<&str> = restored.iter().map(|r| r.trim_start_matches(modstore::RESTORED)).collect();
                     text = format!("{text}\n\n{}", fmt(self.t("mcat_restored"), &[&files.join(", ")]));
                 }
+                if vise_missing && entries.iter().any(|(e, _, _)| has_vise_scripts(&e.id)) {
+                    text = format!("{text}\n\n{}", self.t("mcat_needs_vise_note"));
+                }
                 self.say(text, Kind::Info);
             }
-            (Work::ModInstallLocal(source, _, _), Ok(lines)) => {
+            (Work::ModInstallLocal(source, target_id, _), Ok(lines)) => {
                 let name = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let mut text = fmt(self.t("mcat_local_done"), &[&name]);
                 let restored: Vec<&str> = lines.iter().filter_map(|l| l.strip_prefix(modstore::RESTORED)).collect();
                 if !restored.is_empty() {
                     text = format!("{text}\n\n{}", fmt(self.t("mcat_restored"), &[&restored.join(", ")]));
                 }
+                if vise_missing && target_id.as_deref().is_some_and(has_vise_scripts) {
+                    text = format!("{text}\n\n{}", self.t("mcat_needs_vise_note"));
+                }
                 self.say(text, Kind::Info);
             }
             (Work::ModRemove(_), Ok(files)) => {
                 let backups = self.root.layer.as_ref().map(|l| l.home.join("backups").join("mods").display().to_string()).unwrap_or_default();
                 self.say(fmt(self.t("mcat_removed"), &[&files.len().to_string(), &backups]), Kind::Info);
+            }
+            (Work::ModOrganize, Ok(names)) => {
+                self.say(fmt(self.t("mcat_organize_done"), &[&names.len().to_string(), &names.join(", ")]), Kind::Info);
             }
             (_, Err(e)) => self.say(fmt(self.t("mcat_failed"), &[&e]), Kind::Warning),
             _ => {}

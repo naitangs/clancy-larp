@@ -47,7 +47,13 @@ impl App {
         let main = mods::main_dir(layer);
         let installed = modstore::installed(&layer.home)
             .into_iter()
-            .map(|r| r.files.into_iter().filter(|(f, _)| !f.contains('/')).map(|(f, _)| main.join(f)).collect())
+            .map(|r| {
+                r.files
+                    .into_iter()
+                    .filter(|(f, _)| !f.contains('/') || (f.starts_with("packages/") && f.matches('/').count() == 2))
+                    .map(|(f, _)| main.join(f.replace('/', "\\")))
+                    .collect()
+            })
             .collect();
         let v = ModsView { failures: mods::failures(&log), dirs, list, installed, opti: optiscaler::state(&layer.bin), int8: dlssint8::state(&layer.bin) };
         self.mods_view = Some(v.clone());
@@ -74,8 +80,6 @@ impl App {
         let view = self.mods_seen(layer);
         head(ui, self.t("grp_mods"), true);
         self.toggle_card(ui, "mods", "mods_load", "mods_load_note", true);
-        let keys = ["b_import_mod", "b_import_url", "b_open", "b_refresh"];
-        let bw = keys.iter().map(|k| ui.fonts_mut(|f| f.layout_no_wrap(self.t(k).to_owned(), body(), c::TEXT).size().x) + 28.0).fold(96.0, f32::max);
         let folders: Vec<String> = view.dirs.iter().map(|d| d.display().to_string()).collect();
         let note = fmt(self.t("mods_folders_note"), &[&folders.join("\n")]);
         let mut act = "";
@@ -84,16 +88,16 @@ impl App {
         let longest = folders.iter().map(|f| text_width(ui, f, desc())).fold(0.0, f32::max);
         card_help_wide(ui, self.t("mods_folders"), Help { note: &note, more: self.more_of("mods_folders_note"), link: None }, longest, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled_ui(!busy, |ui| button(ui, self.t("b_import_mod"), true, bw, 32.0).clicked()).inner {
+                if ui.add_enabled_ui(!busy, |ui| button(ui, self.t("b_import_mod"), true, 0.0, 32.0).clicked()).inner {
                     act = "import";
                 }
-                if ui.add_enabled_ui(!busy, |ui| button(ui, self.t("b_import_url"), false, bw, 32.0).clicked()).inner {
+                if ui.add_enabled_ui(!busy, |ui| button(ui, self.t("b_import_url"), false, 0.0, 32.0).clicked()).inner {
                     act = "import_url";
                 }
-                if button(ui, self.t("b_open"), false, bw, 32.0).clicked() {
+                if button(ui, self.t("b_open"), false, 0.0, 32.0).clicked() {
                     act = "open";
                 }
-                if button(ui, self.t("b_refresh"), false, bw, 32.0).clicked() {
+                if button(ui, self.t("b_refresh"), false, 0.0, 32.0).clicked() {
                     act = "refresh";
                 }
             });
@@ -108,24 +112,35 @@ impl App {
         let mut flip: Option<(usize, bool)> = None;
         let mut update_rec: Option<modstore::Record> = None;
         let mut link_mod: Option<(String, String, String, String)> = None;
+        let main_dir = mods::main_dir(layer);
         for (i, m) in view.list.iter().enumerate() {
             let kb = paths::thousands(m.size.div_ceil(1024), self.lang.thousands());
+            let rel_path = m.dir.strip_prefix(&main_dir).ok().map(|r| {
+                let s = r.to_string_lossy().replace('\\', "/");
+                if s.is_empty() { m.name.clone() } else { format!("{s}/{}", m.name) }
+            });
             let matched = installed_recs.iter().find(|(r, _, _)| {
                 r.files.iter().any(|(f, _)| {
                     if m.script_host {
                         f.eq_ignore_ascii_case("vise/vise_core.dll")
+                    } else if let Some(rel) = &rel_path {
+                        f.eq_ignore_ascii_case(rel)
                     } else {
                         !f.contains('/') && f.eq_ignore_ascii_case(&m.name)
                     }
                 })
             });
+            let where_shown = m.dir.strip_prefix(&main_dir).ok().filter(|r| !r.as_os_str().is_empty()).map_or_else(
+                || m.dir.display().to_string(),
+                |r| format!("mods\\{}", r.display()),
+            );
             let ver = m.version.as_deref().or_else(|| matched.map(|(r, _, _)| r.tag.as_str()).filter(|t| !t.is_empty()));
             let newer = matched.and_then(|(r, _, _)| self.mcat_newer_of(r));
             let mut note = match (&newer, ver) {
-                (Some((_, target, _)), Some(v)) => format!("{}  ·  {}", fmt(self.t("mcat_update_to"), &[v, target]), m.dir.display()),
-                (_, Some(v)) => format!("{v}  ·  {}", m.dir.display()),
-                (None, None) => m.dir.display().to_string(),
-                (Some((_, target, _)), None) => format!("{target}  ·  {}", m.dir.display()),
+                (Some((_, target, _)), Some(v)) => format!("{}  ·  {where_shown}", fmt(self.t("mcat_update_to"), &[v, target])),
+                (_, Some(v)) => format!("{v}  ·  {where_shown}"),
+                (None, None) => where_shown,
+                (Some((_, target, _)), None) => format!("{target}  ·  {where_shown}"),
             };
             note = format!("{note}  ·  {kb} KB");
             if let Some(t) = m.modified {

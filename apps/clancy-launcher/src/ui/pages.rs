@@ -23,6 +23,15 @@ impl App {
         ui.scope_builder(egui::UiBuilder::new().max_rect(hero_rect), |ui| {
             ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                 ui.spacing_mut().item_spacing.y = 10.0;
+                ui.label(
+                    RichText::new(format!(
+                        "v{}  \u{b7}  {}",
+                        self.root.version,
+                        fmt(self.t("ver_base_clancy"), &[paths::BASE_VERSION])
+                    ))
+                    .font(desc())
+                    .color(c::SUB),
+                );
                 // Primary CTAs when files need downloading or shaders need preparing.
                 let ok = self.ok();
                 let busy = self.preparing.is_some() || self.task.is_some();

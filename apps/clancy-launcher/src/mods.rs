@@ -95,6 +95,9 @@ impl Mod {
 /// The script engine's library that VISE and the mods on it run by.
 pub const SCRIPT_ENGINE: &str = "ViceHook.dll";
 
+/// Subfolder inside each mods directory holding one isolated folder per mod (`mods\packages\<id>\`).
+pub const PACKAGES_DIR: &str = "packages";
+
 /// VISE's folder in a mods folder, and its library (`apps/clancy/src/script_host.rs`).
 const VISE_DIR: &str = "vise";
 const VISE_CORE: &str = "vise_core.dll";
@@ -383,6 +386,40 @@ pub fn list(dirs: &[PathBuf]) -> Vec<Mod> {
         // The loader sorts each folder's paths: by name, as Rust orders them.
         found.sort_by_key(Mod::path);
         mods.append(&mut found);
+        // Isolated per-mod folders under `mods\packages\<id>\` (one level deep).
+        let pkgs_root = dir.join(PACKAGES_DIR);
+        if let Ok(pkgs) = std::fs::read_dir(&pkgs_root) {
+            let mut pkg_dirs: Vec<PathBuf> = pkgs
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|e| e.path())
+                .collect();
+            pkg_dirs.sort();
+            for pkg in pkg_dirs {
+                let Ok(pkg_entries) = std::fs::read_dir(&pkg) else { continue };
+                let mut pkg_found: Vec<Mod> = pkg_entries
+                    .flatten()
+                    .filter_map(|e| {
+                        let meta = e.metadata().ok().filter(std::fs::Metadata::is_file)?;
+                        let file = e.file_name().to_string_lossy().into_owned();
+                        let (name, on) = match file.len().checked_sub(OFF.len()).filter(|&n| file.is_char_boundary(n)) {
+                            Some(n) if file[n..].eq_ignore_ascii_case(OFF) => (file[..n].to_owned(), false),
+                            _ => (file, true),
+                        };
+                        if !is_mod_name(&name) {
+                            return None;
+                        }
+                        let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64);
+                        let path = e.path();
+                        let imports = imports_in(&path);
+                        let version = file_version(&path).or_else(|| companion_version(&pkg, &name));
+                        Some(Mod { dir: pkg.clone(), name, on, size: meta.len(), modified, shadowed_by: None, script_host: false, imports, version })
+                    })
+                    .collect();
+                pkg_found.sort_by_key(Mod::path);
+                mods.append(&mut pkg_found);
+            }
+        }
         // VISE after the folder's own: on as `vise_core.dll`, off as `vise_core.dll.off`.
         let vise = dir.join(VISE_DIR);
         for (file, on) in [(VISE_CORE.to_owned(), true), (format!("{VISE_CORE}{OFF}"), false)] {
@@ -874,6 +911,21 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::write(sub.join("MANIFEST.txt"), "Homestead 0.5.3 | bc3a8445\n").unwrap();
         assert_eq!(companion_version(&d, "homestead.dll").as_deref(), Some("v0.5.3"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn list_scans_packages_subfolders_one_level_deep_and_ignores_nested_helper_dlls() {
+        let d = scratch("packages");
+        let pkg = d.join("packages").join("vicex");
+        let nested = pkg.join("vicex");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(d.join("top.asi"), b"1").unwrap();
+        std::fs::write(pkg.join("vicex.dll"), b"2").unwrap();
+        std::fs::write(nested.join("vicex_core.dll"), b"3").unwrap();
+        let found = list(std::slice::from_ref(&d));
+        let names: Vec<&str> = found.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, ["top.asi", "vicex.dll"]);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

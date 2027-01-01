@@ -33,6 +33,8 @@ pub const GAME_EXE: &str = "game_scarlett_master.exe";
 /// The launcher's own file name in a packaged folder (not `clancy.exe`: a process of that name
 /// is the game to [`game_processes_of`]).
 pub const LAUNCHER_EXE: &str = "Clancy Launcher.exe";
+/// Upstream Clancy release version this Clancy N. build is based on.
+pub const BASE_VERSION: &str = "3.1.18";
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -760,14 +762,14 @@ pub fn pick_nvidia_file(title: &str) -> Option<PathBuf> {
     file_dialog(title, "", "", false, "nvngx_dlssnr.dll\0nvngx_dlssnr.dll\0DLL (*.dll)\0*.dll\0\0")
 }
 
-/// [`pick_file`] to open a local mod package or library (`.zip`, `.dll`, `.asi`).
+/// [`pick_file`] to open a local mod package, library, or VISE script (`.zip`, `.dll`, `.asi`, `.luau`).
 pub fn pick_mod_file(title: &str) -> Option<PathBuf> {
     file_dialog(
         title,
         "",
         "",
         false,
-        "Mods (*.zip;*.dll;*.asi)\0*.zip;*.dll;*.asi\0ZIP (*.zip)\0*.zip\0DLL / ASI (*.dll;*.asi)\0*.dll;*.asi\0*.*\0*.*\0\0",
+        "Mods (*.zip;*.dll;*.asi;*.luau)\0*.zip;*.dll;*.asi;*.luau\0ZIP (*.zip)\0*.zip\0DLL / ASI (*.dll;*.asi)\0*.dll;*.asi\0Luau (*.luau)\0*.luau\0*.*\0*.*\0\0",
     )
 }
 

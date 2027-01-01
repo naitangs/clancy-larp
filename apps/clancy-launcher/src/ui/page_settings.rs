@@ -58,7 +58,18 @@ impl App {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.spacing_mut().interact_size.y = 0.0;
-                        ui.label(RichText::new(&version).font(cond(20.0)).color(c::TEXT));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = SP_SM;
+                            ui.label(RichText::new(&version).font(cond(20.0)).color(c::TEXT));
+                            ui.label(
+                                RichText::new(format!(
+                                    "\u{b7}  {}",
+                                    fmt(self.t("ver_base_clancy"), &[paths::BASE_VERSION])
+                                ))
+                                .font(desc())
+                                .color(c::SUB),
+                            );
+                        });
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
                             let mut said = vec![(title.to_owned(), c::SUB)];

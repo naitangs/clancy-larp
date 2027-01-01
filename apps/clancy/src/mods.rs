@@ -37,11 +37,14 @@ static WINMM_PROXY: OnceLock<PathBuf> = OnceLock::new();
 fn load_library(path: &Path) -> Result<(), u32> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::GetLastError;
-    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
 
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let abs = std::path::absolute(path).ok();
+    let target = abs.as_deref().unwrap_or(path);
+    let flags = if target.is_absolute() { LOAD_WITH_ALTERED_SEARCH_PATH } else { 0 };
+    let wide: Vec<u16> = target.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     // SAFETY: NUL-terminated UTF-16 path.
-    let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
+    let handle = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), flags) };
     if handle.is_null() {
         Err(unsafe { GetLastError() })
     } else {
@@ -458,8 +461,48 @@ pub(crate) fn mod_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Loads `.dll` and `.asi` mods from the top of each folder of [`mod_dirs`]. Subfolders are
-/// not read: the script host's folder (`mods\vise`) is started by `script_host`, not here.
+/// Subfolder inside each mod directory holding one isolated folder per mod (`mods\packages\<id>\`).
+const PACKAGES_DIR: &str = "packages";
+
+/// Returns `.dll`/`.asi` files directly in `dir`, followed by `.dll`/`.asi` files one level
+/// deep inside `dir\packages\<pkg>\` (never recursing further into `vise\` or helper subfolders).
+fn scan_mod_dir(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    let mut top: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && is_mod_file(p))
+        .collect();
+    top.sort();
+    out.append(&mut top);
+    let pkgs_root = dir.join(PACKAGES_DIR);
+    if let Ok(pkgs) = std::fs::read_dir(&pkgs_root) {
+        let mut pkg_dirs: Vec<PathBuf> = pkgs
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.path())
+            .collect();
+        pkg_dirs.sort();
+        for pkg in pkg_dirs {
+            if let Ok(files) = std::fs::read_dir(&pkg) {
+                let mut found: Vec<PathBuf> = files
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_file() && is_mod_file(p))
+                    .collect();
+                found.sort();
+                out.append(&mut found);
+            }
+        }
+    }
+    out
+}
+
+/// Loads `.dll` and `.asi` mods from each folder of [`mod_dirs`] and from one level deep under
+/// `packages\<id>\`. Other subfolders (such as `mods\vise`) are not read here.
 pub fn load_mods() {
     if no_mods() {
         return;
@@ -470,16 +513,7 @@ pub fn load_mods() {
     let mut dlls: Vec<PathBuf> = Vec::new();
 
     for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut found: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_file() && is_mod_file(p))
-            .collect();
-        found.sort();
-        for path in found {
+        for path in scan_mod_dir(&dir) {
             if let Some(file_name) = path.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase())
                 && seen_names.insert(file_name) {
                     dlls.push(path);
@@ -1545,5 +1579,27 @@ mod module_path_growing_tests {
         });
         assert_eq!(path, "xxxx");
         assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn scan_mod_dir_reads_top_level_and_one_level_packages_only() {
+        let dir = std::env::temp_dir().join(format!("clancy-scan-mods-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("packages").join("alpha").join("sub")).unwrap();
+        std::fs::create_dir_all(dir.join("vise")).unwrap();
+        std::fs::create_dir_all(dir.join("vicex")).unwrap();
+
+        std::fs::write(dir.join("top.dll"), b"").unwrap();
+        std::fs::write(dir.join("packages").join("alpha").join("alpha.asi"), b"").unwrap();
+        std::fs::write(dir.join("packages").join("alpha").join("sub").join("nested.dll"), b"").unwrap();
+        std::fs::write(dir.join("vise").join("vise_core.dll"), b"").unwrap();
+        std::fs::write(dir.join("vicex").join("vicex_core.dll"), b"").unwrap();
+
+        let found: Vec<String> = super::scan_mod_dir(&dir)
+            .into_iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(found, vec!["top.dll", "alpha.asi"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

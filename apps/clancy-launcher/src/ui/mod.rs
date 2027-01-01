@@ -162,6 +162,8 @@ enum Work {
     ModInstallLocal(PathBuf, Option<String>, Option<(String, String)>),
     /// Mods of the catalogue taken out (their ids: VISE with the mods on it).
     ModRemove(Vec<String>),
+    /// Loose managed mods organized into `mods\packages\<id>\`.
+    ModOrganize,
     /// Neural rendering made ready ([`neural::prepare`]): its runtime, then its model from NVIDIA's
     /// file picked by the player, or found in the games here.
     Neural(Option<PathBuf>),
@@ -193,6 +195,8 @@ enum Then {
     ModInstallLocal(PathBuf, Option<String>, Option<(String, String)>),
     /// Mods of the catalogue taken out, the player having been told which (VISE and those on it).
     ModRemove(Vec<String>),
+    /// Loose managed mods moved into `mods\packages\<id>\`.
+    ModOrganize,
     /// Neural rendering made ready, the player having been told what it is (NVIDIA's file picked).
     Neural(Option<PathBuf>),
     /// Neural rendering's files taken out.
@@ -1652,6 +1656,7 @@ impl App {
             Then::ModInstall(entries) => self.mod_work(Work::ModInstall(entries)),
             Then::ModInstallLocal(path, target_id, link) => self.mod_work(Work::ModInstallLocal(path, target_id, link)),
             Then::ModRemove(ids) => self.mod_work(Work::ModRemove(ids)),
+            Then::ModOrganize => self.mod_work(Work::ModOrganize),
             Then::Neural(dll) => self.neural_work(Work::Neural(dll)),
             Then::NeuralRemove => self.neural_work(Work::NeuralRemove),
             Then::NeuralPick => self.pick_nvidia_file(),
@@ -3787,6 +3792,14 @@ impl App {
                     let _ = tx.send(Ok(files));
                 });
             }
+            Work::ModOrganize => {
+                let dir = mods::main_dir(&layer);
+                std::thread::spawn(move || {
+                    let done = modstore::organize_installed(&layer.home, &dir)
+                        .map(|all| all.into_iter().map(|(name, _)| name).collect::<Vec<_>>());
+                    let _ = tx.send(done.map_err(told));
+                });
+            }
             Work::Neural(dll) => {
                 let dll = dll.clone();
                 std::thread::spawn(move || {
@@ -4096,7 +4109,7 @@ impl App {
                         .and_then(|said| saveimport::parse(said.first().map_or("", String::as_str)));
                     self.console_save_said(from, brought, answer);
                 }
-                (Some(w @ (Work::ModInstall(_) | Work::ModInstallLocal(_, _, _) | Work::ModRemove(_))), result) => self.mod_work_done(&w, result),
+                (Some(w @ (Work::ModInstall(_) | Work::ModInstallLocal(_, _, _) | Work::ModRemove(_) | Work::ModOrganize)), result) => self.mod_work_done(&w, result),
                 (Some(Work::Neural(_)), result) => {
                     self.neural.0 = None;
                     match result {
