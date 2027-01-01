@@ -25,16 +25,32 @@ pub(super) struct ModStoreView {
     /// Their signers and network libraries being read (each library read whole, Windows asked of
     /// its signature: not on the window's thread).
     looking: Option<Receiver<Vec<Looked>>>,
-    /// Live latest GitHub release tags keyed by lowercase `owner/repo`.
+    /// Live latest release tags keyed by lowercase normalized `repo` (GitHub or Forgejo/Gitea).
     live_tags: HashMap<String, String>,
     update_rx: Option<Receiver<HashMap<String, String>>>,
     updates_checked: bool,
     checking_updates: bool,
+    /// Modal dialog for linking/editing a mod's repository URL.
+    link_modal: Option<LinkModal>,
+}
+
+struct LinkModal {
+    id: String,
+    name: String,
+    version: String,
+    top_file: Option<String>,
+    has_repo: bool,
+    input: String,
+    error: Option<String>,
 }
 
 impl ModStoreView {
     pub(super) fn checking_updates(&self) -> bool {
         self.checking_updates
+    }
+
+    pub(super) fn linking(&self) -> bool {
+        self.link_modal.is_some()
     }
 }
 
@@ -113,21 +129,20 @@ impl App {
     }
 
     pub(super) fn mcat_newer_of(&self, rec: &modstore::Record) -> Option<(modstore::Entry, String, bool)> {
-        let list = self.mcat.list.as_ref().and_then(|l| l.as_ref().ok())?;
-        let (e, tag, past) = newer_of(rec, list, &self.mcat.live_tags)?;
-        Some((e.clone(), tag, past))
+        let list = self.mcat.list.as_ref().and_then(|l| l.as_ref().ok()).map(Vec::as_slice).unwrap_or(&[]);
+        newer_of(rec, list, &self.mcat.live_tags)
     }
 
     pub(super) fn ask_update_record(&mut self, rec: &modstore::Record, layer: &paths::Layer) {
         let installed = self.mcat_installed(layer);
         let list = self.mcat.list.as_ref().and_then(|l| l.as_ref().ok()).cloned().unwrap_or_default();
         if let Some((e, target, past_curated)) = newer_of(rec, &list, &self.mcat.live_tags) {
-            let e = e.clone();
-            self.ask_install_with(&e, &target, past_curated, &list, &installed);
+            let allow_untracked = !list.iter().any(|x| x.id == rec.id);
+            self.ask_install_with(&e, &target, past_curated, allow_untracked, &list, &installed);
         }
     }
 
-    /// Queries live GitHub `/releases/latest` redirects for all installed online mods.
+    /// Queries live GitHub or Forgejo/Gitea `/releases/latest` for all installed linked/catalog mods.
     pub(super) fn check_mod_updates(&mut self, installed: &[Looked], force: bool) {
         if force {
             self.mcat.list = None;
@@ -138,7 +153,7 @@ impl App {
         }
         let mut repos: Vec<String> = installed
             .iter()
-            .filter(|(r, _, _)| !r.is_local() && modstore::can_update_past_curated(&r.id))
+            .filter(|(r, _, _)| !r.repo.is_empty() && modstore::can_update_past_curated(&r.id))
             .map(|(r, _, _)| r.repo.clone())
             .collect();
         repos.sort_by_key(|a| a.to_ascii_lowercase());
@@ -153,12 +168,98 @@ impl App {
         std::thread::spawn(move || {
             let mut tags = HashMap::new();
             for repo in repos {
-                if let Some(tag) = modstore::latest_github_tag(&repo) {
+                if let Some(tag) = modstore::latest_release_tag(&repo) {
                     tags.insert(repo.to_ascii_lowercase(), tag);
                 }
             }
             let _ = tx.send(tags);
         });
+    }
+
+    pub(super) fn open_mod_link_modal(&mut self, id: String, name: String, version: String, top_file: Option<String>, current_repo: String) {
+        let has_repo = !current_repo.is_empty();
+        self.mcat.link_modal = Some(LinkModal { id, name, version, top_file, has_repo, input: current_repo, error: None });
+    }
+
+    pub(super) fn show_mod_link_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut modal) = self.mcat.link_modal.take() else { return };
+        let title = fmt(self.t("mcat_link_title"), &[&modal.name]);
+        let note = self.t("mcat_link_note").to_owned();
+        let hint = self.t("mcat_link_hint").to_owned();
+        let bad = self.t("mcat_link_bad").to_owned();
+        let save_lbl = self.t("b_save").to_owned();
+        let unlink_lbl = self.t("b_unlink_repo").to_owned();
+        let cancel_lbl = self.t("b_cancel").to_owned();
+        let mut action: Option<Option<String>> = None;
+        let frame = egui::Frame::new()
+            .fill(c::CARD)
+            .stroke(Stroke::new(1.0, c::CARD_LINE))
+            .corner_radius(CornerRadius::same(R_MD))
+            .inner_margin(egui::Margin::same(20));
+        let shown = egui::Modal::new(egui::Id::unique("mod_link_repo"))
+            .frame(frame)
+            .backdrop_color(c::BACKDROP)
+            .show(ctx, |ui| {
+                let w = (ctx.content_rect().width() - 120.0).clamp(320.0, 520.0);
+                ui.set_width(w);
+                ui.label(RichText::new(&title).font(head_font(18.0)).color(c::TEXT));
+                ui.add_space(SP_XS);
+                ui.add(egui::Label::new(RichText::new(&note).font(desc()).color(c::SUB)).wrap());
+                ui.add_space(SP_SM);
+                let resp = ui.add_sized(
+                    vec2(ui.available_width(), CTL_H),
+                    egui::TextEdit::singleline(&mut modal.input).hint_text(&hint).font(body()).margin(vec2(10.0, 6.0)),
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    match modstore::parse_repo_input(&modal.input) {
+                        Some(repo) => action = Some(Some(repo)),
+                        None => modal.error = Some(bad.clone()),
+                    }
+                }
+                if let Some(err) = &modal.error {
+                    ui.add_space(SP_XS);
+                    ui.label(RichText::new(err).font(desc()).color(c::WARN));
+                }
+                ui.add_space(SP_MD);
+                ui.horizontal(|ui| {
+                    if modal.has_repo && button(ui, &unlink_lbl, false, 0.0, 32.0).clicked() {
+                        action = Some(Some(String::new()));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if button(ui, &save_lbl, true, 96.0, 32.0).clicked() {
+                            match modstore::parse_repo_input(&modal.input) {
+                                Some(repo) => action = Some(Some(repo)),
+                                None => modal.error = Some(bad.clone()),
+                            }
+                        }
+                        ui.add_space(SP_XS);
+                        if button(ui, &cancel_lbl, false, 96.0, 32.0).clicked() {
+                            action = Some(None);
+                        }
+                    });
+                });
+            });
+        match action {
+            Some(Some(new_repo)) => {
+                if let Some(layer) = self.root.layer.clone() {
+                    let dir = mods::main_dir(&layer);
+                    match modstore::set_record_repo(&layer.home, &dir, &modal.id, &modal.name, &modal.version, modal.top_file.as_deref(), &new_repo) {
+                        Ok(_) => {
+                            self.mcat.installed = None;
+                            self.mcat.looking = None;
+                            self.mods_view = None;
+                            if !new_repo.is_empty() {
+                                self.mcat.updates_checked = false;
+                            }
+                        }
+                        Err(e) => self.say(fmt(self.t("mcat_failed"), &[&format!("{e:#}")]), Kind::Warning),
+                    }
+                }
+            }
+            Some(None) => {}
+            None if shown.should_close() => {}
+            None => self.mcat.link_modal = Some(modal),
+        }
     }
 
     /// Opens Windows' file picker for a local `.zip`/`.dll`/`.asi` mod (`target_id` when updating).
@@ -208,6 +309,11 @@ impl App {
         let mb = (p.total_bytes as f64) / (1024.0 * 1024.0);
         let size = if mb >= 0.1 { format!("{mb:.1} MB") } else { format!("{} KB", p.total_bytes.div_ceil(1024)) };
         let mut text = fmt(self.t("mcat_ask_local"), &[&p.name, &ver, &p.file_count.to_string(), &size]);
+        let list = self.mcat.list.as_ref().and_then(|l| l.as_ref().ok()).map(Vec::as_slice).unwrap_or(&[]);
+        let matched = modstore::match_catalog_entry(&p, list).map(|e| (e.id.clone(), e.name.clone(), e.repo.clone()));
+        if let Some((_, ref mname, ref mrepo)) = matched {
+            text = format!("{text}\n\n{}", fmt(self.t("mcat_ask_local_catalog_match"), &[mname, mrepo]));
+        }
         if p.updating_existing || !p.existing_untracked.is_empty() {
             text = format!("{text}\n\n{}", self.t("mcat_ask_local_overwrite"));
         }
@@ -216,8 +322,9 @@ impl App {
             detail = format!("{detail}\n{}", p.folders.join(", "));
         }
         let target = p.updating_existing.then_some(p.id.clone()).or(Some(p.id));
+        let link = matched.map(|(id, _, repo)| (id, repo));
         let labels = (self.t("b_install_anyway"), self.t("b_cancel"));
-        self.ask_careful(text, format!("{detail}\n\n{}", self.t("mcat_ask_local_detail")), Kind::Warning, Then::ModInstallLocal(p.source, target));
+        self.ask_careful(text, format!("{detail}\n\n{}", self.t("mcat_ask_local_detail")), Kind::Warning, Then::ModInstallLocal(p.source, target, link));
         if let Some(d) = self.dialogs.back_mut() {
             d.labels = Some(labels);
         }
@@ -347,53 +454,66 @@ impl App {
                 let ver = if rec.tag.is_empty() { self.t("mcat_local_no_ver") } else { rec.tag.as_str() };
                 let meta = format!("{ver} · {}", fmt(self.t("mcat_local_files"), &[&rec.files.len().to_string()]));
                 let row = Row { title: name, badge: Some((self.t("mcat_badge_local"), c::ACCENT)), meta, repo: None, desc: signed.join(" · "), chips, reason: None };
-                let mut act = None;
+                let mut act = 0u8;
                 store_row(ui, &row, self.t("b_mod_page"), |ui| {
                     ui.add_enabled_ui(!busy, |ui| {
+                        if button(ui, self.t("b_link_repo"), false, 120.0, 30.0).clicked() {
+                            act = 1;
+                        }
                         if button(ui, self.t("b_update_local"), false, 120.0, 30.0).clicked() {
-                            act = Some(true);
+                            act = 2;
                         }
                         if button(ui, self.t("b_remove"), false, 120.0, 30.0).clicked() {
-                            act = Some(false);
+                            act = 3;
                         }
                     });
                 });
                 match act {
-                    Some(true) => self.pick_local_mod(Some(rec.id.clone())),
-                    Some(false) => self.ask_remove(&rec.id, &list, &installed),
-                    None => {}
+                    1 => self.open_mod_link_modal(rec.id.clone(), rec.display_name().to_owned(), rec.tag.clone(), None, String::new()),
+                    2 => self.pick_local_mod(Some(rec.id.clone())),
+                    3 => self.ask_remove(&rec.id, &list, &installed),
+                    _ => {}
                 }
                 continue;
             }
             let newer = newer_of(rec, &list, &self.mcat.live_tags);
-            if newer.as_ref().is_some_and(|(_, _, past)| *past) {
+            let is_custom_linked = entry.is_none();
+            if newer.as_ref().is_some_and(|(_, _, past)| *past) && !is_custom_linked {
                 chips.push((self.t("mcat_chip_past_curated").to_owned(), c::WARN));
             }
             let meta = match &newer {
                 Some((_, target, _)) => fmt(self.t("mcat_update_to"), &[&rec.tag, target]),
                 None => rec.tag.clone(),
             };
-            let row = Row { title: name, badge: entry.map(|e| self.badge(e)), meta, repo: Some(&rec.repo), desc: signed.join(" · "), chips, reason: None };
-            let mut act = None;
+            let badge = entry.map(|e| self.badge(e)).or(Some((self.t("mcat_badge_linked"), c::ACCENT)));
+            let row = Row { title: name, badge, meta, repo: Some(&rec.repo), desc: signed.join(" · "), chips, reason: None };
+            let mut act = 0u8;
             store_row(ui, &row, self.t("b_mod_page"), |ui| {
                 ui.add_enabled_ui(!busy, |ui| {
                     if newer.is_some() && button(ui, self.t("b_update_mod"), false, 120.0, 30.0).clicked() {
-                        act = Some(true);
+                        act = 1;
+                    }
+                    if is_custom_linked && button(ui, self.t("b_edit_repo"), false, 120.0, 30.0).clicked() {
+                        act = 2;
+                    }
+                    if is_custom_linked && button(ui, self.t("b_update_local"), false, 120.0, 30.0).clicked() {
+                        act = 3;
                     }
                     if button(ui, self.t("b_remove"), false, 120.0, 30.0).clicked() {
-                        act = Some(false);
+                        act = 4;
                     }
                 });
             });
             match act {
-                Some(true) => {
+                1 => {
                     if let Some((e, target, past)) = newer {
-                        let e = e.clone();
-                        self.ask_install_with(&e, &target, past, &list, &installed);
+                        self.ask_install_with(&e, &target, past, is_custom_linked, &list, &installed);
                     }
                 }
-                Some(false) => self.ask_remove(&rec.id, &list, &installed),
-                None => {}
+                2 => self.open_mod_link_modal(rec.id.clone(), rec.display_name().to_owned(), rec.tag.clone(), None, rec.repo.clone()),
+                3 => self.pick_local_mod(Some(rec.id.clone())),
+                4 => self.ask_remove(&rec.id, &list, &installed),
+                _ => {}
             }
         }
     }
@@ -524,10 +644,10 @@ impl App {
     /// Install asked: what it is said (third-party code, not looked at; a verified mod's tag), and
     /// the mods it needs, installed with it when the player says yes.
     fn ask_install(&mut self, e: &modstore::Entry, list: &[modstore::Entry], installed: &[Looked]) {
-        self.ask_install_with(e, Self::release_of(e), false, list, installed);
+        self.ask_install_with(e, Self::release_of(e), false, false, list, installed);
     }
 
-    fn ask_install_with(&mut self, e: &modstore::Entry, target_tag: &str, past_curated: bool, list: &[modstore::Entry], installed: &[Looked]) {
+    fn ask_install_with(&mut self, e: &modstore::Entry, target_tag: &str, past_curated: bool, allow_untracked: bool, list: &[modstore::Entry], installed: &[Looked]) {
         let needed: Vec<modstore::Entry> = modstore::needs(e, list).into_iter().filter(|id| !installed.iter().any(|(r, _, _)| &r.id == id)).filter_map(|id| list.iter().find(|x| x.id == id).cloned()).collect();
         let tried = !past_curated && e.verified && modstore::TRIED.contains(&e.id.as_str());
         let mut text = match (!past_curated && e.verified, tried) {
@@ -535,7 +655,7 @@ impl App {
             (true, false) => fmt(self.t("mcat_ask_verified"), &[&e.name, target_tag]),
             _ => fmt(self.t("mcat_ask_unverified"), &[&e.name, &e.repo]),
         };
-        if past_curated {
+        if past_curated && !allow_untracked {
             text = format!("{text}\n\n{}", fmt(self.t("mcat_ask_past_curated"), &[target_tag]));
         }
         if e.network_said {
@@ -558,8 +678,8 @@ impl App {
             text = format!("{text}\n\n{}", fmt(self.t("mcat_ask_needs"), &[&names.join(", ")]));
         }
         let unverified = past_curated || !e.verified || needed.iter().any(|n| !n.verified);
-        let mut all: Vec<(modstore::Entry, bool)> = needed.into_iter().map(|n| (n, false)).collect();
-        all.push((e.clone(), past_curated));
+        let mut all: Vec<(modstore::Entry, bool, bool)> = needed.into_iter().map(|n| (n, false, false)).collect();
+        all.push((e.clone(), past_curated, allow_untracked));
         if unverified {
             // Not verified: what it means in its detail, No first, and its Yes in words of its own.
             let labels = (self.t("b_install_anyway"), self.t("b_cancel"));
@@ -579,11 +699,12 @@ impl App {
     /// Update of every mod with a newer release asked once: each with its versions, and the mods the new ones need.
     fn ask_update_all(&mut self, due: &[(String, modstore::Entry, String, bool)], list: &[modstore::Entry], installed: &[Looked]) {
         let all = with_what_they_need(due.iter().map(|(_, e, _, _)| e), list, |id| installed.iter().any(|(r, _, _)| r.id == id));
-        let pairs: Vec<(modstore::Entry, bool)> = all
+        let pairs: Vec<(modstore::Entry, bool, bool)> = all
             .iter()
             .map(|e| {
                 let past = due.iter().find(|(_, d, _, _)| d.id == e.id).is_some_and(|(_, _, _, p)| *p);
-                (e.clone(), past)
+                let custom = !list.iter().any(|x| x.id == e.id);
+                (e.clone(), past, custom)
             })
             .collect();
         let lines: Vec<String> = all
@@ -595,7 +716,7 @@ impl App {
             .collect();
         let text = fmt(self.t("mcat_ask_update_all"), &[&lines.join("\n")]);
         let labels = (self.t("b_update_mod"), self.t("b_cancel"));
-        if pairs.iter().all(|(e, past)| !past && e.verified) {
+        if pairs.iter().all(|(e, past, _)| !past && e.verified) {
             self.ask(text, Kind::Question, Then::ModInstall(pairs));
         } else {
             let text = format!("{text}\n\n{}", self.t("mcat_ask_update_unverified"));
@@ -635,7 +756,7 @@ impl App {
         self.mods_view = None;
         match (work, result) {
             (Work::ModInstall(entries), Ok(lines)) => {
-                let names: Vec<&str> = entries.iter().map(|(e, _)| e.name.as_str()).collect();
+                let names: Vec<&str> = entries.iter().map(|(e, _, _)| e.name.as_str()).collect();
                 let (restored, keys): (Vec<&String>, Vec<&String>) = lines.iter().partition(|l| l.starts_with(modstore::RESTORED));
                 let mut text = fmt(self.t("mcat_done"), &[&names.join(", ")]);
                 if !keys.is_empty() {
@@ -648,7 +769,7 @@ impl App {
                 }
                 self.say(text, Kind::Info);
             }
-            (Work::ModInstallLocal(source, _), Ok(lines)) => {
+            (Work::ModInstallLocal(source, _, _), Ok(lines)) => {
                 let name = source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let mut text = fmt(self.t("mcat_local_done"), &[&name]);
                 let restored: Vec<&str> = lines.iter().filter_map(|l| l.strip_prefix(modstore::RESTORED)).collect();
@@ -669,15 +790,28 @@ impl App {
 
 /// The release `rec`'s mod has now, where it is strictly newer than the one installed:
 /// `(entry, target_tag, past_curated)`.
-fn newer_of<'a>(rec: &modstore::Record, list: &'a [modstore::Entry], live: &HashMap<String, String>) -> Option<(&'a modstore::Entry, String, bool)> {
+fn newer_of(rec: &modstore::Record, list: &[modstore::Entry], live: &HashMap<String, String>) -> Option<(modstore::Entry, String, bool)> {
     if rec.is_local() {
         return None;
     }
-    let e = list.iter().find(|e| e.id == rec.id)?;
+    let Some(e) = list.iter().find(|e| e.id == rec.id) else {
+        let live_tag = live.get(&rec.repo.to_ascii_lowercase())?;
+        if !modstore::is_newer_tag(&rec.tag, live_tag) {
+            return None;
+        }
+        let synth = modstore::Entry {
+            id: rec.id.clone(),
+            name: rec.display_name().to_owned(),
+            repo: rec.repo.clone(),
+            tag: live_tag.clone(),
+            ..modstore::Entry::default()
+        };
+        return Some((synth, live_tag.clone(), true));
+    };
     let curated = modstore::curated_of(&e.id).filter(|c| c.repo.eq_ignore_ascii_case(&e.repo));
     if !modstore::can_update_past_curated(&e.id) {
         let target = curated.map_or(e.tag.as_str(), |c| c.tag.as_str());
-        return (!target.is_empty() && target != rec.tag && (!e.verified || curated.is_some())).then(|| (e, target.to_owned(), false));
+        return (!target.is_empty() && target != rec.tag && (!e.verified || curated.is_some())).then(|| (e.clone(), target.to_owned(), false));
     }
     let mut best = String::new();
     for cand in [live.get(&rec.repo.to_ascii_lowercase()).map(String::as_str), Some(e.tag.as_str()), curated.map(|c| c.tag.as_str())].into_iter().flatten() {
@@ -689,7 +823,7 @@ fn newer_of<'a>(rec: &modstore::Record, list: &'a [modstore::Entry], live: &Hash
         return None;
     }
     let past_curated = curated.is_some_and(|c| !best.eq_ignore_ascii_case(&c.tag));
-    Some((e, best, past_curated))
+    Some((e.clone(), best, past_curated))
 }
 
 /// `which`, each once and after the mods it needs that are not `here`.
@@ -717,11 +851,10 @@ fn clashes<'a>(id: &str, installed: impl Iterator<Item = &'a str> + Clone) -> Ve
         .collect()
 }
 
-/// A mod's page on GitHub opened (`owner/repo`, its name checked: no other address is opened).
+/// A mod's page on GitHub or Forgejo/Gitea opened (its address checked by [`modstore::repo_page_url`]).
 fn open_repo(repo: &str) {
-    let fine = repo.split('/').count() == 2 && !repo.contains("..") && repo.chars().all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c));
-    if fine {
-        paths::open(&format!("https://github.com/{repo}"));
+    if let Some(url) = modstore::repo_page_url(repo) {
+        paths::open(&url);
     }
 }
 
@@ -858,20 +991,27 @@ mod tests {
         ];
         let rec = |id: &str, repo: &str, tag: &str| modstore::Record { id: id.into(), repo: repo.into(), tag: tag.into(), ..Default::default() };
         let empty = HashMap::new();
-        let due = |id, repo, tag| newer_of(&rec(id, repo, tag), &list, &empty).map(|(e, t, p)| (e.id.as_str(), t, p));
+        let due = |id: &str, repo: &str, tag: &str| newer_of(&rec(id, repo, tag), &list, &empty).map(|(e, t, p)| (e.id, t, p));
         // VISE stays pinned to its curated release.
         let ours = modstore::curated_of("vise").unwrap().tag.as_str();
-        assert_eq!(due("vise", "letilav0/VISE", "v0.9.7").map(|(id, _, p)| (id, p)), Some(("vise", false)));
+        assert_eq!(due("vise", "letilav0/VISE", "v0.9.7").map(|(id, _, p)| (id, p)), Some(("vise".into(), false)));
         assert_eq!(due("vise", "letilav0/VISE", ours), None);
         // Non-VISE curated mods like x3gps can update past their curated pin without downgrading.
-        assert_eq!(due("x3gps", "Alexr03/x3GPS", "v0.4.0"), Some(("x3gps", "v0.5.0".into(), true)));
+        assert_eq!(due("x3gps", "Alexr03/x3GPS", "v0.4.0"), Some(("x3gps".into(), "v0.5.0".into(), true)));
         assert_eq!(due("x3gps", "Alexr03/x3GPS", "v0.5.0"), None);
-        assert_eq!(due("other", "x/other", "v1"), Some(("other", "v2".into(), false)));
+        assert_eq!(due("other", "x/other", "v1"), Some(("other".into(), "v2".into(), false)));
         assert_eq!(due("other", "x/other", "v2"), None);
         assert_eq!(due("unknown", "x/unknown", "v1"), None);
         assert_eq!(due("gone", "x/gone", "v1"), None);
         // Local records never match online catalog updates.
         assert_eq!(due("x3gps", "", "v0.4.0"), None);
+        // Custom-linked Forgejo/GTAHub mod picks up updates from `live_tags`.
+        let mut live = HashMap::new();
+        live.insert("https://git.gtahub.st/seven/homestead".to_owned(), "v0.6.1".to_owned());
+        let hs = rec("homestead", "https://git.gtahub.st/seven/homestead", "v0.5.3");
+        assert_eq!(newer_of(&hs, &list, &live).map(|(e, t, p)| (e.id, t, p)), Some(("homestead".into(), "v0.6.1".into(), true)));
+        let hs_now = rec("homestead", "https://git.gtahub.st/seven/homestead", "v0.6.1");
+        assert_eq!(newer_of(&hs_now, &list, &live), None);
     }
 
     #[test]

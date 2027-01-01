@@ -102,6 +102,7 @@ impl App {
         let (on_word, off_word) = (self.t("on"), self.t("off"));
         let mut flip: Option<(usize, bool)> = None;
         let mut update_rec: Option<modstore::Record> = None;
+        let mut link_mod: Option<(String, String, String, String)> = None;
         for (i, m) in view.list.iter().enumerate() {
             let kb = paths::thousands(m.size.div_ceil(1024), self.lang.thousands());
             let matched = installed_recs.iter().find(|(r, _, _)| {
@@ -139,9 +140,13 @@ impl App {
             }
             let mut on = m.on;
             let has_update = newer.is_some();
+            let can_link = matched.is_none() && !m.script_host && m.shadowed_by.is_none() && mods::used_by(&view.list, m).is_none();
             card(ui, &m.shown(), &note, true, |ui| {
                 if has_update && ui.add_enabled_ui(!busy, |ui| button(ui, self.t("b_update_mod"), false, 96.0, 28.0).clicked()).inner {
                     update_rec = matched.map(|(r, _, _)| r.clone());
+                } else if can_link && ui.add_enabled_ui(!busy, |ui| button(ui, self.t("b_link_short"), false, 90.0, 28.0).clicked()).inner {
+                    let stem = Path::new(&m.name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| m.name.clone());
+                    link_mod = Some((modstore::slug_id(&stem), stem, ver.unwrap_or("").to_owned(), m.name.clone()));
                 }
                 if toggle(ui, &mut on, on_word, off_word) {
                     flip = Some((i, on));
@@ -163,6 +168,9 @@ impl App {
         }
         if let Some(rec) = update_rec {
             self.ask_update_record(&rec, layer);
+        }
+        if let Some((id, name, ver, top_file)) = link_mod {
+            self.open_mod_link_modal(id, name, ver, Some(top_file), String::new());
         }
         if let Some((i, on)) = flip
             && let Some(m) = view.list.get(i)

@@ -154,11 +154,12 @@ enum Work {
     /// A save of another console looked at (`false`), or brought into the game's saves (`true`)
     /// ([`saveimport`]).
     ConsoleSave(PathBuf, bool),
-    /// Mods of the catalogue installed together (those a mod needs first), with per-entry flag to
-    /// bypass a curated pin when updating to a newer GitHub release ([`modstore`]).
-    ModInstall(Vec<(modstore::Entry, bool)>),
-    /// A local mod package or library (`.zip`, `.dll`, `.asi`) imported into `mods\`.
-    ModInstallLocal(PathBuf, Option<String>),
+    /// Mods of the catalogue or custom-linked forges installed together:
+    /// `(entry, use_latest, allow_untracked)`.
+    ModInstall(Vec<(modstore::Entry, bool, bool)>),
+    /// A local mod package or library (`.zip`, `.dll`, `.asi`) imported into `mods\`, with
+    /// optional `(catalog_id, catalog_repo)` to auto-link it to the catalog.
+    ModInstallLocal(PathBuf, Option<String>, Option<(String, String)>),
     /// Mods of the catalogue taken out (their ids: VISE with the mods on it).
     ModRemove(Vec<String>),
     /// Neural rendering made ready ([`neural::prepare`]): its runtime, then its model from NVIDIA's
@@ -186,10 +187,10 @@ enum Then {
     ImportSaves(PathBuf),
     /// A save of another console, looked at and wanted ([`App::console_save`]).
     ConsoleSave(PathBuf),
-    /// Mods of the catalogue installed, the player having been told what they are.
-    ModInstall(Vec<(modstore::Entry, bool)>),
+    /// Mods of the catalogue or linked forge installed, the player having been told what they are.
+    ModInstall(Vec<(modstore::Entry, bool, bool)>),
     /// A local mod package or library imported after preview confirmation.
-    ModInstallLocal(PathBuf, Option<String>),
+    ModInstallLocal(PathBuf, Option<String>, Option<(String, String)>),
     /// Mods of the catalogue taken out, the player having been told which (VISE and those on it).
     ModRemove(Vec<String>),
     /// Neural rendering made ready, the player having been told what it is (NVIDIA's file picked).
@@ -1644,7 +1645,7 @@ impl App {
             Then::ImportSaves(from) => self.replace_saves(&from),
             Then::ConsoleSave(from) => self.console_save(from, true),
             Then::ModInstall(entries) => self.mod_work(Work::ModInstall(entries)),
-            Then::ModInstallLocal(path, target_id) => self.mod_work(Work::ModInstallLocal(path, target_id)),
+            Then::ModInstallLocal(path, target_id, link) => self.mod_work(Work::ModInstallLocal(path, target_id, link)),
             Then::ModRemove(ids) => self.mod_work(Work::ModRemove(ids)),
             Then::Neural(dll) => self.neural_work(Work::Neural(dll)),
             Then::NeuralRemove => self.neural_work(Work::NeuralRemove),
@@ -3734,12 +3735,14 @@ impl App {
                     let _ = tx.send(done.map_err(told));
                 });
             }
-            Work::ModInstallLocal(source, target_id) => {
+            Work::ModInstallLocal(source, target_id, catalog_link) => {
                 let source = source.clone();
                 let target_id = target_id.clone();
+                let catalog_link = catalog_link.clone();
                 let dir = mods::main_dir(&layer);
                 std::thread::spawn(move || {
-                    let done = modstore::install_local(&layer.home, &dir, &source, target_id.as_deref(), &p).map(|inst| {
+                    let link_ref = catalog_link.as_ref().map(|(id, repo)| (id.as_str(), repo.as_str()));
+                    let done = modstore::install_local_linked(&layer.home, &dir, &source, target_id.as_deref(), link_ref, &p).map(|inst| {
                         inst.restored.into_iter().map(|r| format!("{}{r}", modstore::RESTORED)).collect::<Vec<_>>()
                     });
                     let _ = tx.send(done.map_err(told));
@@ -4072,7 +4075,7 @@ impl App {
                         .and_then(|said| saveimport::parse(said.first().map_or("", String::as_str)));
                     self.console_save_said(from, brought, answer);
                 }
-                (Some(w @ (Work::ModInstall(_) | Work::ModInstallLocal(_, _) | Work::ModRemove(_))), result) => self.mod_work_done(&w, result),
+                (Some(w @ (Work::ModInstall(_) | Work::ModInstallLocal(_, _, _) | Work::ModRemove(_))), result) => self.mod_work_done(&w, result),
                 (Some(Work::Neural(_)), result) => {
                     self.neural.0 = None;
                     match result {
@@ -4555,7 +4558,7 @@ impl App {
                 }
             }
         });
-        play && !searching && !egui::Popup::is_any_open(ctx) && self.task.is_none() && self.preparing.as_ref().is_none_or(|p| p.behind) && !self.prep.asking() && self.dialogs.is_empty() && !self.show_playtime_history && !self.home_checks_open && !self.picking()
+        play && !searching && !egui::Popup::is_any_open(ctx) && self.task.is_none() && self.preparing.as_ref().is_none_or(|p| p.behind) && !self.prep.asking() && self.dialogs.is_empty() && !self.show_playtime_history && !self.home_checks_open && !self.mcat.linking() && !self.picking()
     }
 
     pub(super) fn show_playtime_history(&mut self, ctx: &egui::Context) {
@@ -4800,6 +4803,9 @@ impl eframe::App for App {
         }
         if self.show_playtime_history && self.dialogs.is_empty() {
             self.show_playtime_history(&ctx);
+        }
+        if self.mcat.linking() && self.dialogs.is_empty() {
+            self.show_mod_link_modal(&ctx);
         }
         self.show_search(&ctx);
         self.show_changed(&ctx);

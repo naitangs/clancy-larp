@@ -348,32 +348,111 @@ pub fn is_newer_tag(installed: &str, candidate: &str) -> bool {
     !cand.eq_ignore_ascii_case(inst)
 }
 
-/// Checks `https://github.com/<repo>/releases/latest` via HTTP redirect (no API rate-limit cost).
-pub fn latest_github_tag(repo: &str) -> Option<String> {
-    let valid_repo = repo.split('/').count() == 2 && !repo.contains("..") && repo.chars().all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c));
-    if !valid_repo {
+fn valid_segment(s: &str) -> bool {
+    !s.is_empty() && s != "." && !s.contains("..") && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
+fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.contains('.')
+        && !host.eq_ignore_ascii_case("localhost")
+        && !host.contains("..")
+        && host.chars().all(|c| c.is_ascii_alphanumeric() || ".-".contains(c))
+        && !host.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+/// Normalizes a user-pasted repository link:
+/// - `owner/repo` or `https://github.com/owner/repo[/...]` -> `owner/repo`
+/// - `https://<host>/<owner>/<repo>[/...]` or `<host>/<owner>/<repo>` (Forgejo/Gitea, e.g.
+///   `https://git.gtahub.st/seven/homestead`) -> `https://<host>/<owner>/<repo>`
+pub fn parse_repo_input(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.to_ascii_lowercase().starts_with("http://") || s.contains('@') {
         return None;
     }
-    let loc = clancy_net::location(&format!("https://github.com/{repo}/releases/latest")).ok()?;
-    let tag = loc.split_once("/releases/tag/")?.1;
-    let tag = tag.split(['?', '#', '/']).next().unwrap_or(tag).trim();
-    (!tag.is_empty()).then(|| tag.to_owned())
+    let without_scheme = s.strip_prefix("https://").or_else(|| s.strip_prefix("HTTPS://")).unwrap_or(s);
+    if without_scheme.contains("://") || without_scheme.contains(':') {
+        return None;
+    }
+    let cleaned = without_scheme.split(['?', '#']).next().unwrap_or(without_scheme).trim_end_matches('/');
+    let parts: Vec<&str> = cleaned.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() == 2 && !parts[0].contains('.') {
+        let (owner, repo) = (parts[0], parts[1].strip_suffix(".git").unwrap_or(parts[1]));
+        return (valid_segment(owner) && valid_segment(repo)).then(|| format!("{owner}/{repo}"));
+    }
+    if parts.len() >= 3 {
+        let host = parts[0].to_ascii_lowercase();
+        let owner = parts[1];
+        let repo = parts[2].strip_suffix(".git").unwrap_or(parts[2]);
+        if !valid_host(&host) || !valid_segment(owner) || !valid_segment(repo) {
+            return None;
+        }
+        return if host == "github.com" {
+            Some(format!("{owner}/{repo}"))
+        } else {
+            Some(format!("https://{host}/{owner}/{repo}"))
+        };
+    }
+    None
 }
 
-/// The address of the release `GitHub` gives for `repo`: the latest, or the tag of a verified mod.
-pub fn release_url(repo: &str, tag: Option<&str>) -> String {
-    match tag {
-        Some(t) => format!("https://api.github.com/repos/{repo}/releases/tags/{t}"),
-        None => format!("https://api.github.com/repos/{repo}/releases/latest"),
+/// Splits a normalized `repo` string into `(host, "owner/repo")`.
+fn split_forge(repo: &str) -> Option<(String, String)> {
+    let norm = parse_repo_input(repo)?;
+    if let Some(rest) = norm.strip_prefix("https://") {
+        let (host, slug) = rest.split_once('/')?;
+        Some((host.to_ascii_lowercase(), slug.to_owned()))
+    } else {
+        Some(("github.com".to_owned(), norm))
     }
 }
 
-/// [`Release`] from GitHub's JSON; only the files of `repo`'s own releases (an address elsewhere
-/// is left out).
+/// Returns the browsable HTTPS repository page URL for both GitHub and Forgejo/Gitea repos.
+pub fn repo_page_url(repo: &str) -> Option<String> {
+    let norm = parse_repo_input(repo)?;
+    if norm.starts_with("https://") {
+        Some(norm)
+    } else {
+        Some(format!("https://github.com/{norm}"))
+    }
+}
+
+/// Checks `<repo>/releases/latest` via HTTP redirect first (no API rate-limit cost), falling back
+/// to the GitHub or Forgejo/Gitea JSON API if needed.
+pub fn latest_release_tag(repo: &str) -> Option<String> {
+    let page = repo_page_url(repo)?;
+    if let Ok(loc) = clancy_net::location(&format!("{page}/releases/latest"))
+        && let Some((_, after)) = loc.split_once("/releases/tag/")
+    {
+        let tag = after.split(['?', '#', '/']).next().unwrap_or(after).trim();
+        if !tag.is_empty() {
+            return Some(tag.to_owned());
+        }
+    }
+    let text = clancy_net::text(&release_url(repo, None)).ok()?;
+    read_release(&text, repo).map(|r| r.tag).filter(|t| !t.is_empty())
+}
+
+/// The address of the release API (GitHub or Forgejo/Gitea) for `repo`: latest or a pinned tag.
+pub fn release_url(repo: &str, tag: Option<&str>) -> String {
+    match split_forge(repo) {
+        Some((host, slug)) if host != "github.com" => match tag {
+            Some(t) => format!("https://{host}/api/v1/repos/{slug}/releases/tags/{t}"),
+            None => format!("https://{host}/api/v1/repos/{slug}/releases/latest"),
+        },
+        _ => match tag {
+            Some(t) => format!("https://api.github.com/repos/{repo}/releases/tags/{t}"),
+            None => format!("https://api.github.com/repos/{repo}/releases/latest"),
+        },
+    }
+}
+
+/// [`Release`] from GitHub's or Forgejo/Gitea's JSON; only the files of `repo`'s own releases
+/// (an address elsewhere is left out).
 pub fn read_release(text: &str, repo: &str) -> Option<Release> {
     let v = json::parse(text)?;
     let tag = v.get("tag_name").text()?.to_owned();
-    let own = format!("https://github.com/{}/releases/download/", repo.to_ascii_lowercase());
+    let own = format!("{}/releases/download/", repo_page_url(repo)?).to_ascii_lowercase();
     let assets = v
         .get("assets")
         .list()
@@ -398,14 +477,20 @@ fn lower_ext(name: &str) -> String {
     Path::new(name).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default()
 }
 
-/// The file of a release to install: for a verified mod, the one of its SHA-256; else its first
-/// `.zip`, or a `.asi`/`.dll` alone.
+/// The file of a release to install: for a verified mod, the one of its SHA-256; else its best
+/// `.zip` (preferring one named for Clancy, else the shortest name so `Mod-1.0.zip` beats
+/// `Mod-1.0-other.zip`), or a `.asi`/`.dll` alone.
 pub fn pick_asset<'a>(release: &'a Release, curated: Option<&Curated>) -> Option<&'a Asset> {
     if let Some(c) = curated {
         return release.assets.iter().find(|a| a.sha256.as_deref() == Some(c.sha256.as_str()));
     }
-    let of = |ext: &[&str]| release.assets.iter().find(|a| ext.contains(&lower_ext(&a.name).as_str()));
-    of(&["zip"]).or_else(|| of(&["asi", "dll"])).filter(|a| !NEVER_NAMES.contains(&a.name.to_ascii_lowercase().as_str()) && !a.name.to_ascii_lowercase().starts_with("xinput"))
+    let allowed = |a: &&Asset| {
+        let low = a.name.to_ascii_lowercase();
+        !NEVER_NAMES.contains(&low.as_str()) && !low.starts_with("xinput")
+    };
+    let zips = release.assets.iter().filter(|a| lower_ext(&a.name) == "zip").filter(allowed);
+    let best_zip = zips.min_by_key(|a| (!a.name.to_ascii_lowercase().contains("clancy"), a.name.len()));
+    best_zip.or_else(|| release.assets.iter().filter(|a| matches!(lower_ext(&a.name).as_str(), "asi" | "dll")).find(allowed))
 }
 
 /// A release's checksum file (`SHA256SUMS*`, `*.sha256`), for a file the release gives no digest of.
@@ -808,6 +893,7 @@ pub fn install_local(home: &Path, mods: &Path, source: &Path, target_id: Option<
         plan,
         from,
         work,
+        allow_untracked: true,
     };
     let mut bytes = 0u64;
     for (kept, rel) in &ready.plan {
@@ -876,6 +962,80 @@ pub fn install_local(home: &Path, mods: &Path, source: &Path, target_id: Option<
     let mut done = finish(home, mods, &ready, &record, before, files)?;
     done.restored = restored;
     Ok(done)
+}
+
+/// Matches a local import preview against the online catalog (curated top-level DLL/ASI first,
+/// then unique normalized id/name match).
+pub fn match_catalog_entry<'a>(preview: &LocalPreview, catalog: &'a [Entry]) -> Option<&'a Entry> {
+    // 1. Check curated entries by top-level DLL/ASI filename.
+    for c in curated() {
+        let hit = c.files.iter().any(|(f, _)| {
+            !f.contains('/') && preview.entries.iter().any(|e| e.eq_ignore_ascii_case(f))
+        });
+        if hit
+            && let Some(e) = catalog.iter().find(|e| e.id == c.id && !e.incompatible && !e.redundant)
+        {
+            return Some(e);
+        }
+    }
+    // 2. Unique catalog match by id or slugified name.
+    let mut matches = catalog.iter().filter(|e| {
+        !e.incompatible && !e.redundant && (e.id.eq_ignore_ascii_case(&preview.id) || slug_id(&e.name) == preview.id)
+    });
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+/// Associates a mod record with a GitHub or Forgejo/Gitea repository (`new_repo == ""` unlinks).
+/// If no record exists yet (an untracked manual DLL), creates one recording ONLY the top-level
+/// `.dll`/`.asi` file so companion user saves are never touched on future updates.
+pub fn set_record_repo(home: &Path, mods: &Path, id: &str, name: &str, version: &str, top_file: Option<&str>, new_repo: &str) -> Result<Record> {
+    let path = record_path(home, id).context("a mod id the launcher does not take")?;
+    let mut rec = if let Ok(text) = std::fs::read_to_string(&path) {
+        Record::parse(&text).context("its record could not be read")?
+    } else {
+        let mut files = Vec::new();
+        if let Some(f) = top_file.filter(|f| safe_rel(f) && !f.contains('/')) {
+            let full = mods.join(f);
+            let off = mods.join(format!("{f}{}", crate::mods::OFF));
+            let disk = if full.is_file() { full } else { off };
+            let sha = clancy_net::sha256_file(&disk).unwrap_or_default();
+            files.push((f.to_owned(), sha));
+        }
+        Record { id: id.to_owned(), name: name.to_owned(), tag: version.to_owned(), files, ..Record::default() }
+    };
+    rec.repo = new_repo.to_owned();
+    if rec.name.is_empty() && !name.is_empty() && (new_repo.is_empty() || new_repo.starts_with("https://")) {
+        rec.name = name.to_owned();
+    }
+    std::fs::create_dir_all(records_dir(home))?;
+    std::fs::write(&path, rec.text())?;
+    Ok(rec)
+}
+
+/// Installs a local mod and optionally links it directly to a matched catalog entry.
+pub fn install_local_linked(home: &Path, mods: &Path, source: &Path, target_id: Option<&str>, catalog_link: Option<(&str, &str)>, progress: &Progress) -> Result<Installed> {
+    let mut inst = install_local(home, mods, source, target_id, progress)?;
+    if let Some((cat_id, cat_repo)) = catalog_link {
+        // Rename record if needed (e.g. `achievements` -> `gta-vi-achievements`).
+        if inst.record.id != cat_id
+            && let (Some(old_path), Some(new_path)) = (record_path(home, &inst.record.id), record_path(home, cat_id))
+            && !new_path.is_file()
+        {
+            inst.record.id = cat_id.to_owned();
+            inst.record.name.clear();
+            inst.record.repo = cat_repo.to_owned();
+            std::fs::write(&new_path, inst.record.text())?;
+            let _ = std::fs::remove_file(old_path);
+        } else {
+            inst.record.repo = cat_repo.to_owned();
+            inst.record.name.clear();
+            if let Some(p) = record_path(home, &inst.record.id) {
+                std::fs::write(p, inst.record.text())?;
+            }
+        }
+    }
+    Ok(inst)
 }
 
 /// What the launcher keeps of an installed mod (`<home>\mods-installed\<id>.txt`).
@@ -988,6 +1148,7 @@ pub struct Prepared {
     plan: Plan,
     from: PathBuf,
     work: PathBuf,
+    allow_untracked: bool,
 }
 
 impl Drop for Prepared {
@@ -1000,12 +1161,13 @@ impl Drop for Prepared {
 /// the release's (or the one fixed for a verified mod), the plan of [`plan`] unpacked by `tar`
 /// (nothing run), and no file of `mods` in the way that is not this mod's.
 pub fn prepare(home: &Path, mods: &Path, entry: &Entry, progress: &Progress) -> Result<Prepared> {
-    prepare_with(home, mods, entry, false, progress)
+    prepare_with(home, mods, entry, false, false, progress)
 }
 
-/// Like [`prepare`], optionally bypassing a curated pin to install the latest GitHub release
-/// (when `use_latest` is true and [`can_update_past_curated`] permits it).
-pub fn prepare_with(home: &Path, mods: &Path, entry: &Entry, use_latest: bool, progress: &Progress) -> Result<Prepared> {
+/// Like [`prepare`], optionally bypassing a curated pin to install the latest release
+/// (when `use_latest` is true and [`can_update_past_curated`] permits it) and optionally
+/// allowing untracked files already in `mods\` (for custom-linked external mods).
+pub fn prepare_with(home: &Path, mods: &Path, entry: &Entry, use_latest: bool, allow_untracked: bool, progress: &Progress) -> Result<Prepared> {
     // A mod of the curated list (verified, or kept for its files) by its fixed files.
     let cfg_curated = curated_of(&entry.id).filter(|c| c.repo.eq_ignore_ascii_case(&entry.repo));
     let curated = if use_latest && can_update_past_curated(&entry.id) { None } else { cfg_curated };
@@ -1016,8 +1178,8 @@ pub fn prepare_with(home: &Path, mods: &Path, entry: &Entry, use_latest: bool, p
         bail!("{} runs on a loader Clancy does not start", entry.name);
     }
     record_path(home, &entry.id).context("a mod id the launcher does not take")?;
-    say(progress, format!("{}: GitHub", entry.name));
-    let release = read_release(&clancy_net::text(&release_url(&entry.repo, curated.map(|c| c.tag.as_str())))?, &entry.repo).context("GitHub's answer for the release could not be read")?;
+    say(progress, format!("{}: {}", entry.name, split_forge(&entry.repo).map_or_else(|| "GitHub".to_owned(), |(h, _)| h)));
+    let release = read_release(&clancy_net::text(&release_url(&entry.repo, curated.map(|c| c.tag.as_str())))?, &entry.repo).context("the release answer could not be read")?;
     let asset = pick_asset(&release, curated).context("the release has no file the launcher installs (a .zip, or a .asi or .dll)")?.clone();
     if asset.size > ASSET_MOST {
         bail!("{} is {} MB, more than the launcher takes", asset.name, asset.size >> 20);
@@ -1036,7 +1198,7 @@ pub fn prepare_with(home: &Path, mods: &Path, entry: &Entry, use_latest: bool, p
     let work = std::env::temp_dir().join(format!("clancy-mod-{}-{}", entry.id, std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work)?;
-    let mut ready = Prepared { entry: entry.clone(), curated: cfg_curated, tag: release.tag.clone(), asset: asset.name.clone(), sha256: want.clone(), plan: Vec::new(), from: work.clone(), work: work.clone() };
+    let mut ready = Prepared { entry: entry.clone(), curated: cfg_curated, tag: release.tag.clone(), asset: asset.name.clone(), sha256: want.clone(), plan: Vec::new(), from: work.clone(), work: work.clone(), allow_untracked };
     let file = work.join(&asset.name);
     clancy_net::download_at_most(&asset.url, &file, ASSET_MOST, |done, _| say(progress, format!("{}: {} MB", asset.name, done >> 20)))?;
     let got = clancy_net::sha256_file(&file)?;
@@ -1097,7 +1259,16 @@ pub fn prepare_with(home: &Path, mods: &Path, entry: &Entry, use_latest: bool, p
             bail!("{rel} is not the file that was verified: not installed");
         }
     }
-    in_the_way(home, mods, &entry.id, &ready.plan)?;
+    if allow_untracked {
+        let records = installed(home);
+        for (_, rel) in &ready.plan {
+            if let Some(other) = records.iter().find(|r| r.id != entry.id && r.files.iter().any(|(f, _)| f.eq_ignore_ascii_case(rel))) {
+                bail!("{rel} is {}'s: not installed", other.id);
+            }
+        }
+    } else {
+        in_the_way(home, mods, &entry.id, &ready.plan)?;
+    }
     Ok(ready)
 }
 
@@ -1141,10 +1312,22 @@ fn in_the_way(home: &Path, mods: &Path, id: &str, plan: &Plan) -> Result<()> {
 /// record kept.
 pub fn commit(home: &Path, mods: &Path, ready: &Prepared) -> Result<Installed> {
     let record = record_path(home, &ready.entry.id).context("a mod id the launcher does not take")?;
-    in_the_way(home, mods, &ready.entry.id, &ready.plan)?;
+    if ready.allow_untracked {
+        let records = installed(home);
+        for (_, rel) in &ready.plan {
+            if let Some(other) = records.iter().find(|r| r.id != ready.entry.id && r.files.iter().any(|(f, _)| f.eq_ignore_ascii_case(rel))) {
+                bail!("{rel} is {}'s: not installed", other.id);
+            }
+        }
+    } else {
+        in_the_way(home, mods, &ready.entry.id, &ready.plan)?;
+    }
     let before = std::fs::read_to_string(&record).ok().and_then(|t| Record::parse(&t));
     if let Some(b) = &before {
         backup_inis(home, mods, b);
+    }
+    if ready.allow_untracked {
+        backup_existing_inis(home, mods, &ready.entry.id, &ready.plan);
     }
     // The files this copy makes that were not there, taken out again if it fails half way.
     let mut made: Vec<PathBuf> = Vec::new();
@@ -1227,9 +1410,12 @@ fn finish(home: &Path, mods: &Path, ready: &Prepared, record: &Path, before: Opt
             files.push(((*file).clone(), clancy_net::sha256_file(&mods.join(file.replace('/', "\\"))).unwrap_or_default()));
         }
     }
+    let keep_name = ready.entry.repo.is_empty()
+        || ready.entry.repo.starts_with("https://")
+        || before.as_ref().is_some_and(|b| !b.name.is_empty());
     let rec = Record {
         id: ready.entry.id.clone(),
-        name: if ready.entry.repo.is_empty() { ready.entry.name.clone() } else { String::new() },
+        name: if keep_name { ready.entry.name.clone() } else { String::new() },
         repo: ready.entry.repo.clone(),
         tag: ready.tag.clone(),
         asset: ready.asset.clone(),
@@ -1254,15 +1440,15 @@ pub fn looked_at(mods: &Path, rec: &Record) -> (Vec<(String, String)>, bool) {
 /// is copied, so that one that does not pass leaves none installed; one that fails while copying
 /// takes out those copied before it.
 pub fn install_all(home: &Path, mods: &Path, entries: &[Entry], progress: &Progress) -> Result<Vec<Installed>> {
-    let pairs: Vec<(Entry, bool)> = entries.iter().cloned().map(|e| (e, false)).collect();
-    install_all_with(home, mods, &pairs, progress)
+    let triples: Vec<(Entry, bool, bool)> = entries.iter().cloned().map(|e| (e, false, false)).collect();
+    install_all_with(home, mods, &triples, progress)
 }
 
-/// Like [`install_all`], with a per-entry flag to install past a curated pin.
-pub fn install_all_with(home: &Path, mods: &Path, entries: &[(Entry, bool)], progress: &Progress) -> Result<Vec<Installed>> {
+/// Like [`install_all`], with per-entry flags `(entry, use_latest, allow_untracked)`.
+pub fn install_all_with(home: &Path, mods: &Path, entries: &[(Entry, bool, bool)], progress: &Progress) -> Result<Vec<Installed>> {
     let mut ready: Vec<Prepared> = Vec::new();
-    for (e, use_latest) in entries {
-        let r = prepare_with(home, mods, e, *use_latest, progress).with_context(|| e.name.clone())?;
+    for (e, use_latest, allow_untracked) in entries {
+        let r = prepare_with(home, mods, e, *use_latest, *allow_untracked, progress).with_context(|| e.name.clone())?;
         // Two mods of the same install never write the same file.
         if let Some((rel, other)) = r.plan.iter().find_map(|(_, rel)| ready.iter().find(|o| o.plan.iter().any(|(_, x)| x.eq_ignore_ascii_case(rel))).map(|o| (rel.clone(), o.entry.name.clone()))) {
             bail!("{} and {other} both have {rel}: neither is installed", e.name);
@@ -1829,7 +2015,7 @@ mod tests {
         };
         let before = Record { id: "m".into(), files: vec![("a.asi".into(), sha(b"old")), ("b.json".into(), sha(b"old")), ("c.asi".into(), sha(b"old"))], ..Record::default() };
         let plan: Plan = vec![("a.asi".into(), "a.asi".into()), ("b.json".into(), "b.json".into()), ("c.asi".into(), "c.asi".into())];
-        let ready = Prepared { entry: Entry::default(), curated: None, tag: String::new(), asset: String::new(), sha256: String::new(), plan, from: src.clone(), work: dir.join("work-none") };
+        let ready = Prepared { entry: Entry::default(), curated: None, tag: String::new(), asset: String::new(), sha256: String::new(), plan, from: src.clone(), work: dir.join("work-none"), allow_untracked: false };
         let mut made = Vec::new();
         let (_, restored) = copy_plan(&mods, &ready, Some(&before), &mut made).unwrap();
         assert_eq!(std::fs::read(mods.join("a.asi")).unwrap(), b"new", "code put back");
@@ -2195,5 +2381,92 @@ mod tests {
         assert!(!mods.join("homestead.dll").exists());
         assert!(installed(&home).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_repo_input_supports_github_and_forgejo_hosts() {
+        assert_eq!(parse_repo_input("Alexr03/x3GPS").as_deref(), Some("Alexr03/x3GPS"));
+        assert_eq!(parse_repo_input("https://github.com/Alexr03/x3GPS/releases").as_deref(), Some("Alexr03/x3GPS"));
+        assert_eq!(parse_repo_input("https://github.com/Alexr03/x3GPS.git").as_deref(), Some("Alexr03/x3GPS"));
+        assert_eq!(parse_repo_input("https://git.gtahub.st/seven/homestead").as_deref(), Some("https://git.gtahub.st/seven/homestead"));
+        assert_eq!(parse_repo_input("git.gtahub.st/seven/homestead.git").as_deref(), Some("https://git.gtahub.st/seven/homestead"));
+        assert_eq!(parse_repo_input("https://git.gtahub.st/seven/homestead/releases/tag/v0.6.1").as_deref(), Some("https://git.gtahub.st/seven/homestead"));
+        assert_eq!(repo_page_url("Alexr03/x3GPS").as_deref(), Some("https://github.com/Alexr03/x3GPS"));
+        assert_eq!(repo_page_url("https://git.gtahub.st/seven/homestead").as_deref(), Some("https://git.gtahub.st/seven/homestead"));
+        assert_eq!(release_url("https://git.gtahub.st/seven/homestead", None), "https://git.gtahub.st/api/v1/repos/seven/homestead/releases/latest");
+        assert_eq!(release_url("Alexr03/x3GPS", None), "https://api.github.com/repos/Alexr03/x3GPS/releases/latest");
+        for bad in ["http://git.gtahub.st/seven/homestead", "https://localhost/a/b", "https://127.0.0.1/a/b", "../bad/repo", "onlyone", "https://user@github.com/a/b"] {
+            assert_eq!(parse_repo_input(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn forgejo_release_parsing_and_asset_picking_prefers_plain_zip() {
+        let json = r#"{
+            "tag_name": "v0.6.1",
+            "assets": [
+                {"name": "Homestead-0.6.1-pengvin.zip", "size": 77967256, "browser_download_url": "https://git.gtahub.st/seven/homestead/releases/download/v0.6.1/Homestead-0.6.1-pengvin.zip"},
+                {"name": "Homestead-0.6.1.zip", "size": 79050825, "browser_download_url": "https://git.gtahub.st/seven/homestead/releases/download/v0.6.1/Homestead-0.6.1.zip"},
+                {"name": "SHA256SUMS.txt", "size": 180, "browser_download_url": "https://git.gtahub.st/seven/homestead/releases/download/v0.6.1/SHA256SUMS.txt"},
+                {"name": "Evil.zip", "size": 100, "browser_download_url": "https://evil.example/Evil.zip"}
+            ]
+        }"#;
+        let rel = read_release(json, "https://git.gtahub.st/seven/homestead").unwrap();
+        assert_eq!(rel.tag, "v0.6.1");
+        assert_eq!(rel.assets.len(), 3, "external host dropped");
+        assert_eq!(pick_asset(&rel, None).map(|a| a.name.as_str()), Some("Homestead-0.6.1.zip"));
+        assert_eq!(sums_asset(&rel).map(|a| a.name.as_str()), Some("SHA256SUMS.txt"));
+    }
+
+    #[test]
+    fn match_catalog_entry_links_curated_dll_and_slug() {
+        let cat = [
+            Entry { id: "gta-vi-achievements".into(), name: "Achievements".into(), repo: "Sumo1433/SumoNoir-Achievements".into(), ..Entry::default() },
+            Entry { id: "x3gps".into(), name: "x3GPS".into(), repo: "Alexr03/x3GPS".into(), ..Entry::default() },
+        ];
+        let mk = |id: &str, dll: &str| LocalPreview {
+            source: PathBuf::from("test.zip"),
+            id: id.into(),
+            name: id.into(),
+            version: "v1.0.0".into(),
+            entries: vec![dll.into()],
+            folders: Vec::new(),
+            file_count: 1,
+            total_bytes: 1,
+            skipped_count: 0,
+            updating_existing: false,
+            existing_untracked: Vec::new(),
+        };
+        assert_eq!(match_catalog_entry(&mk("achievements", "Achievements.dll"), &cat).map(|e| e.id.as_str()), Some("gta-vi-achievements"));
+        assert_eq!(match_catalog_entry(&mk("x3gps", "x3GPS.dll"), &cat).map(|e| e.id.as_str()), Some("x3gps"));
+        assert_eq!(match_catalog_entry(&mk("homestead", "homestead.dll"), &cat), None);
+    }
+
+    #[test]
+    fn set_record_repo_adopts_untracked_top_file_only_without_touching_companion_saves() {
+        let dir = std::env::temp_dir().join(format!("clancy-link-repo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (home, mods) = (dir.join("home"), dir.join("mods"));
+        std::fs::create_dir_all(mods.join("Homestead")).unwrap();
+        std::fs::write(mods.join("homestead.dll"), b"dll").unwrap();
+        std::fs::write(mods.join("Homestead").join("homestead-ledger.tsv"), b"save").unwrap();
+        let rec = set_record_repo(&home, &mods, "homestead", "Homestead", "v0.5.3", Some("homestead.dll"), "https://git.gtahub.st/seven/homestead").unwrap();
+        assert_eq!(rec.repo, "https://git.gtahub.st/seven/homestead");
+        assert_eq!(rec.files.len(), 1);
+        assert_eq!(rec.files[0].0, "homestead.dll");
+        assert!(mods.join("Homestead").join("homestead-ledger.tsv").is_file());
+        // Unlink clears repo and keeps record intact.
+        let rec2 = set_record_repo(&home, &mods, "homestead", "Homestead", "v0.5.3", Some("homestead.dll"), "").unwrap();
+        assert!(rec2.is_local());
+        assert_eq!(rec2.display_name(), "Homestead");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_check_gtahub_homestead_latest_tag() {
+        let tag = latest_release_tag("https://git.gtahub.st/seven/homestead").expect("tag from git.gtahub.st");
+        assert!(tag.starts_with('v'), "unexpected tag: {tag}");
+        eprintln!("git.gtahub.st/seven/homestead latest = {tag}");
     }
 }
