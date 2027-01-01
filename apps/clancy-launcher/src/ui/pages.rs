@@ -385,25 +385,42 @@ impl App {
         let first = self.ok() && !self.prepare_waits();
         egui::Frame::new().fill(c::CARD).stroke(Stroke::new(1.0, c::CARD_LINE)).corner_radius(CornerRadius::same(R_MD)).inner_margin(egui::Margin::symmetric(16, 10)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            egui::Sides::new().shrink_left().spacing(SP_MD).show(
-                ui,
-                |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        let (dot, _) = ui.allocate_exact_size(vec2(10.0, CTL_H_SM), Sense::hover());
-                        ui.painter().circle_filled(dot.center(), 4.5, c::ACCENT);
-                        ui.add(egui::Label::new(RichText::new(&said).font(body()).color(c::TEXT)).wrap());
-                    });
-                },
-                |ui| {
-                    // Right to left: the update rightmost.
+            if ui.available_width() < 540.0 {
+                ui.horizontal(|ui| {
+                    let (dot, _) = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 4.5, c::ACCENT);
+                    ui.add(egui::Label::new(RichText::new(&said).font(body()).color(c::TEXT)).wrap());
+                });
+                ui.add_space(SP_SM);
+                ui.horizontal_wrapped(|ui| {
                     if ui.add_enabled_ui(!busy, |ui| button(ui, &label, first, 0.0, CTL_H_SM)).inner.on_hover_text(self.t("home_upd_note")).clicked() {
                         self.on_update();
                     }
                     if button(ui, self.t("b_notes"), false, 0.0, CTL_H_SM).clicked() {
                         paths::open(&url);
                     }
-                },
-            );
+                });
+            } else {
+                egui::Sides::new().shrink_left().spacing(SP_MD).show(
+                    ui,
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            let (dot, _) = ui.allocate_exact_size(vec2(10.0, CTL_H_SM), Sense::hover());
+                            ui.painter().circle_filled(dot.center(), 4.5, c::ACCENT);
+                            ui.add(egui::Label::new(RichText::new(&said).font(body()).color(c::TEXT)).wrap());
+                        });
+                    },
+                    |ui| {
+                        // Right to left: the update rightmost.
+                        if ui.add_enabled_ui(!busy, |ui| button(ui, &label, first, 0.0, CTL_H_SM)).inner.on_hover_text(self.t("home_upd_note")).clicked() {
+                            self.on_update();
+                        }
+                        if button(ui, self.t("b_notes"), false, 0.0, CTL_H_SM).clicked() {
+                            paths::open(&url);
+                        }
+                    },
+                );
+            }
         });
         ui.add_space(8.0);
     }
@@ -592,5 +609,38 @@ mod tests {
         assert_eq!(slider_steps(&list(&["off", "on", "1", "2", "3", "4"])), None);
         assert_eq!(slider_steps(&list(&["80", "100", "90", "110"])), None);
         assert_eq!(slider_steps(&list(&["windowed", "borderless"])), None);
+    }
+
+    #[test]
+    fn narrow_update_strip_stacks_buttons_below_text_without_cramping() {
+        let dir = std::env::temp_dir().join(format!("clancy-upd-strip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = paths::Root::at(&dir);
+        let mut app = App::new(root, None, None);
+        app.check = Check::New(update::release_of_tag("v3.1.18").unwrap());
+        let ctx = egui::Context::default();
+        fonts(&ctx, false);
+        style(&ctx);
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0))), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.set_width(340.0);
+                app.update_strip(ui);
+            });
+        });
+        let expected = fmt(app.t("home_upd"), &["3.1.18"]);
+        let mut label_rect = None;
+        for clipped in &out.shapes {
+            if let egui::Shape::Text(text) = &clipped.shape {
+                if text.galley.job.text == expected {
+                    label_rect = Some(text.galley.rect.translate(text.pos.to_vec2()));
+                }
+            }
+        }
+        out.textures_delta.clear();
+        let rect = label_rect.expect("update banner text rendered");
+        assert!(rect.height() < 48.0, "text wrapped too tall in narrow card: {rect:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
